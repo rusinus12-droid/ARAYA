@@ -112,10 +112,10 @@ async function runTests() {
   const test = async (name, fn) => { await fn(); results.push(name); };
 
   // 1. Header directives & lightweight size check
-  await test('header directives & ultra-lightweight size (<= 125 KB)', async () => {
+  await test('header directives & lightweight size (<= 145 KB)', async () => {
     const src = fs.readFileSync(pluginPath, 'utf8');
     const bytes = Buffer.byteLength(src, 'utf8');
-    assert.ok(bytes <= 125 * 1024, `Plugin size ${bytes} bytes exceeds 125 KB`);
+    assert.ok(bytes <= 145 * 1024, `Plugin size ${bytes} bytes exceeds 145 KB`);
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
@@ -926,6 +926,99 @@ async function runTests() {
     assert.ok(store.vectorsById.size === 1);
     assert.ok(host.state.fetchCalls.length >= 2);
     await rt.unload();
+  });
+
+  // 23. LIBRA Source Rules Engine (custom open/close pairs, unwrap, sourceTags, controls, warnings & syncLiveChat rebind)
+  await test('LIBRA source rules engine: open/close pairs, unwrap, sourceTags, controls & preservation', async () => {
+    assert.equal(internals.inferSourceTag('decoration'), 'decoration');
+    assert.equal(internals.inferSourceTag('<customhud class="hp">내부</customhud>'), 'customhud');
+    assert.throws(() => internals.inferSourceTag('[START]x[END]'), /시작·끝 표식/);
+    assert.throws(() => internals.normalizeSourceRules({ ignoredTags: [{ open: 'X', close: 'X' }] }), /SOURCE_DELIMITER_INVALID/);
+    assert.throws(() => internals.normalizeSourceRules({ sourceTags: [{ open: 'MARK', close: '' }] }), /SOURCE_DELIMITER_INVALID/);
+    assert.throws(() => internals.normalizeSourceRules({ ignoredTags: ['foo'], unwrapTags: ['foo'] }), /SOURCE_RULES_CONFLICT/);
+
+    const rules = internals.normalizeSourceRules({
+      ignoredTags: ['status', 'lb-xnai', { open: '[HUD]', close: '[/HUD]' }, { open: '<|marker|>', close: '' }],
+      unwrapTags: [{ open: '[[wrap:', close: ']]' }, 'quotebox'],
+      sourceTags: [{ open: '<<<STORY>>>', close: '<<<END>>>' }],
+      controls: ['html-comment', 'lbdata', 'inlay']
+    });
+    const sample = [
+      'HEADER NOISE',
+      '<<<STORY>>>',
+      '여관 문이 열렸다.<|marker|>',
+      '[HUD]HP:99[/HUD]',
+      '<status>tired</status>',
+      '<!-- comment -->[LBDATA START]x[LBDATA END]{{inlay::pic}}',
+      '[[wrap:속삭이는 목소리]] <quotebox>반갑소.</quotebox>',
+      '<lb-xnai>그림 속 편지 문구{{inlay::x}}</lb-xnai><lb-xnai>{{inlay::only}}</lb-xnai>',
+      '<<<END>>>',
+      'FOOTER NOISE'
+    ].join('\n');
+    const pj = internals.projectSourceRules(sample, rules);
+    assert.equal(pj.warnings.length, 0);
+    assert.doesNotMatch(pj.text, /HEADER NOISE|FOOTER NOISE|HP:99|tired|comment|LBDATA|<\|marker\|>|only/);
+    assert.match(pj.text, /여관 문이 열렸다/);
+    assert.match(pj.text, /속삭이는 목소리 반갑소\./);
+    assert.match(pj.text, /그림 속 편지 문구/);
+
+    // Malformed sourceTags fails back to full original with warning; unclosed ignored/unwrap preserved with warning
+    const badSrc = internals.projectSourceRules('원본 <<<STORY>>> 닫히지 않음', { sourceTags: [{ open: '<<<STORY>>>', close: '<<<END>>>' }] });
+    assert.equal(badSrc.text, '원본 <<<STORY>>> 닫히지 않음');
+    assert.equal(badSrc.warnings.length, 1);
+    const badDrop = internals.projectSourceRules('본문 [HUD] 닫히지 않음', { ignoredTags: [{ open: '[HUD]', close: '[/HUD]' }] });
+    assert.equal(badDrop.text, '본문 [HUD] 닫히지 않음');
+    assert.equal(badDrop.warnings.length, 1);
+
+    // Chat tag discovery + syncLiveChat preserves llm packet when custom open/close sourceRules changes
+    const scan = internals.scanChatSourceTags(['<statusdata>1</statusdata><!-- c -->[LBDATA START]k[LBDATA END]'], rules);
+    assert.ok(scan.some(x => x.name === 'statusdata'));
+    assert.ok(scan.some(x => x.name === '@html-comment' && x.action === 'ignoredTags'));
+
+    const host = createMockHost({
+      id: 'c-sr-preserve',
+      message: [
+        { role: 'user', data: '탑으로 간다.' },
+        { role: 'char', data: '<<<STORY>>>아린이 문을 열었다. [BOX]숨김[/BOX]<<<END>>>' }
+      ]
+    });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ packetMode: 'llm' });
+    await rt.runMaintenanceJob('cold_start');
+    const scope = await rt.resolveCurrentChatScope(true);
+    let store = await rt.loadChatStore(scope.chatKey);
+    assert.equal(rt.getActiveRecords(store)[0].packet.source, 'llm');
+
+    await rt.saveCfg({
+      sourceRules: {
+        ignoredTags: [{ open: '[BOX]', close: '[/BOX]' }],
+        unwrapTags: [],
+        sourceTags: [{ open: '<<<STORY>>>', close: '<<<END>>>' }],
+        controls: []
+      }
+    });
+    await rt.syncLiveChat(store, scope.chat, scope.label, rt.state.cfg, scope);
+    const rec = rt.getActiveRecords(store)[0];
+    assert.equal(rec.packet.source, 'llm');
+    assert.equal(rec.cleanA, '아린이 문을 열었다.');
+    await rt.unload();
+  });
+
+  // 24. LIBRA Source Rules UI smoke test in Settings tab
+  await test('LIBRA source rules UI in settings tab', async () => {
+    const host = createMockHost({ id: 'c-sr-ui', message: [{ role: 'user', data: '안녕' }, { role: 'char', data: '<customtag>숨김</customtag>대사' }] });
+    const doc = createMockDoc();
+    const rt = createPluginRuntime(host.api, doc);
+    await rt.start();
+    await rt.openUI();
+    rt.state.ui.activeTab = 'settings';
+    await rt.renderUiBody();
+    const html = doc.getElementById('araya-root').querySelector('.ll-body').innerHTML;
+    for (const phrase of ['원문 분석 규칙', '시작·끝 표식', '내용 전체 제외', '태그만 제거', '이 안만 분석', '현재 채팅 미리보기', '채팅에서 태그 찾기', '규칙 사용 방법']) {
+      assert.ok(html.includes(phrase), `Missing UI phrase: ${phrase}`);
+    }
+    await rt.closeUI();
   });
 
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);

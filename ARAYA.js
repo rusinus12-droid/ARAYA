@@ -46,6 +46,7 @@ const DEFAULT_CFG = Object.freeze({
 	excludeRecentTurns: 4,
 	maxExcerptChars: 900,
 	filterTags: 'status, img, image, thought, thinking, reasoning, ooc, details',
+	sourceRules: null,
 	useCharRegex: true,
 	useModuleRegex: true,
 	storyAnchorDate: '',
@@ -138,14 +139,230 @@ const isOocMessage = text => {
 	const stripped = t.replace(/<ooc(?:\s[^>]*)?>[\s\S]*?<\/ooc\s*>/gi, '').trim();
 	return stripped.length === 0 && /<ooc/i.test(t);
 };
-const applySourceFilter = (rawText, cfg = DEFAULT_CFG) => {
-	let out = String(rawText ?? '').replace(FENCED_PKT_REGEX, '').replace(PKT_REGEX, '');
-	const tags = String(cfg.filterTags ?? DEFAULT_CFG.filterTags)
-		.split(',').map(s => s.trim()).filter(s => /^[a-z0-9_-]+$/i.test(s));
-	for (const tag of tags) {
-		out = out.replace(new RegExp(`<${escRegex(tag)}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escRegex(tag)}\\s*>`, 'gi'), '');
+const SOURCE_PRESENTATION_TAGS = ['img', 'lb-lazy', 'lb-stage', 'lb-stage-marker'];
+const SOURCE_CONTROL_FORMS = {
+	'html-comment': { open: '<!--', close: '-->', label: 'HTML 주석' },
+	lbdata: { open: '[LBDATA START]', close: '[LBDATA END]', label: 'LBDATA 제어 블록' },
+	inlay: { open: '{{inlay::', close: '}}', label: '삽화 호출' }
+};
+const SOURCE_CONTROL_HINTS = { img: '이미지', 'lb-xnai': 'LightBoard 삽화', 'lb-lazy': 'LightBoard 지연 표식', 'lb-stage': 'LightBoard 무대 표식', 'lb-stage-marker': 'LightBoard 무대 표식', thoughts: '생각 블록' };
+const defaultSourceRules = () => ({
+	version: 1,
+	ignoredTags: ['analysis', 'chainofthought', 'details', 'image', 'img', 'lb-lazy', 'lb-stage', 'lb-stage-marker', 'lb-xnai', 'ooc', 'reasoning', 'sot-memo', 'status', 'statusdata', 'think', 'thinking', 'thought', 'thoughts'],
+	unwrapTags: [],
+	sourceTags: [],
+	controls: ['html-comment', 'lbdata']
+});
+const inferSourceTag = input => {
+	const v = String(input ?? '').trim();
+	if (/^[a-z][a-z0-9:_-]{0,63}$/i.test(v)) return v.toLowerCase();
+	const tag = /^<([a-z][a-z0-9:_-]{0,63})(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*?>/i.exec(v);
+	if (tag) {
+		const rest = v.slice(tag[0].length);
+		if (!rest.trim() || new RegExp(`</${escRegex(tag[1])}\\s*>$`, 'i').test(rest)) return tag[1].toLowerCase();
 	}
-	return out.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+	throw new Error('태그 이름 또는 짝이 맞는 XML 예시를 입력하세요. 태그가 아닌 표식은 ‘시작·끝 표식’을 켜 주세요.');
+};
+const normalizeSourceEntries = (input, key) => {
+	const items = typeof input === 'string' ? input.split(/\r?\n/) : (input ?? []);
+	if (!Array.isArray(items) || items.length > 128) throw new Error('SOURCE_RULES_INVALID: 규칙은 각 최대 128개입니다.');
+	const out = [];
+	for (const item of items) {
+		if (typeof item === 'string') {
+			const name = item.trim().toLowerCase();
+			if (!name) continue;
+			if (!/^[a-z][a-z0-9:_-]{0,63}$/.test(name)) throw new Error('SOURCE_IGNORE_TAGS_INVALID: 꺾쇠 없이 태그 이름만 입력하세요.');
+			out.push(name);
+			continue;
+		}
+		if (!item || typeof item.open !== 'string' || typeof item.close !== 'string') throw new Error('SOURCE_DELIMITER_INVALID');
+		const { open, close } = item;
+		if (!open.trim() || (close !== '' && !close.trim()) || open.length > 256 || close.length > 256 || open === close || (key === 'sourceTags' && !close.trim())) {
+			throw new Error('SOURCE_DELIMITER_INVALID: 여는 표식과 서로 다른 닫는 표식을 입력하세요. 단일 표식은 원문 선택에 사용할 수 없습니다.');
+		}
+		const tag = /^<([a-z][a-z0-9:_-]*)>$/i.exec(open);
+		if (tag && close.toLowerCase() === `</${tag[1].toLowerCase()}>`) out.push(tag[1].toLowerCase());
+		else out.push({ open, close });
+	}
+	return [...new Map(out.map(x => [JSON.stringify(x), x])).values()];
+};
+const normalizeSourceRules = input => {
+	if (!input || typeof input !== 'object' || Array.isArray(input) || (input.version != null && input.version !== 1) || (input.controls != null && !Array.isArray(input.controls))) {
+		throw new Error('SOURCE_RULES_INVALID');
+	}
+	const rawIgnored = typeof input.ignoredTags === 'string' ? input.ignoredTags.split(/\r?\n/) : (input.ignoredTags ?? []);
+	if (!Array.isArray(rawIgnored)) throw new Error('SOURCE_RULES_INVALID');
+	const special = rawIgnored.map(String).map(x => x.trim()).filter(x => x.startsWith('@')).map(x => x.slice(1));
+	const res = {
+		version: 1,
+		ignoredTags: normalizeSourceEntries(rawIgnored.filter(x => typeof x !== 'string' || !x.trim().startsWith('@')), 'ignoredTags'),
+		unwrapTags: normalizeSourceEntries(input.unwrapTags ?? [], 'unwrapTags'),
+		sourceTags: normalizeSourceEntries(input.sourceTags ?? [], 'sourceTags'),
+		controls: [...new Set([...(input.controls ?? []), ...special])].sort()
+	};
+	if (res.controls.some(x => !SOURCE_CONTROL_FORMS[x])) throw new Error('SOURCE_RULES_CONTROL_INVALID');
+	const all = [...res.ignoredTags, ...res.unwrapTags, ...res.sourceTags];
+	if (new Set(all.map(x => JSON.stringify(x))).size !== all.length) {
+		throw new Error('SOURCE_RULES_CONFLICT: 같은 태그를 여러 규칙에 지정할 수 없습니다.');
+	}
+	const markers = new Set();
+	for (const entry of all) {
+		const f = typeof entry === 'string' ? { open: `<${entry}>`, close: `</${entry}>` } : entry;
+		for (const mk of [f.open, f.close].filter(Boolean)) {
+			if (markers.has(mk)) throw new Error('SOURCE_RULES_CONFLICT: 같은 여는/닫는 표식을 여러 규칙에 사용할 수 없습니다.');
+			markers.add(mk);
+		}
+		if (typeof entry === 'object') {
+			for (const ctrl of res.controls) {
+				const cf = SOURCE_CONTROL_FORMS[ctrl];
+				if (entry.open === cf.open && entry.close === cf.close) throw new Error('SOURCE_RULES_CONFLICT: 같은 기본 규칙이 이미 등록되어 있습니다.');
+			}
+		}
+	}
+	return res;
+};
+const sourceTagRanges = (body, names) => {
+	const wanted = new Set(names), stack = [], ranges = [], tokens = [];
+	let invalid = false, m;
+	const re = /<!--[\s\S]*?(?:-->|$)|<\/?([a-z][a-z0-9:_-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*?>/gi;
+	while ((m = re.exec(body))) {
+		if (!m[1] || !wanted.has(m[1].toLowerCase())) continue;
+		const tok = { start: m.index, end: re.lastIndex, name: m[1].toLowerCase(), close: /^<\//.test(m[0]), self: /\/\s*>$/.test(m[0]) };
+		tokens.push(tok);
+		if (tok.close) {
+			const open = stack.pop();
+			if (!open || open.name !== tok.name) { invalid = true; stack.length = 0; continue; }
+			if (!stack.length) ranges.push({ start: open.start, end: tok.end, innerStart: open.end, innerEnd: tok.start });
+		} else if (tok.self || (tok.name === 'img' && !/<\/img\s*>/i.test(body.slice(tok.end)))) {
+			if (!stack.length) ranges.push({ start: tok.start, end: tok.end, innerStart: tok.end, innerEnd: tok.end });
+		} else stack.push(tok);
+	}
+	return { ranges, tokens, invalid: invalid || stack.length > 0 };
+};
+const literalRanges = (body, rules) => {
+	const types = rules.filter(x => x && typeof x === 'object'), stack = [], ranges = [], tokens = [];
+	let pos = 0, invalid = false;
+	const markers = types.flatMap((r, id) => [{ text: r.open, id, close: false }, ...(r.close ? [{ text: r.close, id, close: true }] : [])]);
+	while (pos < body.length && markers.length) {
+		let next = null;
+		for (const mk of markers) {
+			const start = body.indexOf(mk.text, pos);
+			if (start < 0) continue;
+			if (!next || start < next.start || (start === next.start && mk.text.length > next.text.length)) {
+				next = { ...mk, start, end: start + mk.text.length };
+			}
+		}
+		if (!next) break;
+		pos = next.end; tokens.push(next);
+		if (next.close) {
+			const open = stack.pop();
+			if (!open || open.id !== next.id) { invalid = true; stack.length = 0; continue; }
+			if (!stack.length) ranges.push({ start: open.start, end: next.end, innerStart: open.end, innerEnd: next.start });
+		} else if (!types[next.id].close) {
+			if (!stack.length) ranges.push({ start: next.start, end: next.end, innerStart: next.end, innerEnd: next.end });
+		} else stack.push(next);
+	}
+	return { ranges, tokens, invalid: invalid || stack.length > 0 };
+};
+const sourceRanges = (body, entries) => {
+	const tags = sourceTagRanges(body, entries.filter(x => typeof x === 'string'));
+	const lit = literalRanges(body, entries);
+	return { ranges: [...tags.ranges, ...lit.ranges].sort((a, b) => a.start - b.start), tokens: [...tags.tokens, ...lit.tokens], invalid: tags.invalid || lit.invalid };
+};
+const eraseSourceRanges = (body, ranges) => {
+	const sorted = [...ranges].sort((a, b) => a.start - b.start || b.end - a.end), parts = [];
+	let pos = 0;
+	for (const r of sorted) { if (r.start > pos) parts.push(body.slice(pos, r.start)); pos = Math.max(pos, r.end); }
+	parts.push(body.slice(pos));
+	return parts.join('');
+};
+const projectSourceRules = (value, rawRules) => {
+	const rules = normalizeSourceRules(rawRules || defaultSourceRules());
+	let body = String(value ?? '');
+	const warnings = [];
+	if (rules.sourceTags.length) {
+		const parsed = sourceRanges(body, rules.sourceTags);
+		if (parsed.tokens.length) {
+			const r = parsed.ranges[0];
+			if (parsed.invalid || parsed.ranges.length !== 1 || parsed.tokens.length !== 2 || !body.slice(r?.innerStart, r?.innerEnd).trim()) {
+				return { text: String(value ?? ''), warnings: ['원문 영역이 비어 있거나 불완전·중복되어 전체 본문을 사용합니다.'] };
+			}
+			body = body.slice(r.innerStart, r.innerEnd);
+		}
+	}
+	let dropInvalid = false;
+	const dropRanges = [];
+	for (const entry of rules.ignoredTags) {
+		const part = sourceRanges(body, [entry]);
+		if (part.invalid) dropInvalid = true;
+		else dropRanges.push(...part.ranges);
+	}
+	if (dropInvalid) warnings.push('닫히지 않거나 짝이 맞지 않는 제외 태그는 보존합니다.');
+	if (dropRanges.length) {
+		body = eraseSourceRanges(body, dropRanges.filter(r => {
+			const opening = body.slice(r.start, r.innerStart);
+			return !(/^<lb-xnai\b/i.test(opening) && body.slice(r.innerStart, r.innerEnd).replace(/\{\{inlay::[^{}\r\n]+\}\}/gi, '').trim());
+		}));
+	}
+	let unwrapInvalid = false;
+	const unwrapTokens = [];
+	for (const entry of rules.unwrapTags) {
+		const part = sourceRanges(body, [entry]);
+		if (part.invalid) unwrapInvalid = true;
+		else unwrapTokens.push(...part.tokens);
+	}
+	if (unwrapInvalid) warnings.push('닫히지 않거나 짝이 맞지 않는 제거 표식은 보존합니다.');
+	if (unwrapTokens.length) body = eraseSourceRanges(body, unwrapTokens);
+	for (const ctrl of rules.controls) {
+		if (ctrl === 'html-comment') body = body.replace(/<!--[\s\S]*?-->/g, '');
+		if (ctrl === 'lbdata') body = body.replace(/\[LBDATA START\][\s\S]*?\[LBDATA END\]/gi, '');
+		if (ctrl === 'inlay') body = body.replace(/\{\{inlay::[^{}\r\n]+\}\}/gi, '');
+	}
+	return { text: body, warnings };
+};
+const resolveEffectiveSourceRules = cfg => {
+	if (cfg?.sourceRules && typeof cfg.sourceRules === 'object') {
+		try { return normalizeSourceRules(cfg.sourceRules); } catch (_) {}
+	}
+	const def = defaultSourceRules();
+	const customNames = String(cfg?.filterTags ?? '').split(',').map(s => s.trim().toLowerCase()).filter(s => /^[a-z][a-z0-9:_-]{0,63}$/.test(s));
+	return normalizeSourceRules({ ...def, ignoredTags: [...def.ignoredTags, ...customNames] });
+};
+const scanChatSourceTags = (texts, rules) => {
+	const r = normalizeSourceRules(rules || defaultSourceRules()), found = new Map();
+	const clip = v => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+	const note = (name, kind, ex) => {
+		const row = found.get(name) || { name, kind, count: 0, messages: 0, example: '' };
+		row.count += 1; if (!row.example && ex) row.example = ex;
+		found.set(name, row);
+	};
+	for (const raw of (Array.isArray(texts) ? texts : []).slice(0, 40)) {
+		const body = stripPacketComments(String(raw || '')), seen = new Set();
+		const re = /<!--[\s\S]*?(?:-->|$)|<([a-z][a-z0-9:_-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*?>/gi;
+		let m;
+		while ((m = re.exec(body))) {
+			if (!m[1]) continue;
+			const name = m[1].toLowerCase();
+			const cl = new RegExp(`</${escRegex(name)}\\s*>`, 'i').exec(body.slice(re.lastIndex));
+			const inner = /\/\s*>$/.test(m[0]) || !cl ? '' : body.slice(re.lastIndex, re.lastIndex + cl.index);
+			note(name, 'tag', clip(inner) || clip(m[0])); seen.add(name);
+		}
+		for (const [ctrl, pat] of [['html-comment', /<!--([\s\S]*?)-->/g], ['lbdata', /\[LBDATA START\]([\s\S]*?)\[LBDATA END\]/gi], ['inlay', /\{\{inlay::([^{}\r\n]+)\}\}/gi]]) {
+			for (const hit of body.matchAll(pat)) { note(`@${ctrl}`, 'control', clip(hit[1]) || clip(hit[0])); seen.add(`@${ctrl}`); }
+		}
+		for (const k of seen) found.get(k).messages += 1;
+	}
+	const actionOf = (k, kind) => {
+		if (kind === 'control') return r.controls.includes(k.slice(1)) ? 'ignoredTags' : '';
+		for (const act of ['sourceTags', 'ignoredTags', 'unwrapTags']) if (r[act].includes(k)) return act;
+		return '';
+	};
+	return [...found.values()].map(x => ({ ...x, action: actionOf(x.name, x.kind), hint: SOURCE_CONTROL_HINTS[x.name] || SOURCE_CONTROL_FORMS[x.name.slice(1)]?.label || '' })).sort((a, b) => b.messages - a.messages || b.count - a.count);
+};
+const applySourceFilter = (rawText, cfg = DEFAULT_CFG) => {
+	const stripped = String(rawText ?? '').replace(FENCED_PKT_REGEX, '').replace(PKT_REGEX, '');
+	const projected = projectSourceRules(stripped, resolveEffectiveSourceRules(cfg)).text;
+	return projected.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 };
 // CBS fallback & editprocess regex engine
 const evalLightCbs = (input, ctx = {}, depth = 0) => {
@@ -799,7 +1016,8 @@ const state = {
 	stats: { handledModelRequests: 0, ignoredRequests: {}, lastRecall: null },
 	ui: {
 		built: false, open: false, activeTab: 'viewer', scope: 'global',
-		filterMode: 'active', searchQuery: '', expandedId: '', pendingFileMode: 'migrate'
+		filterMode: 'active', searchQuery: '', expandedId: '', pendingFileMode: 'migrate',
+		srDraft: null, srPreview: null, srScan: null, srStatus: ''
 	},
 	handles: { beforeReq: null, afterReq: null, display: null, process: null, chatOutput: null }
 };
@@ -821,6 +1039,9 @@ const vecKey = (k, cid) => `${STORAGE_PREFIX}c:${k}:vec:${cid}`;
 const normalizeCfg = raw => {
 	const out = { ...DEFAULT_CFG, ...(raw || {}) };
 	if (out.packetMode === 'inline_fallback') { out.packetMode = 'inline'; out.autoFallbackLlm = true; }
+	if (out.sourceRules && typeof out.sourceRules === 'object') {
+		try { out.sourceRules = normalizeSourceRules(out.sourceRules); } catch (_) { out.sourceRules = null; }
+	} else out.sourceRules = null;
 	return out;
 };
 const loadCfg = async () => {
@@ -833,7 +1054,9 @@ const loadCfg = async () => {
 	return state.cfg;
 };
 const saveCfg = async patch => {
-	state.cfg = normalizeCfg({ ...state.cfg, ...(patch || {}) });
+	const p = { ...(patch || {}) };
+	if (p.filterTags !== undefined && p.sourceRules === undefined) p.sourceRules = null;
+	state.cfg = normalizeCfg({ ...state.cfg, ...p });
 	queryEmbCache.clear();
 	const st = storage();
 	if (st) await st.setItem(CFG_KEY, state.cfg);
@@ -857,7 +1080,9 @@ const getEffectiveCfg = async chatKey => {
 	return normalizeCfg({ ...state.cfg, ...(await loadChatOverride(chatKey)) });
 };
 const saveChatCfg = async (chatKey, patch) => {
-	const ov = { ...(await loadChatOverride(chatKey)), ...(patch || {}) };
+	const p = { ...(patch || {}) };
+	if (p.filterTags !== undefined && p.sourceRules === undefined) p.sourceRules = null;
+	const ov = { ...(await loadChatOverride(chatKey)), ...p };
 	state.chatOverrides.set(chatKey, ov);
 	queryEmbCache.clear();
 	const st = storage();
@@ -2107,9 +2332,44 @@ const renderUiBody = async () => {
 		bodyEl.innerHTML = `<div class="ac"><div class="ar">${chk('rx-useChar', effCfg.useCharRegex, '캐릭터 정규식')}${chk('rx-useMod', effCfg.useModuleRegex, '모듈 정규식')}${b('refresh-mod-rx', '모듈 새로고침')}</div><div class="ar">${b('pick-chat-rx', '정규식 JSON 업로드')}${reg.chatUpload ? b('clear-chat-rx', '초기화', 'warn') : ''}<input type="file" id="ll-rx-file" accept=".json" style="display:none"></div></div>${grp(reg.chatUpload ? '채팅방 정규식' : '캐릭터 editprocess', reg.charSrc, reg.charList)}${grp('모듈 editprocess', 'module', reg.modList)}${!reg.charList.length && !reg.modList.length ? '<div class="ac">적용된 editprocess 정규식이 없습니다.</div>' : ''}`;
 	} else if (state.ui.activeTab === 'settings') {
 		const isChatScope = state.ui.scope === 'chat', c = isChatScope ? effCfg : state.cfg, ovCount = Object.keys(chatOv).length;
+		const scopeKey = isChatScope ? `chat:${scope.chatKey}` : 'global';
+		const effRules = resolveEffectiveSourceRules(c);
+		if (!state.ui.srDraft || state.ui.srDraft.scopeKey !== scopeKey) {
+			const rows = [];
+			for (const act of ['ignoredTags', 'unwrapTags', 'sourceTags']) {
+				for (const e of effRules[act]) rows.push(typeof e === 'object' ? { custom: true, value: '', open: e.open, close: e.close, action: act, control: null } : { custom: false, value: e, open: '', close: '', action: act, control: null });
+			}
+			for (const ctrl of effRules.controls) {
+				const cf = SOURCE_CONTROL_FORMS[ctrl];
+				if (cf) rows.push({ custom: true, value: '', open: cf.open, close: cf.close, action: 'ignoredTags', control: ctrl });
+			}
+			rows.push({ custom: false, value: '', open: '', close: '', action: 'ignoredTags', control: null });
+			state.ui.srDraft = { scopeKey, rows };
+		}
 		const opts = (arr, cur) => arr.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l || v}</option>`).join('');
-		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab('범위')}${b('set-scope', '전역', !isChatScope ? 'pri' : '', ' data-val="global"')}${b('set-scope', `현재 채팅 (${ovCount})`, isChatScope ? 'pri' : '', ' data-val="chat"')}${isChatScope && ovCount ? b('clear-chat-cfg', '채팅 설정 초기화', 'warn') : ''}</div><div class="ar">${chk('cfg-enabled', c.enabled, '활성화')}${chk('cfg-cleanContextPackets', c.cleanContextPackets !== false, '패킷 정리')}</div><div class="ar"><label>방식 <select id="cfg-packetMode">${opts([['inline', 'inline (본 응답)'], ['llm', 'llm (runLLMModel)']], c.packetMode)}</select></label>${c.packetMode === 'inline' ? chk('cfg-autoFallbackLlm', c.autoFallbackLlm, '누락 LLM 보충') : ''}<label>언어 <select id="cfg-packetLang">${opts(['source', 'ko', 'en', 'ja', 'zh'].map(x => [x, x]), c.packetLang)}</select></label></div><div class="ar"><label>LLM mode <select id="cfg-llmMode">${opts(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x]), c.llmMode)}</select></label>${c.llmMode === 'custom' ? `<input id="cfg-llmCustomMode" placeholder="custom mode" value="${escHtml(c.llmCustomMode)}" style="width:120px">` : ''}<label>기준일 <input id="cfg-storyAnchorDate" placeholder="YYYY-MM-DD" value="${escHtml(c.storyAnchorDate)}" style="width:120px"></label></div><details><summary>고급 LLM (staticModel / allowPlugins)</summary><div class="ar" style="margin-top:6px"><input id="cfg-llmStaticModel" placeholder="staticModel" value="${escHtml(c.llmStaticModel)}" style="width:170px">${chk('cfg-llmAllowPlugins', c.llmAllowPlugins, 'allowPlugins')}</div></details><hr><div class="ar">${num('cfg-totalBudgetChars', c.totalBudgetChars, '예산(자)', 80)}${num('cfg-maxItemsPerAxis', c.maxItemsPerAxis, '축 상한')}${num('cfg-contextTurns', c.contextTurns, '문맥 턴')}${num('cfg-excludeRecentTurns', c.excludeRecentTurns, '제외 턴')}</div><div class="ar"><label style="width:100%">원문 태그 제외 (쉼표 구분)<br><input id="cfg-filterTags" value="${escHtml(c.filterTags)}" style="width:100%;box-sizing:border-box"></label></div><hr><div class="ar">${chk('cfg-contextCutterEnabled', c.contextCutterEnabled, 'process 컷')}${num('cfg-contextCutterMaxTokens', c.contextCutterMaxTokens, '임계 토큰', 80)}${num('cfg-contextCutterTrimPercent', c.contextCutterTrimPercent, '비율%', 55)}${num('cfg-contextCutterPreserveMessages', c.contextCutterPreserveMessages, '보호 수', 55)}${chk('cfg-contextCutterOnlyMemorized', c.contextCutterOnlyMemorized, '기억된 턴만')}</div><hr><div class="ar">${chk('cfg-embeddingEnabled', c.embeddingEnabled, '임베딩')}<label>제공자 <select id="cfg-embeddingProvider">${opts([['openai', 'OpenAI'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Ctx']], c.embeddingProvider)}</select></label>${b('test-embed', '연결 테스트')}</div><div class="ar"><input id="cfg-embeddingUrl" placeholder="Embedding URL" value="${escHtml(c.embeddingUrl)}" style="flex:2;min-width:220px"><input id="cfg-embeddingModel" placeholder="Model" value="${escHtml(c.embeddingModel)}" style="flex:1;min-width:130px">${num('cfg-embeddingDims', c.embeddingDims, 'Dims', 70)}</div><div class="ar"><input id="cfg-embeddingKey" type="password" placeholder="API Key" value="${escHtml(c.embeddingKey)}" style="flex:1">${b('save-cfg', '저장', 'pri')}</div></div>`;
+		const actOpts = [['ignoredTags', '내용 전체 제외'], ['unwrapTags', '태그만 제거'], ['sourceTags', '이 안만 분석']];
+		const srRowsHtml = state.ui.srDraft.rows.map((r, i) => `<div class="ar" style="border-bottom:1px solid #20283a;padding-bottom:6px">${r.custom ? `<input data-sr-open="${i}" placeholder="시작 표식" value="${escHtml(r.open)}" style="width:130px"><input data-sr-close="${i}" placeholder="끝 표식 (비우면 단일)" value="${escHtml(r.close)}" style="width:130px">` : `<input data-sr-val="${i}" placeholder="예: decoration 또는 <decoration>예시</decoration>" value="${escHtml(r.value)}" style="flex:1;min-width:190px">`}<label><input type="checkbox" data-sr-custom="${i}" ${r.custom ? 'checked' : ''}> 시작·끝 표식</label><select data-sr-act="${i}">${opts(actOpts, r.action)}</select>${r.control ? ab(SOURCE_CONTROL_FORMS[r.control]?.label || r.control) : ''}${b('sr-del', '삭제', 'warn', ` data-idx="${i}"`)}</div>`).join('');
+		const pv = state.ui.srPreview, sc = state.ui.srScan;
+		const pvHtml = pv ? `<div class="ak">${ab(pv.label || '미리보기')}${pv.warnings?.length ? `<span style="color:#ff8b94">${escHtml(pv.warnings.join(' '))}</span>` : ''}<pre>${escHtml(pv.text || '(분석할 내용 없음)')}</pre></div>` : '';
+		const scHtml = Array.isArray(sc) ? `<div class="ak">${sc.length ? sc.map(it => `<div class="ar" style="margin:3px 0">${ab(it.name)}${it.hint ? ab(it.hint) : ''}<span>${it.messages}건(${it.count}회)</span>${it.action ? ab(actOpts.find(x => x[0] === it.action)?.[1] || it.action, 'hit') : b('sr-quick', '+제외', '', ` data-name="${escHtml(it.name)}"`)}<code style="opacity:.8">${escHtml(it.example)}</code></div>`).join('') : '<span>발견된 태그·표식이 없습니다.</span>'}</div>` : '';
+		const srHelp = `<details><summary>규칙 사용 방법</summary><div class="ak">태그 이름(예: original), 여는 태그 또는 XML 예시를 입력하세요. 표준 태그는 닫는 태그를 자동 탐색합니다. [START]…[END]처럼 태그가 아닌 표식은 ‘시작·끝 표식’을 켜고 시작·끝 표식을 입력하세요. 적용 순서는 ‘이 안만 분석 → 내용 전체 제외 → 태그만 제거’이며 불완전·중복 선택 시 전체 본문을 유지합니다.</div></details>`;
+		const srHtml = `<div class="ak"><b>원문 분석 규칙 (LIBRA)</b> <small style="opacity:.75">${escHtml(state.ui.srStatus || '기존 기억은 유지되며 필요한 턴만 재분석하세요.')}</small></div>${srRowsHtml}<div class="ar">${b('sr-add', '+ 규칙 추가')}${b('sr-apply', '규칙 적용', 'pri')}${b('sr-preview', '현재 채팅 미리보기')}${b('sr-scan', '채팅에서 태그 찾기')}${b('sr-reset', '기본값 복원')}</div>${pvHtml}${scHtml}${srHelp}`;
+		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab('범위')}${b('set-scope', '전역', !isChatScope ? 'pri' : '', ' data-val="global"')}${b('set-scope', `현재 채팅 (${ovCount})`, isChatScope ? 'pri' : '', ' data-val="chat"')}${isChatScope && ovCount ? b('clear-chat-cfg', '채팅 설정 초기화', 'warn') : ''}</div><div class="ar">${chk('cfg-enabled', c.enabled, '활성화')}${chk('cfg-cleanContextPackets', c.cleanContextPackets !== false, '패킷 정리')}</div><div class="ar"><label>방식 <select id="cfg-packetMode">${opts([['inline', 'inline (본 응답)'], ['llm', 'llm (runLLMModel)']], c.packetMode)}</select></label>${c.packetMode === 'inline' ? chk('cfg-autoFallbackLlm', c.autoFallbackLlm, '누락 LLM 보충') : ''}<label>언어 <select id="cfg-packetLang">${opts(['source', 'ko', 'en', 'ja', 'zh'].map(x => [x, x]), c.packetLang)}</select></label></div><div class="ar"><label>LLM mode <select id="cfg-llmMode">${opts(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x]), c.llmMode)}</select></label>${c.llmMode === 'custom' ? `<input id="cfg-llmCustomMode" placeholder="custom mode" value="${escHtml(c.llmCustomMode)}" style="width:120px">` : ''}<label>기준일 <input id="cfg-storyAnchorDate" placeholder="YYYY-MM-DD" value="${escHtml(c.storyAnchorDate)}" style="width:120px"></label></div><details><summary>고급 LLM (staticModel / allowPlugins)</summary><div class="ar" style="margin-top:6px"><input id="cfg-llmStaticModel" placeholder="staticModel" value="${escHtml(c.llmStaticModel)}" style="width:170px">${chk('cfg-llmAllowPlugins', c.llmAllowPlugins, 'allowPlugins')}</div></details><hr><div class="ar">${num('cfg-totalBudgetChars', c.totalBudgetChars, '예산(자)', 80)}${num('cfg-maxItemsPerAxis', c.maxItemsPerAxis, '축 상한')}${num('cfg-contextTurns', c.contextTurns, '문맥 턴')}${num('cfg-excludeRecentTurns', c.excludeRecentTurns, '제외 턴')}</div><hr>${srHtml}<hr><div class="ar">${chk('cfg-contextCutterEnabled', c.contextCutterEnabled, 'process 컷')}${num('cfg-contextCutterMaxTokens', c.contextCutterMaxTokens, '임계 토큰', 80)}${num('cfg-contextCutterTrimPercent', c.contextCutterTrimPercent, '비율%', 55)}${num('cfg-contextCutterPreserveMessages', c.contextCutterPreserveMessages, '보호 수', 55)}${chk('cfg-contextCutterOnlyMemorized', c.contextCutterOnlyMemorized, '기억된 턴만')}</div><hr><div class="ar">${chk('cfg-embeddingEnabled', c.embeddingEnabled, '임베딩')}<label>제공자 <select id="cfg-embeddingProvider">${opts([['openai', 'OpenAI'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Ctx']], c.embeddingProvider)}</select></label>${b('test-embed', '연결 테스트')}</div><div class="ar"><input id="cfg-embeddingUrl" placeholder="Embedding URL" value="${escHtml(c.embeddingUrl)}" style="flex:2;min-width:220px"><input id="cfg-embeddingModel" placeholder="Model" value="${escHtml(c.embeddingModel)}" style="flex:1;min-width:130px">${num('cfg-embeddingDims', c.embeddingDims, 'Dims', 70)}</div><div class="ar"><input id="cfg-embeddingKey" type="password" placeholder="API Key" value="${escHtml(c.embeddingKey)}" style="flex:1">${b('save-cfg', '저장', 'pri')}</div></div>`;
 	}
+};
+const draftToSourceRules = rows => {
+	const draft = { version: 1, ignoredTags: [], unwrapTags: [], sourceTags: [], controls: [] };
+	for (const r of (rows || [])) {
+		const empty = r.custom ? !r.open.trim() && !r.close.trim() : !r.value.trim();
+		if (empty) continue;
+		const key = r.action || 'ignoredTags';
+		if (r.custom) {
+			const cf = r.control && SOURCE_CONTROL_FORMS[r.control];
+			if (cf && key === 'ignoredTags' && r.open === cf.open && r.close === cf.close) draft.controls.push(r.control);
+			else draft[key].push({ open: r.open, close: r.close });
+		} else draft[key].push(inferSourceTag(r.value));
+	}
+	return normalizeSourceRules(draft);
 };
 const handleUiClick = async e => {
 	const btn = e.target?.closest?.('button[data-act]');
@@ -2134,17 +2394,69 @@ const handleUiClick = async e => {
 	if (act === 'tab' || act === 'filter' || act === 'set-scope' || act === 'toggle') {
 		if (act === 'tab') state.ui.activeTab = btn.dataset.tab;
 		else if (act === 'filter') state.ui.filterMode = btn.dataset.val;
-		else if (act === 'set-scope') state.ui.scope = btn.dataset.val;
+		else if (act === 'set-scope') { state.ui.scope = btn.dataset.val; state.ui.srDraft = null; state.ui.srPreview = null; state.ui.srScan = null; }
 		else state.ui.expandedId = state.ui.expandedId === btn.dataset.id ? '' : btn.dataset.id;
 		return renderUiBody();
 	}
-	if (act === 'clear-chat-cfg') { await clearChatCfg(scope.chatKey); showToast('이 채팅방 설정을 초기화했습니다.'); return renderUiBody(); }
+	if (act === 'clear-chat-cfg') { await clearChatCfg(scope.chatKey); state.ui.srDraft = null; showToast('이 채팅방 설정을 초기화했습니다.'); return renderUiBody(); }
 	if (act === 'refresh-mod-rx') { await loadModuleRegex(scope.chatKey, scope.char, scope.chat, true); showToast('모듈 정규식을 새로고침했습니다.'); return renderUiBody(); }
 	if (act === 'export-file') {
 		const data = await exportChatBackup({ includeDormant: false, includeVectors: true });
 		const ok = downloadJsonFile(`araya_backup_${scope.chatKey}.json`, data);
 		showToast(ok ? `JSON 백업 완료 (${data.records.length}턴)` : '다운로드 차단됨', ok ? 'ok' : 'err');
 		return;
+	}
+	if (act === 'sr-add' && state.ui.srDraft) {
+		state.ui.srDraft.rows.push({ custom: false, value: '', open: '', close: '', action: 'ignoredTags', control: null });
+		return renderUiBody();
+	}
+	if (act === 'sr-del' && state.ui.srDraft) {
+		state.ui.srDraft.rows.splice(Number(btn.dataset.idx), 1);
+		if (!state.ui.srDraft.rows.length) state.ui.srDraft.rows.push({ custom: false, value: '', open: '', close: '', action: 'ignoredTags', control: null });
+		state.ui.srStatus = '변경한 규칙을 적용해 주세요.';
+		return renderUiBody();
+	}
+	if (act === 'sr-reset') {
+		const def = defaultSourceRules();
+		const patch = { sourceRules: def, filterTags: def.ignoredTags.join(', ') };
+		if (state.ui.scope === 'chat') await saveChatCfg(scope.chatKey, patch); else await saveCfg(patch);
+		state.ui.srDraft = null; state.ui.srPreview = null; state.ui.srStatus = '기본 규칙으로 복원했습니다.';
+		return renderUiBody();
+	}
+	if (act === 'sr-quick' && state.ui.srDraft) {
+		const nm = btn.dataset.name;
+		const rows = state.ui.srDraft.rows.filter(r => r.custom ? (r.open.trim() || r.close.trim()) : r.value.trim());
+		if (nm?.startsWith('@') && SOURCE_CONTROL_FORMS[nm.slice(1)]) {
+			const k = nm.slice(1), cf = SOURCE_CONTROL_FORMS[k];
+			rows.push({ custom: true, value: '', open: cf.open, close: cf.close, action: 'ignoredTags', control: k });
+		} else if (nm) rows.push({ custom: false, value: nm, open: '', close: '', action: 'ignoredTags', control: null });
+		rows.push({ custom: false, value: '', open: '', close: '', action: 'ignoredTags', control: null });
+		state.ui.srDraft.rows = rows; state.ui.srStatus = '변경한 규칙을 적용해 주세요.';
+		return renderUiBody();
+	}
+	if (act === 'sr-apply') {
+		try {
+			const sr = draftToSourceRules(state.ui.srDraft?.rows);
+			const patch = { sourceRules: sr, filterTags: sr.ignoredTags.filter(x => typeof x === 'string').join(', ') };
+			if (state.ui.scope === 'chat') await saveChatCfg(scope.chatKey, patch); else await saveCfg(patch);
+			state.ui.srDraft = null; state.ui.srStatus = '규칙을 적용했습니다. 기존 기억은 유지됩니다.';
+			showToast('원문 분석 규칙을 적용했습니다.');
+		} catch (err) { showToast(`규칙 오류: ${err.message}`, 'err'); }
+		return renderUiBody();
+	}
+	if (act === 'sr-preview' || act === 'sr-scan') {
+		const msgs = (Array.isArray(scope.chat?.message) ? scope.chat.message : []).map(extractMessageText).filter(Boolean);
+		try {
+			const sr = draftToSourceRules(state.ui.srDraft?.rows);
+			if (act === 'sr-scan') { state.ui.srScan = scanChatSourceTags(msgs, sr); }
+			else if (!msgs.length) { state.ui.srPreview = { label: '채팅 비어 있음', text: '', warnings: [] }; }
+			else {
+				const last = stripPacketComments(msgs[msgs.length - 1]);
+				const pj = projectSourceRules(last, sr);
+				state.ui.srPreview = { label: `최근 메시지 #${msgs.length}`, text: pj.text.replace(/\r\n/g, '\n').trim(), warnings: pj.warnings };
+			}
+		} catch (err) { showToast(`규칙 확인 필요: ${err.message}`, 'err'); }
+		return renderUiBody();
 	}
 	const store = await loadChatStore(scope.chatKey);
 	if (act === 'toggle-fav') {
@@ -2174,6 +2486,11 @@ const handleUiClick = async e => {
 	if (act === 'save-cfg' || act === 'test-embed') {
 		const qVal = id => $(id)?.value, qChk = id => Boolean($(id)?.checked);
 		const urlVal = qVal('cfg-embeddingUrl'), modelVal = qVal('cfg-embeddingModel');
+		let sr = undefined;
+		if (state.ui.srDraft) {
+			try { sr = draftToSourceRules(state.ui.srDraft.rows); }
+			catch (err) { showToast(`원문 규칙 오류: ${err.message}`, 'err'); return; }
+		}
 		const patch = {
 			enabled: qChk('cfg-enabled'), cleanContextPackets: qChk('cfg-cleanContextPackets'),
 			packetMode: qVal('cfg-packetMode'), autoFallbackLlm: $('cfg-autoFallbackLlm') ? qChk('cfg-autoFallbackLlm') : state.cfg.autoFallbackLlm,
@@ -2184,7 +2501,8 @@ const handleUiClick = async e => {
 			storyAnchorDate: String(qVal('cfg-storyAnchorDate') || '').trim(),
 			totalBudgetChars: clampInt(qVal('cfg-totalBudgetChars'), 800, 20000, 4500), maxItemsPerAxis: clampInt(qVal('cfg-maxItemsPerAxis'), 1, 12, 3),
 			contextTurns: clampInt(qVal('cfg-contextTurns'), 1, 12, 4), excludeRecentTurns: clampInt(qVal('cfg-excludeRecentTurns'), 0, 20, 4),
-			filterTags: qVal('cfg-filterTags'), contextCutterEnabled: qChk('cfg-contextCutterEnabled'),
+			...(sr ? { sourceRules: sr, filterTags: sr.ignoredTags.filter(x => typeof x === 'string').join(', ') } : {}),
+			contextCutterEnabled: qChk('cfg-contextCutterEnabled'),
 			contextCutterMaxTokens: clampInt(qVal('cfg-contextCutterMaxTokens'), 4000, 200000, 40000),
 			contextCutterTrimPercent: clampInt(qVal('cfg-contextCutterTrimPercent'), 5, 80, 30),
 			contextCutterPreserveMessages: clampInt(qVal('cfg-contextCutterPreserveMessages'), 2, 50, 6),
@@ -2194,6 +2512,7 @@ const handleUiClick = async e => {
 			embeddingDims: clampInt(qVal('cfg-embeddingDims'), 0, 8192, 0), embeddingKey: qVal('cfg-embeddingKey')
 		};
 		const eff = state.ui.scope === 'chat' ? await saveChatCfg(scope.chatKey, patch) : await saveCfg(patch);
+		state.ui.srDraft = null; state.ui.srStatus = '';
 		if (act === 'test-embed') {
 			try {
 				const v = await embedText('ARAYA embedding connectivity test', 8000, eff);
@@ -2212,10 +2531,34 @@ const ensureUiShell = doc => {
 	root.innerHTML = `<div class="ah"><b>${escHtml(PLUGIN_NAME)} v${escHtml(PLUGIN_VERSION)}</b><button data-act="close">닫기</button></div><div class="at"><button class="atb" data-act="tab" data-tab="viewer">뷰어</button><button class="atb" data-act="tab" data-tab="regex">정규식</button><button class="atb" data-act="tab" data-tab="settings">설정</button></div><div class="ll-body"></div><div id="araya-toast-root"></div>`;
 	root.addEventListener('click', handleUiClick);
 	root.addEventListener('input', e => {
-		if (e.target?.id === 'll-search') { state.ui.searchQuery = e.target.value || ''; renderUiBody(); }
+		const t = e.target;
+		if (t?.id === 'll-search') { state.ui.searchQuery = t.value || ''; renderUiBody(); return; }
+		const r = state.ui.srDraft?.rows;
+		if (!r || !t?.dataset) return;
+		if (t.dataset.srVal !== undefined) { const row = r[+t.dataset.srVal]; if (row) { row.value = t.value; state.ui.srStatus = '변경한 규칙을 적용해 주세요.'; } }
+		else if (t.dataset.srOpen !== undefined) { const row = r[+t.dataset.srOpen]; if (row) { row.open = t.value; state.ui.srStatus = '변경한 규칙을 적용해 주세요.'; } }
+		else if (t.dataset.srClose !== undefined) { const row = r[+t.dataset.srClose]; if (row) { row.close = t.value; state.ui.srStatus = '변경한 규칙을 적용해 주세요.'; } }
 	});
 	root.addEventListener('change', async e => {
 		const t = e.target;
+		if (t?.dataset?.srCustom !== undefined) {
+			const row = state.ui.srDraft?.rows?.[+t.dataset.srCustom];
+			if (row) {
+				row.custom = Boolean(t.checked);
+				if (row.custom && !row.open && !row.close && row.value.trim()) {
+					try { const nm = inferSourceTag(row.value); row.open = `<${nm}>`; row.close = `</${nm}>`; }
+					catch (_) { row.open = row.value; }
+				} else if (!row.custom && (row.open || row.close)) row.value = row.open || row.close;
+				state.ui.srStatus = '변경한 규칙을 적용해 주세요.';
+				await renderUiBody();
+			}
+			return;
+		}
+		if (t?.dataset?.srAct !== undefined) {
+			const row = state.ui.srDraft?.rows?.[+t.dataset.srAct];
+			if (row) { row.action = t.value; state.ui.srStatus = '변경한 규칙을 적용해 주세요.'; }
+			return;
+		}
 		if (t?.id === 'll-import-file') {
 			const f = t.files?.[0]; t.value = '';
 			if (!f) return;
@@ -2319,6 +2662,7 @@ return {
 const internals = {
 	PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION, CHUNK_SIZE, DEFAULT_CFG, PH_MEMORY,
 	Lru, withTimeout, fnv1a64, estimateTokens, applySourceFilter, stripPacketComments, stripArayaContextArtifacts,
+	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
 	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
 	computeStoryTimeline, hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt,
 	isOocMessage, parseFlatPacket, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
