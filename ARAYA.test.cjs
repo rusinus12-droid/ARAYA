@@ -97,6 +97,8 @@ function createMockDoc() {
     listeners: {},
     classList: {
       _set: new Set(),
+      add(cls) { this._set.add(cls); },
+      remove(cls) { this._set.delete(cls); },
       toggle(cls, on) { if (on) this._set.add(cls); else this._set.delete(cls); },
       contains(cls) { return this._set.has(cls); }
     },
@@ -588,8 +590,8 @@ async function runTests() {
     assert.match(memMsg.content, /벚꽃 나무 아래/);
   });
 
-  // 16. Slim 3-tab UI Viewer smoke test (viewer / regex / settings + XSS escape + no textarea/preview/tools)
-  await test('slim 3-tab UI viewer smoke test', async () => {
+  // 16. Slim 2-tab UI Viewer smoke test (viewer / settings + XSS escape + no textarea/regex/preview/tools)
+  await test('slim 2-tab UI viewer smoke test', async () => {
     const host = createMockHost({
       id: 'c-ui',
       message: [
@@ -1688,6 +1690,141 @@ async function runTests() {
     await rt.saveChatCfg((await rt.resolveCurrentChatScope()).chatKey, { cleanContextPackets: false });
     assert.equal(rt.handleProcessScript('본문'), '본문', 'other chat must not inherit the previous chat cut');
     assert.match(rt.handleProcessScript('a<!-- ARAYA_PKT\nS: x\n-->'), /ARAYA_PKT/, 'process hook honours per-chat cfg');
+
+    // Muted latest turn must not leak into [ACTIVE SCENE] or supersede/resolve earlier turns
+    const hMuteScene = createMockHost({
+      id: 'c-mute-scene',
+      message: [
+        { role: 'user', data: '약속' },
+        { role: 'char', data: '약속했다.\n<!-- ARAYA_PKT\nS: 광장에서 만남 약속\nLOC: 광장 | TIME: 1일차 | CAST: 아린\nE: 아린 | 파란 망토\nP: 약속 | 밤 9시 탑 앞\n-->' },
+        { role: 'user', data: '비밀' },
+        { role: 'char', data: '비밀 기지.\n<!-- ARAYA_PKT\nS: 숨기고 싶은 비밀\nLOC: 비밀기지 | TIME: 2일차 | CAST: 비밀인물\nE: 아린 | 붉은 망토\nRESOLVED: 약속\n-->' }
+      ]
+    });
+    const rtScene = createPluginRuntime(hMuteScene.api);
+    await rtScene.start();
+    await rtScene.saveCfg({ excludeRecentTurns: 0, autoSyncEnabled: false });
+    const scScene = await rtScene.resolveCurrentChatScope(true);
+    const stScene = await rtScene.loadChatStore(scScene.chatKey);
+    await rtScene.syncLiveChat(stScene, hMuteScene.state.character.chats[0]);
+    const sceneRecs = rtScene.getActiveRecords(stScene);
+    sceneRecs[1].muted = true;
+    await rtScene.syncLiveChat(stScene, hMuteScene.state.character.chats[0]);
+    assert.equal(stScene.manifest.lastSceneHead.loc, '광장');
+    const recallScene = await rtScene.buildRecallContext(stScene, [{ role: 'user', content: '아린 망토랑 약속 어디야?' }]);
+    assert.match(recallScene.block, /광장에서 만남 약속/);
+    assert.match(recallScene.block, /파란 망토/);
+    assert.match(recallScene.block, /밤 9시 탑 앞/);
+    assert.doesNotMatch(recallScene.block, /비밀기지|숨기고 싶은 비밀|붉은 망토/);
+    await rtScene.unload();
+
+    // Muted unanalyzed turn must not deadlock L1 resummarization or inflate missingVec/pendingResum
+    const resumMsgs = [
+      { role: 'user', data: '스킵' },
+      { role: 'char', data: '미분석 턴' }
+    ];
+    for (let i = 1; i <= 4; i += 1) {
+      resumMsgs.push({ role: 'user', data: `질문${i}` });
+      resumMsgs.push({ role: 'char', data: `답${i}\n<!-- ARAYA_PKT\nS: 장면${i}\nLOC: 성 | TIME: ${i}일차 | CAST: 아린\n-->` });
+    }
+    const hMuteResum = createMockHost({ id: 'c-mute-resum', message: resumMsgs });
+    hMuteResum.state.llmResponder = async payload => {
+      const txt = payload.messages.map(m => m.content).join('\n');
+      if (txt.includes('[EPISODE LOG]')) return { type: 'success', result: 'S: T2~T5 묶음 완료\nLOC: 성 | CAST: 아린' };
+      return { type: 'success', result: 'S: 분석\nLOC: 성 | TIME: 낮 | CAST: 아린' };
+    };
+    hMuteResum.state.fetchResponder = async (_url, opts) => {
+      const inp = JSON.parse(opts.body).input;
+      return { ok: true, status: 200, json: async () => ({ data: (Array.isArray(inp) ? inp : [inp]).map((_, i) => ({ index: i, embedding: [1, 0, 0, 0] })) }) };
+    };
+    const rtResum = createPluginRuntime(hMuteResum.api);
+    await rtResum.start();
+    await rtResum.saveCfg({ resumEnabled: true, resumIntervalTurns: 4, excludeRecentTurns: 0, autoSyncEnabled: false, embeddingEnabled: true, embeddingKey: 'k' });
+    const scResum = await rtResum.resolveCurrentChatScope(true);
+    const stResum = await rtResum.loadChatStore(scResum.chatKey);
+    await rtResum.syncLiveChat(stResum, hMuteResum.state.character.chats[0]);
+    const resumRecs = rtResum.getActiveRecords(stResum);
+    resumRecs[0].muted = true;
+    const resumJob = await rtResum.runMaintenanceJob('sync_all');
+    const epsResum = rtResum.getActiveEpisodes(stResum);
+    assert.equal(epsResum.length, 1);
+    assert.deepEqual(epsResum[0].turnIds, resumRecs.slice(1).map(r => r.id));
+    assert.equal(stResum.vectorsById.has(resumRecs[0].id), false);
+    for (const r of resumRecs.slice(1)) assert.equal(stResum.vectorsById.has(r.id), true);
+    assert.equal(rtResum.state.syncStatus[scResum.chatKey].missingL0, 0);
+    assert.equal(rtResum.state.syncStatus[scResum.chatKey].pendingResum, 0);
+    assert.equal(rtResum.state.syncStatus[scResum.chatKey].missingVec, 0);
+    assert.ok(resumJob.total > 0 && resumJob.done === resumJob.total, `expected sync_all progress done===total (${resumJob.done}/${resumJob.total})`);
+
+    // Missing vectors only: sync_all reports accurate done/total progress
+    stResum.vectorsById.clear();
+    const vecJob = await rtResum.runMaintenanceJob('sync_all');
+    assert.ok(vecJob.total > 0 && vecJob.done === vecJob.total, `expected vector backfill progress done===total (${vecJob.done}/${vecJob.total})`);
+
+    // Migrating a backup with a muted record clears muted on the inherited copy
+    const mutedBackup = await rtResum.exportChatBackup({ includeDormant: false, includeVectors: false });
+    assert.equal(mutedBackup.records[0].muted, true);
+    hMuteResum.state.chatIdx = 1;
+    hMuteResum.state.character.chats[1] = { id: 'c-mute-mig', message: [] };
+    await rtResum.importChatBackup(mutedBackup, 'migrate');
+    const stMig = await rtResum.loadChatStore((await rtResum.resolveCurrentChatScope(true)).chatKey);
+    const migRecs = rtResum.getActiveRecords(stMig);
+    assert.equal(migRecs[0].origin, 'inherited');
+    assert.equal(migRecs[0].muted, false);
+    await rtResum.unload();
+
+    // probeChatSwitch via scrubPacketForDisplay refreshes per-chat override & clears stale cut
+    const hProbe = createMockHost({ id: 'c-probe-0', message: [] });
+    hProbe.state.character.chats[1] = { id: 'c-probe-1', message: [] };
+    const rtProbe = createPluginRuntime(hProbe.api);
+    await rtProbe.start();
+    const sc0 = await rtProbe.resolveCurrentChatScope(true);
+    await rtProbe.syncCutVar(sc0.chatKey, 3);
+    assert.match(rtProbe.handleProcessScript('본문'), /\{\{#if/);
+    hProbe.state.chatIdx = 1;
+    await rtProbe.saveChatCfg(sc0.chatKey, { cleanContextPackets: true });
+    // Compute chat 1 key via temporary runtime so rtProbe's lastChatKey/lastChatIdx stay on chat 0
+    const rtHelper = createPluginRuntime(hProbe.api);
+    await rtHelper.start();
+    const sc1 = await rtHelper.resolveCurrentChatScope(true);
+    await rtHelper.saveChatCfg(sc1.chatKey, { cleanContextPackets: false });
+    await rtHelper.unload();
+    // Pre-populate storage via rtHelper above; verify rtProbe picks up chat 1 via scrubPacketForDisplay
+    rtProbe.scrubPacketForDisplay('표시');
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(rtProbe.handleProcessScript('본문'), '본문', 'display probe must drop chat 0 cut after switch');
+    assert.match(rtProbe.handleProcessScript('a<!-- ARAYA_PKT\nS: x\n-->'), /ARAYA_PKT/, 'display probe must load chat 1 override');
+    await rtProbe.unload();
+
+    // Danger button 2-tap (pick-file-restore) restores label immediately on confirm
+    const docBtn = createMockDoc();
+    const rtBtn = createPluginRuntime(createMockHost({ id: 'c-btn', message: [] }).api, docBtn);
+    await rtBtn.start();
+    await rtBtn.openUI();
+    const rootEl = docBtn.getElementById('araya-root');
+    const restoreBtn = {
+      dataset: { act: 'pick-file-restore' },
+      textContent: '백업으로 되돌리기',
+      classList: {
+        _s: new Set(),
+        add(c) { this._s.add(c); },
+        remove(c) { this._s.delete(c); },
+        contains(c) { return this._s.has(c); }
+      },
+      closest(sel) { return sel === '[data-act]' ? this : null; }
+    };
+    await rootEl.listeners.click[0]({ target: restoreBtn });
+    assert.equal(restoreBtn.textContent, '한 번 더 누르면 실행');
+    assert.equal(restoreBtn.classList.contains('armed'), true);
+    await rootEl.listeners.click[0]({ target: restoreBtn });
+    assert.equal(restoreBtn.textContent, '백업으로 되돌리기');
+    assert.equal(restoreBtn.classList.contains('armed'), false);
+    await rootEl.listeners.click[0]({ target: restoreBtn });
+    assert.equal(rtBtn.state.ui.armed.label, '백업으로 되돌리기');
+    await rtBtn.closeUI();
+    assert.equal(rtBtn.state.ui.armed, null);
+    await rtBtn.unload();
+
     await rt.unload();
   });
 
