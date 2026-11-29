@@ -1,12 +1,13 @@
 //@name araya
-//@display-name ARAYA v0.3.4
+//@display-name ARAYA v0.3.5
 //@api 3.0
-//@version 0.3.4
+//@version 0.3.5
+//@allowed-ipc serial_gradation_agents_for_rp
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
 (function (globalScope) {
 'use strict';
 const PLUGIN_NAME = 'ARAYA';
-const PLUGIN_VERSION = '0.3.4';
+const PLUGIN_VERSION = '0.3.5';
 const CHUNK_SIZE = 25;
 const MAX_DORMANT_RECORDS = 200;
 const CHAR_TTL_MS = 60000;
@@ -1882,7 +1883,7 @@ const unembedded = (items, vecMap, prof) => items.filter(x => !x.muted && vecMap
 const rankMap = m => new Map([...m.entries()].sort((a, b) => b[1] - a[1]).map(([id], i) => [id, i + 1]));
 // Reciprocal-rank fusion scaled to 0..1 (rank 1 in both lists = 1) so time-decay/axis/favorite bonuses stay tie-breakers.
 const rrfScore = (semRank, lexRank = 0) => (1 / (60 + semRank) + (lexRank ? 1 / (60 + lexRank) : 0)) * 30.5;
-const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null, cutInfo = null) => {
+const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null, cutInfo = null, selectionTrace = null) => {
 	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey);
 	const startedAt = Date.now();
 	const active = getActiveRecords(store);
@@ -1971,7 +1972,11 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			const parts = [];
 			if (p.loc || timeDisp !== '-' || p.cast?.length) parts.push(`LOC: ${p.loc || '-'} | TIME: ${timeDisp} | CAST: ${(p.cast || []).join(', ') || '-'}`);
 			if (p.s) parts.push(`LATEST: ${p.s}`);
-			if (parts.length) { headBlock = `[ACTIVE SCENE]\n${parts.join('\n')}`.slice(0, headBudget); break; }
+			if (parts.length) {
+				headBlock = `[ACTIVE SCENE]\n${parts.join('\n')}`.slice(0, headBudget);
+				if (selectionTrace) selectionTrace.scene = { loc: p.loc || '', time: timeDisp !== '-' ? timeDisp : '', cast: Array.isArray(p.cast) ? [...p.cast] : [], latest: p.s || '', text: headBlock };
+				break;
+			}
 		}
 	}
 	let arcBlock = '', arcCount = 0;
@@ -2011,12 +2016,16 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			const chunk = epBody.filter(Boolean).join('\n');
 			if (arcUsed + chunk.length + 14 > arcBudget) {
 				const shortChunk = `${hdr}\n${p.s || ''}`.slice(0, Math.max(0, arcBudget - arcUsed - 14));
-				if (shortChunk.length > hdr.length + 8) { arcLines.push(shortChunk); arcCount += 1; }
+				if (shortChunk.length > hdr.length + 8) {
+					arcLines.push(shortChunk); arcCount += 1;
+					if (selectionTrace) selectionTrace.arcs.push({ id: ep.id, title: hdr, summary: p.s || '', timeRange: ep.timeRange || '', pinned: Boolean(ep.favorite) });
+				}
 				break;
 			}
 			arcLines.push(chunk);
 			arcUsed += chunk.length + 2;
 			arcCount += 1;
+			if (selectionTrace) selectionTrace.arcs.push({ id: ep.id, title: hdr, summary: p.s || '', timeRange: ep.timeRange || '', pinned: Boolean(ep.favorite) });
 		}
 		if (arcLines.length) arcBlock = `[STORY ARCS]\n${arcLines.join('\n\n')}`;
 	}
@@ -2123,6 +2132,16 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			selectedByAxis[axis].push(line);
 			axisUsedChars += line.length + 1;
 			axisHitTurnIds.add(item.recordId);
+			if (selectionTrace) selectionTrace.axis.push({
+				id: item.id,
+				axis,
+				key: item.key || '',
+				text: item.rawLine,
+				turn: item.turnIdx + 1,
+				score: item.score,
+				pinned: Boolean(item.favorite),
+				msgChatIds: Array.isArray(item.rec?.msgChatIds) ? item.rec.msgChatIds.map(String) : []
+			});
 		}
 	}
 	const axisLines = [];
@@ -2158,6 +2177,15 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		rawExcerpts.push(formatted);
 		rawUsed += formatted.length + 2;
 		scoresById[hit.id].selected = true;
+		if (selectionTrace) selectionTrace.raw.push({
+			id: hit.id,
+			text: excerpt,
+			turn: hit.rec.origin === 'inherited' ? 0 : (hit.rec.turnIdx + 1),
+			timeDisplay: hit.rec.computedTime?.display || '',
+			score: hit.score,
+			pinned: Boolean(hit.rec.favorite),
+			msgChatIds: Array.isArray(hit.rec.msgChatIds) ? hit.rec.msgChatIds.map(String) : []
+		});
 	}
 	const rawBlock = rawExcerpts.length ? `[PAST EPISODES]\n${rawExcerpts.join('\n\n')}` : '';
 	const sections = [headBlock, arcBlock, axisBlock, rawBlock].filter(Boolean);
@@ -3229,6 +3257,16 @@ const HOOKS = [
 	['RisuScriptHandler', 'display', 'display'], ['RisuScriptHandler', 'process', 'process'],
 	['RisuChatListener', 'output', 'chatOutput']
 ];
+const gradiaBridge = typeof createGradiaIpcModule === 'function'
+	? createGradiaIpcModule({
+		getApi,
+		isUnloaded: () => state.unloaded,
+		resolveCurrentChatScope,
+		loadChatStore,
+		getEffectiveCfg,
+		buildRecallContext
+	})
+	: null;
 const start = async () => {
 	if (state.started) return;
 	state.started = true; state.unloaded = false;
@@ -3237,6 +3275,7 @@ const start = async () => {
 	if (!api) return;
 	state.handles = { beforeReq: handleBeforeRequest, afterReq: handleAfterRequest, display: scrubPacketForDisplay, process: handleProcessScript, chatOutput: handleChatOutput };
 	for (const [n, t, k] of HOOKS) await api[`add${n}`]?.(t, state.handles[k]);
+	await gradiaBridge?.start(api);
 	await api.registerSetting?.(PLUGIN_NAME, openUI, '📚', 'html', UI_PART_SETTING_ID);
 	await api.registerButton?.({ name: PLUGIN_NAME, icon: '📚', iconType: 'html', location: 'chat', id: UI_PART_BUTTON_ID }, openUI);
 	await api.onUnload?.(unload);
@@ -3253,6 +3292,7 @@ const unload = async () => {
 	if (!api) return;
 	const drop = async fn => { try { await fn(); } catch (_) {} };
 	for (const [n, t, k] of HOOKS) if (state.handles[k]) await drop(() => api[`remove${n}`]?.(t, state.handles[k]));
+	await drop(() => gradiaBridge?.unload(api));
 	await drop(() => api.unregisterUIPart?.(UI_PART_BUTTON_ID));
 	await drop(() => api.unregisterUIPart?.(UI_PART_SETTING_ID));
 };
@@ -3265,6 +3305,120 @@ return {
 	runMaintenanceJob, runAutoCatchup, cancelCurrentJob, exportChatBackup, importChatBackup, openUI, closeUI, renderUiBody
 };
 }
+// === OPTIONAL MODULE: GRADIA_IPC_BRIDGE (START) ===
+// Removal guide:
+// 1) Delete `//@allowed-ipc serial_gradation_agents_for_rp` in the plugin header.
+// 2) Delete this entire OPTIONAL MODULE block (START .. END).
+// Core ARAYA (`buildRecallContext`, `start`, `unload`) has zero hard dependencies on this module.
+function createGradiaIpcModule(deps) {
+	const SENDER = 'serial_gradation_agents_for_rp';
+	const REQ_CHANNEL = 'gradia_memory_read_request_v1';
+	const RES_CHANNEL = 'gradia_memory_read_response_v1';
+	const IPC_SCHEMA = 'memory-suite.gradia-plugin-read.v1';
+	const STRUCTURED_SCHEMA = 'memory-suite.structured-memory.v2';
+	const OWNER_ID = 'araya';
+	const formatStructuredPayload = (store, content, trace) => {
+		const storyClock = store?.manifest?.storyClock?.display
+			? { display: store.manifest.storyClock.display, line: `[STORY CLOCK] 현재: ${store.manifest.storyClock.display}`, estimated: false, basis: 'araya_story_clock' }
+			: null;
+		const structured = content ? {
+			schema: STRUCTURED_SCHEMA,
+			owner: OWNER_ID,
+			provenanceTag: 'ARAYA_MEMORY',
+			storyClock,
+			activeScene: trace.scene,
+			storyArcs: trace.arcs,
+			axisItems: trace.axis.map(it => ({ ...it, owner: OWNER_ID })),
+			rawEpisodes: trace.raw.map(it => ({ ...it, owner: OWNER_ID })),
+			lensNotes: []
+		} : null;
+		return { storyClock, structured };
+	};
+	const handler = async (message, metadata = {}) => {
+		const api = deps.getApi();
+		if (!api || typeof api.postPluginChannelMessage !== 'function') return;
+		if (metadata?.sender !== SENDER
+			|| message?.schema !== IPC_SCHEMA
+			|| message?.kind !== 'request'
+			|| typeof message?.id !== 'string' || !message.id || message.id.length > 160
+			|| !['describe', 'select'].includes(message.action)) return;
+		const reply = body => Promise.resolve(api.postPluginChannelMessage(SENDER, RES_CHANNEL, {
+			schema: IPC_SCHEMA,
+			kind: 'response',
+			id: message.id,
+			action: message.action,
+			...body
+		})).catch(() => {});
+		try {
+			if (deps.isUnloaded()) { await reply({ error: 'LIB_READ_CANCELED' }); return; }
+			const scope = await deps.resolveCurrentChatScope(false);
+			const characterId = String(scope?.char?.chaId || scope?.char?.id || scope?.char?.characterId || scope?.char?.uuid || scope?.char?.name || '').trim();
+			const chatId = String(scope?.chat?.id || scope?.chat?.chatId || scope?.chat?.uuid || '').trim();
+			if (!characterId || !chatId || !scope?.chatKey) { await reply({ error: 'LIB_READ_SCOPE_UNAVAILABLE' }); return; }
+			const nativeReq = message.native || {};
+			if (String(nativeReq.characterId || '') !== characterId || String(nativeReq.chatId || '') !== chatId) {
+				await reply({ error: 'LIB_READ_NATIVE_SCOPE_CHANGED' });
+				return;
+			}
+			const boundaryScope = { scopeKey: scope.chatKey, characterId, chatId };
+			if (message.action === 'describe') {
+				await reply({ result: { owner: OWNER_ID, source: 'plugin_ipc', readOnly: true, scope: boundaryScope } });
+				return;
+			}
+			if (typeof message.queryText !== 'string' || message.queryText.length > 16384) {
+				await reply({ error: 'LIB_READ_REQUEST_INVALID' });
+				return;
+			}
+			const store = await deps.loadChatStore(scope.chatKey);
+			const rawChatMsgs = Array.isArray(scope.chat?.message) ? scope.chat.message : (Array.isArray(scope.chat?.messages) ? scope.chat.messages : []);
+			const visibleSet = new Set(Array.isArray(message.visibleMessageIds) ? message.visibleMessageIds.map(String) : []);
+			const mapped = rawChatMsgs.map((row, idx) => ({
+				role: /^(?:user|human)$/i.test(String(row?.role || '')) ? 'user' : 'assistant',
+				content: String(row?.data ?? row?.content ?? ''),
+				...(row?.chatId || row?.messageId ? { chatId: String(row.chatId || row.messageId) } : { chatId: `idx-${idx}` })
+			}));
+			const recentTurns = Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns > 0 ? message.recentChatTurns : 0;
+			const trimmed = visibleSet.size > 0
+				? mapped.filter(m => visibleSet.has(m.chatId))
+				: (recentTurns > 0 ? mapped.slice(-(recentTurns * 2)) : mapped.slice(-8));
+			const reqMsgs = [...trimmed, { role: 'user', content: message.queryText }];
+			const cfg = await deps.getEffectiveCfg(scope.chatKey);
+			const recallBudgetChars = Number(message.recallBudgetChars || 0);
+			const readOnlyCfg = {
+				...cfg,
+				embeddingEnabled: false,
+				...(Number.isSafeInteger(recallBudgetChars) && recallBudgetChars > 0
+					? { totalBudgetChars: Math.min(Number(cfg.totalBudgetChars || 4500), recallBudgetChars) }
+					: {})
+			};
+			const trace = { scene: null, arcs: [], axis: [], raw: [] };
+			const recalled = await deps.buildRecallContext(store, reqMsgs, readOnlyCfg, null, null, trace);
+			const content = String(recalled?.block || '').trim();
+			const { storyClock, structured } = formatStructuredPayload(store, content, trace);
+			await reply({
+				result: {
+					owner: OWNER_ID,
+					source: 'plugin_ipc',
+					readOnly: true,
+					scope: boundaryScope,
+					engine: { source: 'owner_selection' },
+					content,
+					...(content && storyClock ? { storyClock } : {}),
+					...(content && structured ? { structured } : {})
+				}
+			});
+		} catch (error) {
+			await reply({ error: /^LIB_READ_[A-Z_]+$/.test(error?.code || '') ? error.code : 'LIB_READ_OWNER_UNAVAILABLE' });
+		}
+	};
+	return {
+		channel: REQ_CHANNEL,
+		handler,
+		start: async api => { await api?.addPluginChannelListener?.(REQ_CHANNEL, handler); },
+		unload: async api => { try { await api?.removePluginChannelListener?.(REQ_CHANNEL, handler); } catch (_) {} }
+	};
+}
+// === OPTIONAL MODULE: GRADIA_IPC_BRIDGE (END) ===
 const internals = {
 	PLUGIN_NAME, PLUGIN_VERSION, CHUNK_SIZE, DEFAULT_CFG, PH_MEMORY,
 	Lru, withTimeout, fnv1a64, estimateTokens, applySourceFilter, stripPacketComments, stripLegacyHayakuPackets, stripArayaContextArtifacts,
@@ -3274,7 +3428,8 @@ const internals = {
 	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt, isSyntheticUserMeta, formatAxisItem, isStaleTransientPending, trimChatForInFlightReroll,
 	isOocMessage, parseFlatPacket, formatInlinePacketComment, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
 	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
-	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages
+	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages,
+	...(typeof createGradiaIpcModule === 'function' ? { createGradiaIpcModule } : {})
 };
 if (isCommonJs) {
 	module.exports = { createPluginRuntime, internals };

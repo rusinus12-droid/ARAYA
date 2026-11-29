@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const pluginPath = path.join(__dirname, 'ARAYA.js');
 const { createPluginRuntime, internals } = require(pluginPath);
@@ -12,7 +13,7 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
   const localStorageMap = new Map();
   const hooks = {
     beforeRequest: [], afterRequest: [], display: [], process: [], chatOutput: [],
-    settings: new Map(), buttons: new Map(), unload: []
+    pluginChannels: new Map(), settings: new Map(), buttons: new Map(), unload: []
   };
   const state = {
     charIdx: 0,
@@ -24,6 +25,7 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
     llmResponder: async () => ({ type: 'success', result: 'S: 기본 요약\nLOC: 광장 | TIME: 낮 | CAST: 아린, 유저' }),
     fetchCalls: [],
     fetchResponder: async () => ({ ok: true, status: 200, json: async () => ({ data: [{ embedding: [1, 0, 0, 0] }] }) }),
+    ipcMessages: [],
     setChatCalls: [],
     setChatResponder: null,
     chatVars: {},
@@ -49,6 +51,19 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
     async removeRisuScriptHandler(mode, fn) { if (mode === 'display' || mode === 'process') hooks[mode] = hooks[mode].filter(x => x !== fn); },
     async addRisuChatListener(mode, fn) { if (mode === 'output') hooks.chatOutput.push(fn); },
     async removeRisuChatListener(mode, fn) { if (mode === 'output') hooks.chatOutput = hooks.chatOutput.filter(x => x !== fn); },
+    async addPluginChannelListener(ch, fn) {
+      if (!hooks.pluginChannels.has(ch)) hooks.pluginChannels.set(ch, []);
+      hooks.pluginChannels.get(ch).push(fn);
+    },
+    async removePluginChannelListener(ch, fn) {
+      if (!hooks.pluginChannels.has(ch)) return;
+      const next = hooks.pluginChannels.get(ch).filter(x => x !== fn);
+      if (next.length) hooks.pluginChannels.set(ch, next);
+      else hooks.pluginChannels.delete(ch);
+    },
+    async postPluginChannelMessage(target, channel, payload) {
+      state.ipcMessages.push({ target, channel, payload });
+    },
     async registerSetting(name, cb, icon, iconType, id) { hooks.settings.set(id, { name, cb }); return { id }; },
     async registerButton(arg, cb) { hooks.buttons.set(arg.id, { arg, cb }); return { id: arg.id }; },
     async unregisterUIPart(id) { hooks.settings.delete(id); hooks.buttons.delete(id); },
@@ -128,7 +143,7 @@ async function runTests() {
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
-    assert.match(head, /^\/\/@version\s+0\.3\.4/m);
+    assert.match(head, /^\/\/@version\s+0\.3\.5/m);
     assert.match(head, /^\/\/@update-url\s+https:\/\/raw\.githubusercontent\.com\/rusinus12-droid\/ARAYA\/refs\/heads\/main\/ARAYA\.js$/m);
   });
 
@@ -1933,6 +1948,127 @@ async function runTests() {
     assert.equal(activeRecsC[activeRecsC.length - 1].packet.loc, '공원');
     await rtC.unload();
     await rt.unload();
+  });
+
+  // 36. Optional GRADIA IPC bridge modularity, wire contract, and clean removability
+  await test('optional GRADIA IPC bridge handles describe/select/guards and is cleanly removable', async () => {
+    const src = fs.readFileSync(pluginPath, 'utf8');
+    assert.match(src, /^\/\/@allowed-ipc\s+serial_gradation_agents_for_rp$/m);
+    assert.equal(typeof internals.createGradiaIpcModule, 'function');
+
+    const chat = {
+      id: 'chat-gradia-1',
+      message: [
+        { chatId: 'gu1', role: 'user', data: '은열쇠를 어디에 두었지?' },
+        { chatId: 'ga1', role: 'char', data: '서재 책상 서랍에 넣어 두었다.\n<!-- ARAYA_PKT\nS: 서재 서랍에 은열쇠 보관\nLOC: 서재 | TIME: 2026-06-01 20:10 | CAST: 아린, 유저\nE: 아린 | 은열쇠를 서재 서랍에 보관함\nP: 은열쇠 | 밤 10시 전까지 지하실 문을 열어야 함\n-->' },
+        { chatId: 'gu2', role: 'user', data: '방으로 돌아갈까?' },
+        { chatId: 'ga2', role: 'char', data: '그래, 2층 복도로 가자.\n<!-- ARAYA_PKT\nS: 2층 복도로 이동 결정\nLOC: 복도 | TIME: 2026-06-01 20:20 | CAST: 아린, 유저\n-->' }
+      ]
+    };
+    const host = createMockHost(chat);
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 1, embeddingEnabled: true, embeddingKey: 'test-key' });
+
+    const listeners = host.hooks.pluginChannels.get('gradia_memory_read_request_v1');
+    assert.ok(Array.isArray(listeners) && listeners.length === 1, 'start() must register GRADIA IPC listener');
+    const ipcHandler = listeners[0];
+
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, chat);
+
+    // Core buildRecallContext without selectionTrace must not attach GRADIA-specific structured/storyClock
+    const plainRecall = await rt.buildRecallContext(st, [{ role: 'user', content: '은열쇠 서랍' }], { ...rt.state.cfg, embeddingEnabled: false });
+    assert.equal('structured' in plainRecall, false);
+    assert.equal('storyClock' in plainRecall, false);
+
+    // Unknown sender / wrong schema / invalid action are silently ignored
+    await ipcHandler({ schema: 'memory-suite.gradia-plugin-read.v1', kind: 'request', id: 'bad-1', action: 'describe' }, { sender: 'other_plugin' });
+    await ipcHandler({ schema: 'wrong.schema', kind: 'request', id: 'bad-2', action: 'describe' }, { sender: 'serial_gradation_agents_for_rp' });
+    await ipcHandler({ schema: 'memory-suite.gradia-plugin-read.v1', kind: 'request', id: 'bad-3', action: 'mutate' }, { sender: 'serial_gradation_agents_for_rp' });
+    assert.equal(host.state.ipcMessages.length, 0);
+
+    // Scope mismatch error
+    await ipcHandler({
+      schema: 'memory-suite.gradia-plugin-read.v1',
+      kind: 'request',
+      id: 'req-mismatch',
+      action: 'describe',
+      native: { characterId: 'wrong-char', chatId: 'chat-gradia-1' }
+    }, { sender: 'serial_gradation_agents_for_rp' });
+    assert.equal(host.state.ipcMessages.pop().payload.error, 'LIB_READ_NATIVE_SCOPE_CHANGED');
+
+    // describe success
+    await ipcHandler({
+      schema: 'memory-suite.gradia-plugin-read.v1',
+      kind: 'request',
+      id: 'req-desc',
+      action: 'describe',
+      native: { characterId: 'char-arin', chatId: 'chat-gradia-1' }
+    }, { sender: 'serial_gradation_agents_for_rp' });
+    const descReply = host.state.ipcMessages.pop();
+    assert.equal(descReply.target, 'serial_gradation_agents_for_rp');
+    assert.equal(descReply.channel, 'gradia_memory_read_response_v1');
+    assert.equal(descReply.payload.result.owner, 'araya');
+    assert.equal(descReply.payload.result.readOnly, true);
+    assert.equal(descReply.payload.result.scope.scopeKey, sc.chatKey);
+
+    // select success: returns structured + storyClock, enforces embeddingEnabled: false, respects budget & visibleMessageIds
+    host.state.fetchCalls.length = 0;
+    await ipcHandler({
+      schema: 'memory-suite.gradia-plugin-read.v1',
+      kind: 'request',
+      id: 'req-sel',
+      action: 'select',
+      queryText: '은열쇠 서재 서랍 지하실',
+      visibleMessageIds: ['gu2', 'ga2'],
+      recallBudgetChars: 1200,
+      native: { characterId: 'char-arin', chatId: 'chat-gradia-1' }
+    }, { sender: 'serial_gradation_agents_for_rp' });
+    const selReply = host.state.ipcMessages.pop();
+    assert.equal(host.state.fetchCalls.length, 0, 'read-only IPC select must disable embedding network calls');
+    assert.equal(selReply.payload.result.owner, 'araya');
+    assert.equal(selReply.payload.result.engine.source, 'owner_selection');
+    assert.match(selReply.payload.result.content, /은열쇠/);
+    assert.ok(selReply.payload.result.content.length <= 1250);
+    assert.equal(selReply.payload.result.storyClock.basis, 'araya_story_clock');
+    assert.equal(selReply.payload.result.structured.schema, 'memory-suite.structured-memory.v2');
+    assert.equal(selReply.payload.result.structured.owner, 'araya');
+    assert.ok(selReply.payload.result.structured.activeScene);
+    assert.ok(selReply.payload.result.structured.axisItems.length >= 1);
+    assert.ok(selReply.payload.result.structured.rawEpisodes.length >= 1);
+
+    await rt.unload();
+    assert.equal(host.hooks.pluginChannels.size, 0, 'unload() must remove GRADIA IPC listener');
+
+    // Clean removability check: strip header directive + OPTIONAL MODULE block and run in fresh VM
+    const strippedSrc = src
+      .replace(/^\/\/@allowed-ipc\s+serial_gradation_agents_for_rp\r?\n/m, '')
+      .replace(/\/\/ === OPTIONAL MODULE: GRADIA_IPC_BRIDGE \(START\) ===[\s\S]*?\/\/ === OPTIONAL MODULE: GRADIA_IPC_BRIDGE \(END\) ===\r?\n/, '');
+    assert.ok(strippedSrc.length < src.length - 3000, 'Stripped source must remove the optional GRADIA module block');
+    assert.doesNotMatch(strippedSrc, /serial_gradation_agents_for_rp|gradia_memory_read/);
+
+    const mod = { exports: {} };
+    vm.runInNewContext(strippedSrc, {
+      module: mod,
+      exports: mod.exports,
+      globalThis: globalThis,
+      console, TextEncoder, TextDecoder, URL, Math, Date, JSON, Promise, Set, Map, RegExp, Array, Object, Number, String, Boolean, Error, Int8Array,
+      setTimeout, clearTimeout
+    }, { filename: 'ARAYA.stripped.js' });
+
+    assert.equal(mod.exports.internals.createGradiaIpcModule, undefined);
+    const strippedHost = createMockHost(chat);
+    const strippedRt = mod.exports.createPluginRuntime(strippedHost.api);
+    await strippedRt.start();
+    assert.equal(strippedHost.hooks.pluginChannels.size, 0);
+    const strippedOut = await strippedRt.handleBeforeRequest([
+      { role: 'system', content: 'SYS' },
+      { role: 'user', content: '은열쇠 어디 있지?', memo: 'gu2' }
+    ], 'model');
+    assert.ok(strippedOut.some(m => m.role === 'system' && m.content.includes('<ARAYA_MEMORY>')));
+    await strippedRt.unload();
   });
 
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);
