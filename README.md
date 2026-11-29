@@ -1,0 +1,19 @@
+# ARAYA v0.3.0
+
+외부 서버 없이 RisuAI `@api 3.0` 환경에서 단독 실행되는 경량 장기 기억 플러그인입니다.
+
+## 주요 기능
+
+- **4축 요약 + 원문 하이브리드 리콜**: `E`(인물/상태) · `W`(세계/장소) · `N`(사건/단서) · `P`(목표/제약) 4축 인덱스와 과거 원문 발췌(`Flashback Raw Recall`)를 예산 내에서 결합 주입
+- **RisuAI CBS / `editprocess` 정규식 파이프라인**: 캐릭터·모듈·채팅방 업로드 `editprocess` 정규식(`<move_top>`, `<move_bottom>`, `<order N>`, `<cbs>`, `<no_g>`, `<no_end_nl>` 등)과 CBS 처리 및 정규식 변경 시 기존 기억 재결합 보존
+- **하이브리드 Story Time 엔진**: 누적 시계 계산, 야간 경계 롤오버(`밤 → 아침 = +1일`), 과거 회상 역행 방지, 뒤늦은 기준일 소급 적용, 리롤/롤백 시계 되감기, JSON 이사 시 `storyClockSeed` 계승
+- **2-Source 유저 입력 인식 & `model`/`main` 게이팅**: `chat.message` 우선(`Chat-First`) + 미커밋 provenance(`Request-Delta`) 및 `<Current Input>` 래퍼 조합, 보조 프롬프트 차단, 프리필 앞 정확한 기억 주입
+- **2계층 `process` 컨텍스트 커터**: 배치 토큰 컷(`araya_cut` CBS 변수 + `process` 훅 1차 래핑 + `beforeRequest` 2차 드롭) 및 롤백 자동 복원
+- **3탭 경량 UI & 저장소**: `뷰어 / 정규식 / 설정` 3탭 UI, 청크 분할 `pluginStorage` + `getLocalPluginStorage()` Int8 벡터 분리 저장, 다국어 임베딩 API(OpenAI/Voyage/Voyage Context), JSON 파일 백업/이사/복원
+
+## 테스트 및 확인
+
+```bash
+npm run check
+npm test
+```

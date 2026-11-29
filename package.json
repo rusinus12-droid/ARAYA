@@ -1,0 +1,11 @@
+{
+  "name": "araya",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Standalone zero-server RisuAI @api 3.0 memory plugin",
+  "main": "ARAYA.js",
+  "scripts": {
+    "check": "node --check ARAYA.js",
+    "test": "node ARAYA.test.cjs"
+  }
+}
