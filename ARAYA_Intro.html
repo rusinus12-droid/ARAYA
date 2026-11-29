@@ -1,0 +1,297 @@
+<div style="max-width:980px;margin:0 auto;padding:34px 26px;background:linear-gradient(180deg,#0b101d 0%,#121a2d 48%,#0d1322 100%);border:1px solid #2b3b5c;border-radius:28px;box-shadow:0 26px 80px rgba(0,0,0,.46);color:#e9eef8;font-family:'Pretendard','SUIT','Apple SD Gothic Neo','Malgun Gothic',sans-serif;line-height:1.84;word-break:keep-all;">
+	<div style="display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:999px;background:rgba(143,180,255,.13);border:1px solid rgba(143,180,255,.34);color:#a7c4ff;font-size:12px;font-weight:900;letter-spacing:.08em;text-transform:uppercase;">📚 RisuAI @api 3.0 Plugin &middot; Standalone Zero-Server Memory Engine v0.3.2</div>
+
+	<h1 style="margin:18px 0 12px;font-size:40px;line-height:1.18;letter-spacing:-0.04em;color:#fff;font-weight:950;">무거운 서고 대신 단 한 권의 현장 수첩, <span style="color:#8fb4ff;">ARAYA(아라야)</span>
+		<br><span style="font-size:24px;color:#f2cb7a;font-weight:800;">서버도, 다중 플러그인도 없이 170KB 단일 파일로 작동하는 RisuAI 장기기억</span></h1>
+
+	<div style="margin:18px 0 26px;padding:22px 24px;border-radius:22px;background:linear-gradient(135deg,rgba(47,82,158,.24),rgba(141,226,190,.08));border:1px solid rgba(143,180,255,.26);">
+		<p style="margin:0 0 12px;color:#eff4fd;font-size:15.5px;"><strong>Librarian System(LIB)</strong>이 로컬 Node.js + SQLite WAL 서버와 6개 플러그인이 맞물려 돌아가는 정교한 대도서관이라면, <strong style="color:#8fb4ff;">ARAYA(아라야)</strong>는 그 방대한 아키텍처의 핵심 검증기들만 추출해 <strong>외부 서버 제로 &middot; 단일 JS 파일(약 170KB)</strong>에 압축한 현장형 독립 기억 엔진입니다.</p>
+		<p style="margin:0 0 12px;color:#d1dcf0;font-size:15.1px;">모바일 웹뷰&middot;클라우드 호스팅&middot;사이드카 미설치 환경에서도 <code style="padding:2px 6px;border-radius:6px;background:rgba(255,255,255,.08);color:#8de2be;">ARAYA.js</code> 파일 하나만 올리면 바로 동작합니다. 본 응답에 <strong>초경량 플랫 패킷(inline)</strong>을 실어 추가 API 호출 없이 기억을 쌓고, 누락된 턴이나 16턴 단위 <strong>에피소드 재요약(L1 아크)</strong>, 임베딩 벡터 백필은 백그라운드 <strong>3단계 자동 최신화(CAS)</strong>가 알아서 메워 줍니다.</p>
+		<p style="margin:0;color:#d1dcf0;font-size:15.1px;">대신 그 대가로 <strong style="color:#f39aa6;">LIB가 가진 정본 상태 투영&middot;인물 사전&middot;로컬 SQLite 무제한 용량과 대도서관 생태계(GRADIA&middot;LIA&middot;RE:TRACE)</strong>는 의도적으로 내려놓았습니다. 아래에서 아라야의 구조와 LIB 대비 얻은 점&middot;잃은 점을 숨김없이 비교해 드립니다.</p>
+	</div>
+
+	<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:0 0 32px;">
+		<div style="padding:15px 16px;border-radius:18px;background:rgba(143,180,255,.07);border:1px solid rgba(143,180,255,.22);">
+			<div style="font-size:11.5px;color:#8fb4ff;text-transform:uppercase;letter-spacing:.08em;font-weight:800;">Zero-Server Single Plugin</div>
+			<div style="margin-top:6px;font-size:17.5px;font-weight:900;color:#fff;">서버 없음 &middot; 약 170KB 단일 파일</div>
+			<div style="margin-top:3px;font-size:13px;color:#b8c7e0;">브라우저&middot;모바일&middot;원클릭 <code>@update-url</code> 지원</div>
+		</div>
+		<div style="padding:15px 16px;border-radius:18px;background:rgba(141,226,190,.07);border:1px solid rgba(141,226,190,.22);">
+			<div style="font-size:11.5px;color:#8de2be;text-transform:uppercase;letter-spacing:.08em;font-weight:800;">L0 + L1 Hybrid Architecture</div>
+			<div style="margin-top:6px;font-size:17.5px;font-weight:900;color:#fff;">4축 요약 &times; 16턴 아크 &times; 원문</div>
+			<div style="margin-top:3px;font-size:13px;color:#bfd7cd;">BM25 + Int8 벡터 RRF &middot; 자동 최신화 &amp; CAS 복원</div>
+		</div>
+		<div style="padding:15px 16px;border-radius:18px;background:rgba(242,203,122,.07);border:1px solid rgba(242,203,122,.24);">
+			<div style="font-size:11.5px;color:#f2cb7a;text-transform:uppercase;letter-spacing:.08em;font-weight:800;">LIB Provenance &amp; Guards</div>
+			<div style="margin-top:6px;font-size:17.5px;font-weight:900;color:#fff;">LIBRA 규칙 &middot; 시계 &middot; 2계층 커터</div>
+			<div style="margin-top:3px;font-size:13px;color:#dbd1ba;"><code>chainHash</code> 세계선 격리 &middot; 가시/해소 중복 억제</div>
+		</div>
+	</div>
+
+	<!-- 섹션 1: 동작 원리 -->
+	<div style="display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;">
+		<div style="width:46px;height:46px;border-radius:14px;background:#294885;border:1px solid rgba(143,180,255,.38);color:#f2cb7a;display:flex;align-items:center;justify-content:center;font-size:21px;font-weight:950;">1</div>
+		<div style="flex:1;min-width:220px;">
+			<div style="font-size:11.5px;font-weight:900;color:#8fb4ff;letter-spacing:.08em;text-transform:uppercase;">How ARAYA Works</div>
+			<h2 style="margin:2px 0 4px;font-size:27px;line-height:1.2;color:#fff;letter-spacing:-.03em;">아라야의 4단계 기억 파이프라인</h2>
+		</div>
+	</div>
+
+	<p style="margin:14px 0 0;color:#cfdaec;font-size:14.9px;">아라야는 매 턴의 대화를 <strong>L0 4축 플랫 패킷</strong>(<code>E</code> 인물&middot;관계, <code>W</code> 세계&middot;장소, <code>N</code> 사건&middot;단서, <code>P</code> 목표&middot;제약)으로 구조화해 저장하고, 16턴이 쌓이면 상위 <strong>L1 에피소드 아크(<code>[STORY ARCS]</code>)</strong>로 재요약합니다. 요청 직전에는 이 계층 요약과 과거 원문 발췌(<code>[PAST EPISODES]</code>)를 정해진 글자 예산 안에 맞춰 <code>&lt;ARAYA_MEMORY&gt;</code> 블록으로 조립합니다.</p>
+
+	<div style="margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:10px;">
+		<div style="padding:15px;border-radius:16px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);">
+			<div style="color:#f2cb7a;font-size:11.5px;font-weight:900;">STEP 01 &middot; WORLDLINE SYNC</div>
+			<div style="margin-top:4px;color:#fff;font-size:17px;font-weight:900;">원문 정화 &amp; 세계선 동기화</div>
+			<p style="margin:6px 0 0;color:#c2cfe3;font-size:13.3px;">RisuAI CBS와 <code>editprocess</code> 정규식, <strong>LIBRA 원문 분석 규칙</strong>(<code>ignored/unwrap/sourceTags</code>)을 통과한 본문만 추출해 FNV-1a <code>chainHash</code>로 세계선을 판별합니다. 리롤&middot;스왑 시 이전 분기는 비활성 격리됩니다.</p>
+		</div>
+		<div style="padding:15px;border-radius:16px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);">
+			<div style="color:#8de2be;font-size:11.5px;font-weight:900;">STEP 02 &middot; HYBRID RECALL</div>
+			<div style="margin-top:4px;color:#fff;font-size:17px;font-weight:900;">계층 리콜 &amp; 다중 중복 억제</div>
+			<p style="margin:6px 0 0;color:#c2cfe3;font-size:13.3px;"><strong>BM25(단어+2음절)</strong>와 <strong>Int8 임베딩 코사인</strong>을 RRF로 결합합니다. 이미 대화창에 보이는 턴, 새 턴으로 갱신된 <code>E/W/P</code> 키, <code>RESOLVED</code>로 해소된 훅은 자동 제외해 토큰 낭비를 막습니다.</p>
+		</div>
+		<div style="padding:15px;border-radius:16px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);">
+			<div style="color:#8fb4ff;font-size:11.5px;font-weight:900;">STEP 03 &middot; GATE &amp; CUTTER</div>
+			<div style="margin-top:4px;color:#fff;font-size:17px;font-weight:900;">입력 게이팅 &amp; 2계층 커터</div>
+			<p style="margin:6px 0 0;color:#c2cfe3;font-size:13.3px;"><code>model/main</code> 요청만 허용하고 번역&middot;삽화&middot;합성 유저 메타는 차단합니다. 문맥이 임계 토큰을 넘으면 <code>araya_cut</code> 변수와 <code>beforeRequest</code> 2계층 커터가 기억 완료 턴부터 오래된 구간을 잘라 줍니다.</p>
+		</div>
+		<div style="padding:15px;border-radius:16px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);">
+			<div style="color:#f2cb7a;font-size:11.5px;font-weight:900;">STEP 04 &middot; 3-STAGE CATCH-UP</div>
+			<div style="margin-top:4px;color:#fff;font-size:17px;font-weight:900;">응답 후 자동 최신화 (CAS)</div>
+			<p style="margin:6px 0 0;color:#c2cfe3;font-size:13.3px;">응답이 끝나면 &oplus; 누락 L0 패킷 생성(인라인 모드일 땐 원문 동시성 검증 후 <code>&lt;!-- ARAYA_PKT --&gt;</code> 역기록) &oplus; 16턴 L1 재요약 &oplus; L0/L1 임베딩 백필을 백그라운드에서 실행합니다.</p>
+		</div>
+	</div>
+
+	<!-- 메모리 주입 미리보기 -->
+	<div style="margin-top:14px;padding:17px 20px;border-radius:18px;background:rgba(8,12,24,.68);border:1px solid rgba(143,180,255,.24);">
+		<div style="color:#f2cb7a;font-weight:900;font-size:14.2px;">📖 실제로 모델에 주입되는 &lt;ARAYA_MEMORY&gt; 구조</div>
+		<pre style="margin:10px 0 0;padding:12px 14px;border-radius:12px;background:rgba(0,0,0,.38);border:1px solid rgba(143,180,255,.18);color:#c7d8f7;font-size:12.3px;line-height:1.58;overflow-x:auto;white-space:pre-wrap;">&lt;ARAYA_MEMORY&gt;
+[ACTIVE SCENE]
+LOC: 동아리실 | TIME: 2일차 19:40 | CAST: 유저, 혜연
+LATEST: 혜연이 내민 친구 추가 화면의 수락 여부를 두고 대화가 이어짐
+
+[STORY ARCS]
+[EP1 &middot; T1~T16 &middot; 1일차 09:00 ~ 1일차 22:10]
+초반 입학식부터 분실 열쇠 추적까지의 핵심 사건 요약...
+- RESOLVED: 창고 열쇠 주인 찾기
+
+[AXIS SUMMARY]
+[E]
+- [T18] 혜연 | 귀가 후 거리 두기 유지 중
+[N]
+- [T14] 40분 정리 약속 | 금요일 밤까지 회의실 정리 약속
+
+[PAST EPISODES]
+[T14 &middot; 2일차 14:20]
+U: 회의실 열쇠는 내가 맡아 둘게. / A: "고마워, 대신 금요일 밤 전엔 꼭 정리하자."
+&lt;/ARAYA_MEMORY&gt;</pre>
+	</div>
+
+	<div style="height:32px;"></div>
+
+	<!-- 섹션 2: 핵심 비교표 (LIB 대비 강점과 잃은 점) -->
+	<div style="display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;">
+		<div style="width:46px;height:46px;border-radius:14px;background:#7b5c22;border:1px solid rgba(242,203,122,.4);color:#fff;display:flex;align-items:center;justify-content:center;font-size:21px;font-weight:950;">2</div>
+		<div style="flex:1;min-width:220px;">
+			<div style="font-size:11.5px;font-weight:900;color:#f2cb7a;letter-spacing:.08em;text-transform:uppercase;">ARAYA v0.3.2 vs Librarian System v1.6.0</div>
+			<h2 style="margin:2px 0 4px;font-size:27px;line-height:1.2;color:#fff;letter-spacing:-.03em;">LIB 대비 얻은 강점과 잃은 점 — 정직한 비교표</h2>
+		</div>
+	</div>
+
+	<p style="margin:14px 0 0;color:#cfdaec;font-size:14.9px;">아라야는 &ldquo;LIB를 완벽히 대체하는 상위 호환&rdquo;을 목표로 만든 도구가 아닙니다. <strong>로컬 서버와 6개 플러그인을 운영하기 어려운 환경</strong>에서도 LIB 수준의 기억 질서와 회상 품질을 최대한 보존하기 위해, <strong style="color:#8de2be;">무엇을 가볍게 얻었고</strong> <strong style="color:#f39aa6;">무엇을 과감히 포기했는지</strong>를 명확히 구분했습니다.</p>
+
+	<!-- 요약 2단 카드: 얻은 점 vs 잃은 점 -->
+	<div style="margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;">
+		<div style="padding:18px;border-radius:18px;background:rgba(141,226,190,.07);border:1px solid rgba(141,226,190,.28);">
+			<div style="color:#8de2be;font-weight:950;font-size:16px;">▲ LIB 대비 아라야가 얻은 강점</div>
+			<ul style="margin:10px 0 0;padding-left:18px;color:#d6ebe2;font-size:13.6px;">
+				<li><strong>설치&middot;실행 마찰 제로</strong>: Node.js&middot;SQLite 서버와 6개 플러그인 대신 <code>ARAYA.js</code> 1개(~170KB)로 어디서나 실행</li>
+				<li><strong>API 비용 절감(인라인 기본)</strong>: 본 응답 끝에 플랫 패킷을 실어 평시 보조 LLM 호출이 0회</li>
+				<li><strong>완전 자동 최신화 + 인라인 CAS 역기록</strong>: 누락 턴 복구&middot;16턴 L1 재요약&middot;임베딩 백필을 백그라운드 자동 처리</li>
+				<li><strong>공격적 중복 억제</strong>: 가시 턴 전체, 갱신된 <code>E/W/P</code> 키, <code>RESOLVED</code> 훅, 중복 접두사 키까지 한 번에 정리</li>
+				<li><strong>단일 UI&middot;경량 오버헤드</strong>: 기억 뷰어&middot;정규식&middot;설정이 3탭 창 하나에 통합되어 상태 동기화 충돌이 없음</li>
+			</ul>
+		</div>
+		<div style="padding:18px;border-radius:18px;background:rgba(243,154,166,.07);border:1px solid rgba(243,154,166,.28);">
+			<div style="color:#f39aa6;font-weight:950;font-size:16px;">▼ LIB 대비 아라야가 잃은 점</div>
+			<ul style="margin:10px 0 0;padding-left:18px;color:#eed7dc;font-size:13.6px;">
+				<li><strong>원문 대조 기반 정본 상태 투영 없음</strong>: LIBRA처럼 정본 엔트리&middot;Micro를 원문 증거와 일일이 대조&middot;투영&middot;렌즈 분기하지 않음</li>
+				<li><strong>SQLite WAL 무제한 영속 저장 없음</strong>: RisuAI <code>pluginStorage</code>(25턴 청크)&middot;<code>localPluginStorage</code>에 의존해 초장편(수천 턴) 확장성은 서버 DB보다 낮음</li>
+				<li><strong>전용 HAYAKU 시공간&middot;장면 밖 원장 없음</strong>: 인물별 이동 동선(<code>Zero-Bilocation</code>)과 세밀한 세계선 노드 그래프가 축약됨</li>
+				<li><strong>Flashback 인물 사전&middot;정밀 컷오버 없음</strong>: 전용 인물 사전(<code>NPCLIST</code>)과 확인형 유지보수 파이프라인이 생략됨</li>
+				<li><strong>생태계 플러그인 연동 불가</strong>: <strong>GRADIA</strong>(다단계 사서 마감), <strong>LIA</strong>(로컬 페르소나), <strong>RE:TRACE</strong>(다중 소유자 통합 인계)와 직접 연동되지 않음</li>
+			</ul>
+		</div>
+	</div>
+
+	<!-- 상세 비교 테이블 -->
+	<div style="margin-top:16px;overflow-x:auto;border-radius:18px;border:1px solid rgba(143,180,255,.24);background:rgba(8,12,24,.72);">
+		<table style="width:100%;min-width:740px;border-collapse:collapse;font-size:13.4px;text-align:left;">
+			<thead>
+				<tr style="background:rgba(143,180,255,.12);color:#fff;border-bottom:1px solid rgba(143,180,255,.26);">
+					<th style="padding:13px 14px;width:19%;font-weight:900;">비교 항목</th>
+					<th style="padding:13px 14px;width:13%;font-weight:900;">유불리</th>
+					<th style="padding:13px 14px;width:34%;font-weight:900;color:#8fb4ff;">ARAYA v0.3.2 (단일 플러그인)</th>
+					<th style="padding:13px 14px;width:34%;font-weight:900;color:#f2cb7a;">LIB v1.6.0 (Librarian System)</th>
+				</tr>
+			</thead>
+			<tbody>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">설치 &amp; 실행 환경</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(141,226,190,.16);color:#8de2be;font-size:11.5px;font-weight:900;">ARAYA 강점</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;"><code>ARAYA.js</code> <strong>1개 파일(~170KB)</strong>만 RisuAI에 설치. 외부 서버 불필요, 모바일&middot;웹 즉시 동작, <code>@update-url</code> 자동 업데이트</td>
+					<td style="padding:11px 14px;color:#cbc5b8;">로컬 Node.js <code>&gt;=22.13</code> 서버(<code>127.0.0.1:47630</code>) + 플러그인 3~6종(수 MB대) 동시 설치&middot;실행 필요</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.018);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">추가 LLM 호출 &amp; 비용</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(141,226,190,.16);color:#8de2be;font-size:11.5px;font-weight:900;">ARAYA 강점</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;"><strong>인라인 기본</strong>: 메인 응답 끝에 플랫 패킷 동봉(추가 호출 0회). 누락 시 <code>llm</code>/자동 최신화(2회 연속 실패 서킷 브레이커)로 보완</td>
+					<td style="padding:11px 14px;color:#cbc5b8;">LIBRA(5턴 정본+매 턴 Micro)&middot;Flashback&middot;HAYAKU가 보조 모델(<code>Other Ax</code>)을 독립 호출해 정확도 높지만 토큰&middot;대기시간 증가</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">기억 최신화 자동화</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(141,226,190,.16);color:#8de2be;font-size:11.5px;font-weight:900;">ARAYA 강점</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;">매 턴 종료 후 <strong>L0 복구 &rarr; L1 16턴 재요약 &rarr; L0/L1 임베딩 백필</strong> 자동 실행. 인라인 모드여도 CAS 검증 후 확정 메시지에 패킷 기록</td>
+					<td style="padding:11px 14px;color:#cbc5b8;">소유자별 수동 확인형 유지보수&middot;복구 중심(특히 Flashback 유지보수 및 RE:TRACE 인계는 사용자 확인&middot;조정 절차가 엄격함)</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.018);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">저장소 &amp; 초장편 확장성</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(243,154,166,.16);color:#f39aa6;font-size:11.5px;font-weight:900;">LIB 대비 손실</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;">RisuAI <code>pluginStorage</code>(25턴 청크 분할) + <code>getLocalPluginStorage</code>(Int8 양자화 벡터 분리) + 비활성 분기 200턴 상한 정리. 수천 턴 이상에선 브라우저 저장 한계 영향</td>
+					<td style="padding:11px 14px;color:#cbc5b8;">로컬 <strong>SQLite(WAL)</strong> 파일 기반 영구 DB + 스코프 카탈로그 + 쓰기 펜스 + 자동 스냅샷 백업/오프라인 복원 도구 완비(초장편&middot;다중 채팅 압도적)</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">정본 투영 &amp; 근거 검증</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(243,154,166,.16);color:#f39aa6;font-size:11.5px;font-weight:900;">LIB 대비 손실</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;"><code>chainHash</code>로 세계선&middot;원문 변조를 탐지하고 <code>E/W/N/P</code> 키별 최신 항목과 <code>RESOLVED</code>만 추려 주입하는 경량 투영</td>
+					<td style="padding:11px 14px;color:#cbc5b8;"><strong>LIBRA(약 7.18MB)</strong>가 5턴 정본&middot;매 턴 Micro&middot;상태 투영&middot;사용자 렌즈&middot;부분 보류(Partial Fail-Closed)까지 원문 증거와 직접 대조 검증</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.018);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">시공간 &amp; 장면 밖 동선</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(243,154,166,.16);color:#f39aa6;font-size:11.5px;font-weight:900;">LIB 대비 손실</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;"><code>[ACTIVE SCENE]</code>(현장 위치&middot;시각&middot;등장인물) + <strong>하이브리드 Story Time</strong>(야간 롤오버&middot;역행 방지&middot;기준일 소급) 지원. 별도 장면 밖 이동 원장은 없음</td>
+					<td style="padding:11px 14px;color:#cbc5b8;"><strong>HAYAKU(약 4.55MB)</strong>가 턴별 위치 원장&middot;장면 안/밖 인물 배치&middot;세계선 노드 그래프를 전담해 순간이동/지식 누수 억제력이 최고 수준</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">원문 회상 &amp; 인물 사전</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(243,154,166,.16);color:#f39aa6;font-size:11.5px;font-weight:900;">LIB 대비 손실</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;">BM25 + Int8 벡터 하이브리드 스코어링으로 <code>[PAST EPISODES]</code> 원문 발췌(최대 900자/턴). 별도 인물 사전 DB는 없음</td>
+					<td style="padding:11px 14px;color:#cbc5b8;"><strong>Flashback(약 4.11MB)</strong>이 에피소드 단위 벡터&middot;키워드 회상과 <strong>전용 인물 사전</strong>을 독립 관리</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.018);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">장기 서사 압축 (L1 아크)</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(141,226,190,.16);color:#8de2be;font-size:11.5px;font-weight:900;">ARAYA 강점</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;">16턴 묶음 <strong>L1 에피소드 재요약</strong>(<code>[STORY ARCS]</code>) + 임베딩 + <code>RESOLVED</code> 종결 태깅을 단일 모듈에 내장(HypaMemory형 장기 압축)</td>
+					<td style="padding:11px 14px;color:#cbc5b8;">LIBRA 5턴 정본 + 상태 투영 + Flashback 에피소드로 다층 분산 처리(압축률보다 정밀 근거 보존에 초점)</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">컨텍스트 중복 억제</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(143,180,255,.18);color:#8fb4ff;font-size:11.5px;font-weight:900;">핵심 계승+</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;">컷되지 않아 아직 화면에 보이는 턴 전체 제외, 갱신된 <code>E/W/P</code>&middot;<code>RESOLVED</code> 훅 억제, 중복 접두사 키 축약, 합성 유저 메타 격리, 레거시 HAYAKU 패킷 정리 옵션</td>
+					<td style="padding:11px 14px;color:#cbc5b8;">소유자 간 공통 예산 배분과 출처 정리 지원. 단, 별도 3개 플러그인 블록이 각기 주입되므로 총 컨텍스트 점유량이 상대적으로 큼</td>
+				</tr>
+				<tr style="border-bottom:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.018);">
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">원문 규칙 &middot; 커터 &middot; OOC</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(143,180,255,.18);color:#8fb4ff;font-size:11.5px;font-weight:900;">핵심 계승</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;"><strong>LIBRA 원문 분석 규칙 엔진</strong>(<code>&lt;lb-xnai&gt;</code> 보존, 커스텀 시작&middot;끝 표식, 태그 스캔), <code>editprocess</code>/CBS, 2계층 <code>process</code> 커터, <strong>Leave OOC 마커</strong> 호환</td>
+					<td style="padding:11px 14px;color:#cbc5b8;">원본 LIBRA 원문 분석 규칙 엔진 및 RisuAI 커터&middot;Leave 프리셋 공식 OOC/<code>@기억</code> 온디맨드 조회 완비</td>
+				</tr>
+				<tr>
+					<td style="padding:11px 14px;font-weight:800;color:#fff;">확장 생태계 (마감기&middot;페르소나)</td>
+					<td style="padding:11px 14px;"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(243,154,166,.16);color:#f39aa6;font-size:11.5px;font-weight:900;">LIB 대비 손실</span></td>
+					<td style="padding:11px 14px;color:#d6e2f5;">독자 JSON 파일 백업&middot;이사(<code>inherited</code> + <code>storyClockSeed</code>)&middot;복원만 자체 제공. 외부 서고 생태계 연동 없음</td>
+					<td style="padding:11px 14px;color:#cbc5b8;"><strong>GRADIA</strong>(Shadow+AIDE 마감기), <strong>LIA</strong>(기기 전용 페르소나 링커), <strong>RE:TRACE</strong>(통합 인계&middot;관리자) 풀 스위트 연동</td>
+				</tr>
+			</tbody>
+		</table>
+	</div>
+
+	<!-- 선택 가이드 -->
+	<div style="margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;">
+		<div style="padding:16px 18px;border-radius:17px;background:rgba(143,180,255,.07);border:1px solid rgba(143,180,255,.24);">
+			<div style="color:#8fb4ff;font-weight:900;font-size:15px;">🧭 이런 분께 ARAYA를 권해요</div>
+			<p style="margin:6px 0 0;color:#d1dcf0;font-size:13.4px;">로컬 서버를 켜기 번거롭거나 모바일&middot;클라우드에서 <strong>플러그인 파일 1개만 깔아 바로 쓰고 싶은 분</strong>, 추가 API 요금을 줄이면서 <strong>HypaMemory식 장기 압축(L1)과 세밀한 정규식&middot;시계&middot;중복 억제</strong>를 함께 챙기고 싶은 분</p>
+		</div>
+		<div style="padding:16px 18px;border-radius:17px;background:rgba(242,203,122,.07);border:1px solid rgba(242,203,122,.24);">
+			<div style="color:#f2cb7a;font-weight:900;font-size:15px;">🏛️ 이런 분은 LIB(Librarian System)가 맞아요</div>
+			<p style="margin:6px 0 0;color:#e0d8c6;font-size:13.4px;">PC에서 로컬 SQLite 서버를 돌릴 수 있고, <strong>수백~수천 턴 초장편에서도 단 하나의 설정 오염이나 순간이동 없이</strong> 정본 상태 투영&middot;인물 사전&middot;GRADIA 마감기까지 풀 인프라를 활용하고 싶은 분</p>
+		</div>
+	</div>
+
+	<div style="height:32px;"></div>
+
+	<!-- 섹션 3: 핵심 기능 6가지 -->
+	<div style="display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;">
+		<div style="width:46px;height:46px;border-radius:14px;background:#294885;border:1px solid rgba(143,180,255,.38);color:#f2cb7a;display:flex;align-items:center;justify-content:center;font-size:21px;font-weight:950;">3</div>
+		<div style="flex:1;min-width:220px;">
+			<div style="font-size:11.5px;font-weight:900;color:#8fb4ff;letter-spacing:.08em;text-transform:uppercase;">Core Engineering Highlights</div>
+			<h2 style="margin:2px 0 4px;font-size:27px;line-height:1.2;color:#fff;letter-spacing:-.03em;">작지만 단단한 아라야의 내부 설계 6가지</h2>
+		</div>
+	</div>
+
+	<div style="margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:11px;">
+		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(143,180,255,.18);">
+			<div style="color:#f2cb7a;font-weight:900;font-size:15.5px;">🧬 I. 세계선 격리 (<code>chainHash</code>)</div>
+			<p style="margin:7px 0 0;color:#c9d6eb;font-size:13.4px;">각 턴을 직전 해시와 엮은 누적 해시(<code>chainHash</code>)로 식별합니다. 리롤&middot;스왑으로 분기가 갈라지면 이전 분기의 기억과 L1 에피소드는 즉시 비활성 격리되고, 다시 원래 선택지로 돌아오면 벡터까지 그대로 재활성화됩니다.</p>
+		</div>
+		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(143,180,255,.18);">
+			<div style="color:#8de2be;font-weight:900;font-size:15.5px;">🔍 II. LIBRA 원문 분석 규칙 엔진</div>
+			<p style="margin:7px 0 0;color:#c9d6eb;font-size:13.4px;"><code>&lt;status&gt;</code>, <code>&lt;thoughts&gt;</code>, HTML 주석, <code>[LBDATA]</code> 같은 제어 태그를 <strong>이 안만 분석 &rarr; 내용 전체 제외 &rarr; 태그만 제거</strong> 순으로 정제합니다. <code>&lt;lb-xnai&gt;</code> 삽화 캡션은 보존하고, 불완전한 태그는 원문 전체를 살려 안전하게 실패합니다.</p>
+		</div>
+		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(143,180,255,.18);">
+			<div style="color:#8fb4ff;font-weight:900;font-size:15.5px;">⏱️ III. 하이브리드 Story Time</div>
+			<p style="margin:7px 0 0;color:#c9d6eb;font-size:13.4px;"><code>다음날</code>&middot;<code>3시간 뒤</code> 같은 상대 시간과 야간 롤오버(<code>밤 &rarr; 아침 = +1일</code>)를 누적 계산합니다. 25턴 뒤에야 처음 날짜가 등장해도 과거 상대 날짜를 역산해 소급 적용하며, 회상 턴의 과거 시각으로 시계가 역행하지 않게 막습니다.</p>
+		</div>
+		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(143,180,255,.18);">
+			<div style="color:#f2cb7a;font-weight:900;font-size:15.5px;">✂️ IV. 2계층 <code>process</code> 컨텍스트 커터</div>
+			<p style="margin:7px 0 0;color:#c9d6eb;font-size:13.4px;">문맥이 임계 토큰(기본 40,000)을 넘기면 보호 구간을 제외한 <strong>기억 완료 턴부터</strong> 배치 단위로 잘라 프롬프트 캐시를 유지합니다. <code>araya_cut</code> 변수와 <code>beforeRequest</code> 2차 드롭이 맞물리며, 채팅 롤백 시 컷 인덱스도 자동 복구됩니다.</p>
+		</div>
+		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(143,180,255,.18);">
+			<div style="color:#8de2be;font-weight:900;font-size:15.5px;">🧲 V. Int8 로컬 벡터 &amp; 다국어 임베딩</div>
+			<p style="margin:7px 0 0;color:#c9d6eb;font-size:13.4px;">임베딩은 선택 사항이며(꺼두면 BM25만으로 즉시 동작), OpenAI&middot;Voyage&middot;Voyage Context API를 지원합니다. 벡터는 Float32 대비 1/4 크기인 <strong>Int8 양자화</strong>로 <code>getLocalPluginStorage()</code>에 분리 저장해 용량과 전송량을 아낍니다.</p>
+		</div>
+		<div style="padding:17px;border-radius:17px;background:rgba(255,255,255,.038);border:1px solid rgba(143,180,255,.18);">
+			<div style="color:#8fb4ff;font-weight:900;font-size:15.5px;">🛡️ VI. 방어적 컨텍스트 정리 &amp; OOC 호환</div>
+			<p style="margin:7px 0 0;color:#c9d6eb;font-size:13.4px;">시스템 프롬프트 안의 <code>ARAYA</code> 계약 설명문은 보호하면서 과거 <code>&lt;ARAYA_MEMORY&gt;</code>&middot;패킷 잔여물은 제거합니다. 레거시 <strong>HAYAKU 패킷 정리</strong> 토글과 <strong>Leave OOC 마커</strong>(회상 유지, 패킷 가이드 억제)도 기본 내장되어 있습니다.</p>
+		</div>
+	</div>
+
+	<div style="height:30px;"></div>
+
+	<!-- 섹션 4: 빠른 시작 -->
+	<div style="margin:0 0 24px;padding:21px;border-radius:21px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);">
+		<h2 style="margin:0 0 11px;font-size:21px;color:#fff;">🚀 아라야 바로 시작하기 3단계</h2>
+		<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;">
+			<div style="padding:14px;border-radius:14px;background:rgba(255,255,255,.035);">
+				<strong style="color:#8fb4ff;">1. 플러그인 설치</strong>
+				<p style="margin:5px 0 0;color:#c2cfe3;font-size:13px;">RisuAI <code>설정 &rarr; 플러그인</code>에서 <code>ARAYA.js</code>를 설치한 뒤 <code>@api 3.0</code>으로 활성화하고, 기존 Supa/HypaMemory 및 타 장기기억은 꺼 주세요.</p>
+			</div>
+			<div style="padding:14px;border-radius:14px;background:rgba(255,255,255,.035);">
+				<strong style="color:#f2cb7a;">2. 방식 &amp; 자동 최신화 선택</strong>
+				<p style="margin:5px 0 0;color:#c2cfe3;font-size:13px;">채팅창 버튼(📚)을 열어 <strong>방식</strong>(<code>inline</code> 비용 0 / <code>llm</code> 분리 추출)과 <strong>자동 최신화&middot;에피소드 재요약</strong>을 취향에 맞게 맞춥니다. 전역&middot;채팅방별 설정 분리가 가능합니다.</p>
+			</div>
+			<div style="padding:14px;border-radius:14px;background:rgba(255,255,255,.035);">
+				<strong style="color:#8de2be;">3. 기존 채팅 &amp; 프리셋 점검</strong>
+				<p style="margin:5px 0 0;color:#c2cfe3;font-size:13px;">이미 진행 중인 채팅이면 뷰어 상단 <strong>전체 최신화</strong> 버튼 한 번으로 콜드스타트&middot;누락 복구&middot;L1 아크 생성을 끝낼 수 있고, 필요 시 <strong>채팅에서 태그 찾기</strong>로 상태창 태그를 정리하세요.</p>
+			</div>
+		</div>
+		<div style="margin-top:12px;padding:14px 16px;border-radius:14px;background:rgba(8,12,24,.66);border:1px solid rgba(242,203,122,.28);">
+			<div style="color:#f2cb7a;font-weight:900;font-size:13.8px;">💡 알아두면 좋은 운영 팁 (백업 이사 &middot; 레거시 정리)</div>
+			<p style="margin:6px 0 0;color:#cfdbed;font-size:13px;">채팅이 너무 길어져 새 방으로 옮길 땐 뷰어의 <strong>JSON 백업 &rarr; 파일 이사(inherited)</strong>를 사용하세요. 기존 기억은 인계 기록(<code>inherited</code>)으로, 시간표(<code>storyClockSeed</code>)와 에피소드까지 그대로 이어지며 새 방의 대화와 섞이지 않습니다. 또한 예전에 HAYAKU를 쓰던 채팅방은 설정 &rarr; <strong>레거시 옵션</strong>의 <em>HAYAKU 패킷 컨텍스트 정리</em>를 켜면 과거 패킷을 깔끔하게 가릴 수 있습니다.</p>
+		</div>
+	</div>
+
+	<!-- 하단 다운로드 / 저장소 카드 -->
+	<div style="padding:25px 24px;border-radius:23px;background:linear-gradient(135deg,rgba(41,72,133,.38),rgba(123,92,34,.24));border:1px solid rgba(143,180,255,.36);box-shadow:0 14px 35px rgba(0,0,0,.24);">
+		<div style="font-size:12px;font-weight:950;color:#8fb4ff;letter-spacing:.08em;text-transform:uppercase;">ARAYA v0.3.2 &middot; Zero-Server Memory Plugin</div>
+		<h2 style="margin:5px 0 9px;font-size:26px;color:#fff;letter-spacing:-.03em;">&ldquo;가벼운 배낭 하나에 담긴 현장 기록자, 이제 서버 없이도 긴 이야기를 기억하세요.&rdquo;</h2>
+		<p style="margin:0;color:#dce5f5;font-size:14.6px;"><code>@update-url</code>이 내장되어 있어 RisuAI 플러그인 관리자에서 최신 <code>main</code> 브랜치 업데이트를 바로 받을 수 있습니다. 대도서관(LIB)의 무거운 서고와 현장 수첩(ARAYA) 중 현재 환경에 맞는 도구를 선택해 보세요.</p>
+		<div style="margin-top:18px;display:flex;gap:12px;flex-wrap:wrap;">
+			<a href="https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:10px 18px;border-radius:12px;background:#294885;border:1px solid rgba(143,180,255,.45);color:#fff;font-weight:800;text-decoration:none;">⬇ ARAYA.js 다운로드 (Raw)</a>
+			<a href="https://github.com/rusinus12-droid/ARAYA" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:10px 18px;border-radius:12px;background:rgba(255,255,255,.08);border:1px solid rgba(141,226,190,.32);color:#8de2be;font-weight:800;text-decoration:none;">📘 ARAYA GitHub 저장소</a>
+			<a href="https://github.com/rusinus12-droid/Librarian-System" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:10px 18px;border-radius:12px;background:rgba(255,255,255,.08);border:1px solid rgba(242,203,122,.3);color:#f2cb7a;font-weight:800;text-decoration:none;">🏛️ Librarian System (LIB) 보기</a>
+		</div>
+	</div>
+
+	<div style="margin-top:22px;text-align:center;color:#7e8ea9;font-size:11.5px;">ARAYA v0.3.2 &middot; Standalone Zero-Server Memory Engine for RisuAI (@api 3.0)</div>
+</div>
