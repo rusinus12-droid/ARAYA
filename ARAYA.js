@@ -1,13 +1,12 @@
 //@name araya
-//@display-name ARAYA v0.3.0
+//@display-name ARAYA v0.3.1
 //@api 3.0
-//@version 0.3.0
+//@version 0.3.1
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
 (function (globalScope) {
 'use strict';
-const PLUGIN_ID = 'araya';
 const PLUGIN_NAME = 'ARAYA';
-const PLUGIN_VERSION = '0.3.0';
+const PLUGIN_VERSION = '0.3.1';
 const CHUNK_SIZE = 25;
 const MAX_DORMANT_RECORDS = 200;
 const CHAR_TTL_MS = 60000;
@@ -128,7 +127,6 @@ const isOocMessage = text => {
 	const stripped = t.replace(/<ooc(?:\s[^>]*)?>[\s\S]*?<\/ooc\s*>/gi, '').trim();
 	return stripped.length === 0 && /<ooc/i.test(t);
 };
-const SOURCE_PRESENTATION_TAGS = ['img', 'lb-lazy', 'lb-stage', 'lb-stage-marker'];
 const SOURCE_CONTROL_FORMS = {
 	'html-comment': { open: '<!--', close: '-->', label: 'HTML 주석' },
 	lbdata: { open: '[LBDATA START]', close: '[LBDATA END]', label: 'LBDATA 제어 블록' },
@@ -440,8 +438,7 @@ const runRegexScripts = (mode, text, scripts, cbsFn) => {
 				(flagText.includes('<dotall>') ? 's' : '') + (flagText.includes('<global>') ? 'g' : '');
 			const cleanedFlags = flagText.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
 			let flags = Array.from(new Set((cleanedFlags + meta).split(''))).join('');
-			if (!flags && !flagText.includes('<no_g>')) flags = 'g';
-			else if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
+			if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
 			const re = new RegExp(inPattern, flags);
 			if (!re.test(cur)) continue;
 			re.lastIndex = 0;
@@ -526,21 +523,21 @@ const relOffsetMinutes = s => {
 	if (/직후|잠시\s*(후|뒤)|얼마\s*(후|뒤)|곧이어|shortly|moments?\s*later/i.test(s)) return 30;
 	return null;
 };
+const todMin = m => ((m % DAY_MIN) + DAY_MIN) % DAY_MIN;
 const formatStoryTime = t => {
 	if (!t) return '불명';
 	const p2 = n => String(n).padStart(2, '0');
-	const tod = m => ((m % DAY_MIN) + DAY_MIN) % DAY_MIN;
 	const dayStr = m => {
 		if (t.ax === 'rel') return `${Math.floor(m / DAY_MIN) + 1}일차`;
 		const d = new Date(m * 60000);
 		const md = `${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}`;
 		return t.ny ? md : `${d.getUTCFullYear()}-${md}`;
 	};
-	const clock = m => `${p2(Math.floor(tod(m) / 60))}:${p2(tod(m) % 60)}`;
+	const clock = m => `${p2(Math.floor(todMin(m) / 60))}:${p2(todMin(m) % 60)}`;
 	if (t.p === 'minute') return t.s === t.e ? `${dayStr(t.s)} ${clock(t.s)}` : `${dayStr(t.s)} ${clock(t.s)} → ${clock(t.e)}`;
-	if (t.p === 'hour') return `${dayStr(t.s)} ${Math.floor(tod(t.s) / 60)}시경`;
+	if (t.p === 'hour') return `${dayStr(t.s)} ${Math.floor(todMin(t.s) / 60)}시경`;
 	if (t.p === 'part') {
-		const hit = PART_OF_DAY.find(([, a, b]) => a === tod(t.s) && b === tod(t.e));
+		const hit = PART_OF_DAY.find(([, a, b]) => a === todMin(t.s) && b === todMin(t.e));
 		return `${dayStr(t.s)} ${hit ? hit[3] : `${clock(t.s)}~${clock(t.e)}`}`;
 	}
 	if (t.p === 'day') return t.e - t.s >= 2 * DAY_MIN ? `${dayStr(t.s)} ~ ${dayStr(t.e)}` : dayStr(t.s);
@@ -580,7 +577,7 @@ const parseTimeExpression = (raw, base = null) => {
 	}
 	const tag = t => ny ? { ...t, ny: true } : t;
 	if (dayStart === null && base) {
-		const baseDay = base.e - (((base.e % DAY_MIN) + DAY_MIN) % DAY_MIN);
+		const baseDay = base.e - todMin(base.e);
 		const off = relOffsetMinutes(s);
 		if (off !== null || hour !== null || part) { isRelative = true; ny = Boolean(base.ny); }
 		if (off !== null && (Math.abs(off) >= DAY_MIN || off === 0)) {
@@ -633,7 +630,6 @@ const computeStoryTimeline = (orderedActive, anchorDate = '', inheritedSeed = nu
 			if (curSt && curSt.ax === 'abs' && !curSt.ny && parsed.st.ax === 'abs' && !parsed.st.ny && parsed.st.s < curSt.s - 60) {
 				dateConflict = true; parsed = null;
 			} else {
-				if (curSt && curSt.ax === 'rel' && parsed.st.ax === 'abs' && !parsed.st.ny && !firstAbsRef) firstAbsRef = parsed.st;
 				curSt = parsed.st;
 				if (!firstAbsRef && curSt.ax === 'abs' && !curSt.ny) firstAbsRef = curSt;
 			}
@@ -646,17 +642,16 @@ const computeStoryTimeline = (orderedActive, anchorDate = '', inheritedSeed = nu
 	if (firstAbsRef) {
 		const ancIdx = resolved.findIndex(e => e.st && e.st.ax === 'abs' && !e.st.ny);
 		if (ancIdx > 0) {
-			const tod = m => ((m % DAY_MIN) + DAY_MIN) % DAY_MIN;
-			const ancDayStart = firstAbsRef.s - tod(firstAbsRef.s);
+			const ancDayStart = firstAbsRef.s - todMin(firstAbsRef.s);
 			const prevE = resolved[ancIdx - 1];
 			const prevRelDay = prevE?.st?.ax === 'rel' ? Math.floor(prevE.st.s / DAY_MIN) : 0;
-			const rollover = prevE?.st?.ax === 'rel' && tod(firstAbsRef.s) < tod(prevE.st.s) - 60 ? 1 : 0;
+			const rollover = prevE?.st?.ax === 'rel' && todMin(firstAbsRef.s) < todMin(prevE.st.s) - 60 ? 1 : 0;
 			const ancRelDay = prevRelDay + rollover;
 			for (let i = 0; i < ancIdx; i += 1) {
 				const e = resolved[i];
 				if (e.st && e.st.ax === 'rel') {
 					const shifted = ancDayStart + (Math.floor(e.st.s / DAY_MIN) - ancRelDay) * DAY_MIN;
-					e.st = { ax: 'abs', s: shifted + tod(e.st.s), e: shifted + tod(e.st.e), p: e.st.p };
+					e.st = { ax: 'abs', s: shifted + todMin(e.st.s), e: shifted + todMin(e.st.e), p: e.st.p };
 					e.display = formatStoryTime(e.st);
 				}
 			}
@@ -734,27 +729,29 @@ const formatInlinePacketComment = pkt => {
 	lines.push('-->');
 	return lines.join('\n');
 };
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_LUT = (() => {
+	const t = new Int16Array(128).fill(-1);
+	for (let i = 0; i < B64_CHARS.length; i += 1) t[B64_CHARS.charCodeAt(i)] = i;
+	return t;
+})();
 const b64EncodeBytes = bytes => {
-	const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 	let out = '';
 	for (let i = 0; i < bytes.length; i += 3) {
 		const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
-		out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] + (i + 1 < bytes.length ? chars[(n >> 6) & 63] : '=') + (i + 2 < bytes.length ? chars[n & 63] : '=');
+		out += B64_CHARS[(n >> 18) & 63] + B64_CHARS[(n >> 12) & 63] + (i + 1 < bytes.length ? B64_CHARS[(n >> 6) & 63] : '=') + (i + 2 < bytes.length ? B64_CHARS[n & 63] : '=');
 	}
 	return out;
 };
 const b64DecodeBytes = b64 => {
 	const clean = String(b64 ?? '').replace(/[^A-Za-z0-9+/=]/g, '');
-	const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-	const lut = new Int16Array(128).fill(-1);
-	for (let i = 0; i < chars.length; i += 1) lut[chars.charCodeAt(i)] = i;
 	const len = clean.length;
 	if (!len || len % 4 !== 0) return new Uint8Array(0);
 	const pad = (clean[len - 1] === '=' ? 1 : 0) + (clean[len - 2] === '=' ? 1 : 0);
 	const out = new Uint8Array((len / 4) * 3 - pad);
 	let p = 0;
 	for (let i = 0; i < len; i += 4) {
-		const n = (lut[clean.charCodeAt(i)] << 18) | (lut[clean.charCodeAt(i + 1)] << 12) | ((clean[i + 2] === '=' ? 0 : lut[clean.charCodeAt(i + 2)]) << 6) | (clean[i + 3] === '=' ? 0 : lut[clean.charCodeAt(i + 3)]);
+		const n = (B64_LUT[clean.charCodeAt(i)] << 18) | (B64_LUT[clean.charCodeAt(i + 1)] << 12) | ((clean[i + 2] === '=' ? 0 : B64_LUT[clean.charCodeAt(i + 2)]) << 6) | (clean[i + 3] === '=' ? 0 : B64_LUT[clean.charCodeAt(i + 3)]);
 		out[p++] = (n >> 16) & 255;
 		if (clean[i + 2] !== '=') out[p++] = (n >> 8) & 255;
 		if (clean[i + 3] !== '=') out[p++] = n & 255;
@@ -1042,14 +1039,12 @@ const moduleRegexCache = new Map();
 const cbsCache = new Lru(2000);
 const queryEmbCache = new Lru(64);
 const vectorMemo = new Lru(4096);
-const lastProcessedHead = new Map();
 const cutWritten = new Map();
 const syncBackoff = new Map();
 const autoSyncInFlight = new Set();
 let localStoragePromise = null;
 let cutMode = null; // 'var' | 'literal'
 let activeCut = -1;
-let activeCutChatKey = '';
 let modelReqActiveUntil = 0;
 const state = {
 	started: false,
@@ -1063,7 +1058,7 @@ const state = {
 	stats: { handledModelRequests: 0, ignoredRequests: {}, lastRecall: null },
 	syncStatus: {},
 	ui: {
-		built: false, open: false, activeTab: 'viewer', scope: 'global',
+		open: false, activeTab: 'viewer', scope: 'global',
 		filterMode: 'active', searchQuery: '', expandedId: '', pendingFileMode: 'migrate',
 		srDraft: null, srPreview: null, srScan: null, srStatus: ''
 	},
@@ -1148,7 +1143,7 @@ const clearChatCfg = async chatKey => {
 	if (st) await st.removeItem(chatCfgKey(chatKey));
 };
 const liteChar = char => !char ? null : ({
-	chaId: char.chaId, name: char.name, firstMessage: char.firstMessage, alternateGreetings: char.alternateGreetings,
+	chaId: char.chaId, name: char.name,
 	customscript: char.customscript, customScripts: char.customScripts, modules: char.modules
 });
 const rememberChar = (char, chatId = '') => {
@@ -1434,7 +1429,6 @@ const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeOb
 	const cleanByIdx = new Map(prepped.map(p => [p.index, p.clean]));
 	const liveTurns = chat ? extractLiveTurns(chat, cfg, (_txt, idx) => cleanByIdx.get(idx) ?? _txt) : [];
 	const newActiveChain = [];
-	const inheritedSet = new Set(store.manifest.inheritedIds);
 	const byTurnIdx = new Map();
 	for (const rec of store.recordsById.values()) {
 		if (rec.origin === 'inherited') continue;
@@ -1491,7 +1485,7 @@ const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeOb
 		store.manifest.activeChain = newActiveChain;
 		store.manifestDirty = true;
 	}
-	const activeSet = new Set([...inheritedSet, ...newActiveChain]);
+	const activeSet = new Set([...store.manifest.inheritedIds, ...newActiveChain]);
 	const dormantCount = [...store.recordsById.keys()].filter(id => !activeSet.has(id)).length;
 	if (store.manifest.dormantCount !== dormantCount) { store.manifest.dormantCount = dormantCount; store.manifestDirty = true; }
 	const orderedActive = getActiveRecords(store);
@@ -1532,7 +1526,6 @@ const cbsSelfTest = async () => {
 };
 const syncCutVar = async (chatKey, cutIdx) => {
 	activeCut = cutIdx;
-	activeCutChatKey = chatKey;
 	if (cutMode === null) await cbsSelfTest();
 	if (cutMode === 'var') {
 		const val = cutIdx < 0 ? -99999 : cutIdx;
@@ -1829,6 +1822,14 @@ const decodeCachedVector = (chatKey, recId, vEntry) => {
 	if (!dv) { dv = dequantizeVector(vEntry); if (dv) vectorMemo.set(mk, dv); }
 	return dv;
 };
+const filterCutMessages = (messages, cutInfo) => {
+	const cutRemoved = cutInfo?.removedSet, cutBlocked = cutInfo?.blockedSet;
+	if (!cutRemoved?.size) return messages;
+	return messages.filter(m => {
+		const memo = typeof m?.memo === 'string' ? m.memo.trim() : '';
+		return !(memo && cutRemoved.has(memo) && !cutBlocked?.has(memo));
+	});
+};
 const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null, cutInfo = null) => {
 	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey);
 	const startedAt = Date.now();
@@ -1844,14 +1845,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const excludeRecent = clampInt(cfg.excludeRecentTurns, 0, 20, 4);
 	const maxExcerptChars = clampInt(cfg.maxExcerptChars, 240, 3000, 900);
 	const nonSystem = messages.filter(m => m && m.role !== 'system');
-	const cutRemoved = cutInfo?.removedSet;
-	const cutBlocked = cutInfo?.blockedSet;
-	const visibleNonSystem = cutRemoved?.size
-		? nonSystem.filter(m => {
-				const memo = typeof m?.memo === 'string' ? m.memo.trim() : '';
-				return !(memo && cutRemoved.has(memo) && !cutBlocked?.has(memo));
-			})
-		: nonSystem;
+	const visibleNonSystem = filterCutMessages(nonSystem, cutInfo);
 	const visibleChatIds = new Set();
 	for (const m of visibleNonSystem) {
 		for (const k of ['memo', 'chatId', 'chat_id', 'messageId', 'message_id']) {
@@ -2398,13 +2392,7 @@ const sanitizeOutgoingMessages = (messages, opts = { stripArtifacts: true, strip
 };
 const injectIntoMessages = (messages, memoryBlock, packetGuide, cfg = state.cfg, targetUserIdx = -1, cutInfo = null) => {
 	const cutRemoved = cutInfo?.removedSet;
-	const cutBlocked = cutInfo?.blockedSet;
-	const filteredMsgs = cutRemoved?.size
-		? messages.filter(m => {
-				const memo = typeof m?.memo === 'string' ? m.memo.trim() : '';
-				return !(memo && cutRemoved.has(memo) && !cutBlocked?.has(memo));
-			})
-		: messages;
+	const filteredMsgs = filterCutMessages(messages, cutInfo);
 	const sanitized = sanitizeOutgoingMessages(filteredMsgs, {
 		stripArtifacts: cfg.cleanContextPackets !== false,
 		stripLegacyHayaku: cfg.cleanLegacyHayakuPackets === true,
@@ -2509,11 +2497,15 @@ const runAutoCatchup = async (preloadedScope = null) => {
 		syncBackoff.set(scope.chatKey, bo);
 		const curProfile = embeddingProfileKey(cfg);
 		if (cfg.embeddingEnabled && curProfile && !state.unloaded && !state.activeJob?.running) {
-			const missL0 = getActiveRecords(store).filter(r => store.vectorsById.get(r.id)?.profileKey !== curProfile);
-			const l0Lim = cfg.autoSyncEnabled ? 16 : 1;
-			const activeLive = getActiveRecords(store).filter(r => r.origin === 'live');
-			const latest = activeLive[activeLive.length - 1];
-			const batchL0 = cfg.autoSyncEnabled ? missL0.slice(-l0Lim) : (latest && missL0.includes(latest) ? [latest] : []);
+			const activeRecs = getActiveRecords(store);
+			const missL0 = activeRecs.filter(r => store.vectorsById.get(r.id)?.profileKey !== curProfile);
+			let batchL0 = [];
+			if (cfg.autoSyncEnabled) batchL0 = missL0.slice(-16);
+			else {
+				const activeLive = activeRecs.filter(r => r.origin === 'live');
+				const latest = activeLive[activeLive.length - 1];
+				if (latest && missL0.includes(latest)) batchL0 = [latest];
+			}
 			if (batchL0.length) await embedAndStoreRecords(store, batchL0, cfg);
 			if (cfg.autoSyncEnabled) {
 				const missL1 = getActiveEpisodes(store).filter(e => store.episodeVectorsById.get(e.id)?.profileKey !== curProfile).slice(0, 8);
@@ -2613,7 +2605,7 @@ const renderUiBody = async () => {
 	const syncSnap = computeSyncStatusSnapshot(store, effCfg);
 	const missingCount = activeRecords.filter(r => r.packet?.source === 'none' || r.packet?.partial).length;
 	const curProfile = embeddingProfileKey(effCfg);
-	const vecCount = activeRecords.filter(r => store.vectorsById.get(r.id)?.profileKey === curProfile && curProfile).length;
+	const vecCount = curProfile ? activeRecords.filter(r => store.vectorsById.get(r.id)?.profileKey === curProfile).length : 0;
 	const estKb = Math.round((JSON.stringify(allRecords).length + JSON.stringify([...store.episodesById.values()]).length + JSON.stringify([...store.vectorsById.values()]).length) / 1024);
 	root.querySelectorAll('.atb').forEach(btn => btn.classList.toggle('on', btn.dataset.tab === state.ui.activeTab));
 	const ab = (t, c = '') => `<span class="ab${c ? ' ' + c : ''}">${escHtml(t)}</span>`;
@@ -2840,9 +2832,9 @@ const handleUiClick = async e => {
 			cleanLegacyHayakuPackets: $('cfg-cleanLegacyHayakuPackets') ? qChk('cfg-cleanLegacyHayakuPackets') : Boolean(curCfg.cleanLegacyHayakuPackets),
 			packetMode: qVal('cfg-packetMode'),
 			packetLang: qVal('cfg-packetLang'), llmMode: qVal('cfg-llmMode'),
-			llmCustomMode: qVal('cfg-llmCustomMode') ?? state.cfg.llmCustomMode,
-			llmStaticModel: qVal('cfg-llmStaticModel') ?? state.cfg.llmStaticModel,
-			llmAllowPlugins: $('cfg-llmAllowPlugins') ? qChk('cfg-llmAllowPlugins') : state.cfg.llmAllowPlugins,
+			llmCustomMode: qVal('cfg-llmCustomMode') ?? curCfg.llmCustomMode,
+			llmStaticModel: qVal('cfg-llmStaticModel') ?? curCfg.llmStaticModel,
+			llmAllowPlugins: $('cfg-llmAllowPlugins') ? qChk('cfg-llmAllowPlugins') : curCfg.llmAllowPlugins,
 			storyAnchorDate: String(qVal('cfg-storyAnchorDate') || '').trim(),
 			totalBudgetChars: clampInt(qVal('cfg-totalBudgetChars'), 800, 20000, 4500), maxItemsPerAxis: clampInt(qVal('cfg-maxItemsPerAxis'), 1, 12, 3),
 			contextTurns: clampInt(qVal('cfg-contextTurns'), 1, 12, 4), excludeRecentTurns: clampInt(qVal('cfg-excludeRecentTurns'), 0, 20, 4),
@@ -2938,7 +2930,6 @@ const ensureUiShell = doc => {
 		}
 	});
 	doc.body?.appendChild(root);
-	state.ui.built = true;
 	return root;
 };
 const openUI = async () => {
@@ -2950,7 +2941,7 @@ const openUI = async () => {
 	await renderUiBody();
 };
 const closeUI = async () => {
-	state.ui.open = false; state.ui.built = false;
+	state.ui.open = false;
 	const root = getDoc()?.getElementById(UI_ROOT_ID);
 	if (root?.remove) root.remove();
 	try { await getApi()?.hideContainer?.(); } catch (_) {}
@@ -2992,13 +2983,13 @@ return {
 	state, start, unload, loadCfg, saveCfg, loadChatOverride, getEffectiveCfg, saveChatCfg, clearChatCfg,
 	resolveCurrentChatScope, loadChatStore, syncLiveChat, getActiveRecords, getActiveEpisodes,
 	handleBeforeRequest, handleAfterRequest, handleChatOutput, scrubPacketForDisplay,
-	scrubPacketForContext: handleProcessScript, handleProcessScript, evaluateContextCut, syncCutVar,
+	handleProcessScript, evaluateContextCut, syncCutVar,
 	resolveUserInputAndContext, collectRegexEntries, buildRecallContext, callHostLLM, embedBatch, embedText,
 	runMaintenanceJob, runAutoCatchup, cancelCurrentJob, exportChatBackup, importChatBackup, openUI, closeUI, renderUiBody
 };
 }
 const internals = {
-	PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION, CHUNK_SIZE, DEFAULT_CFG, PH_MEMORY,
+	PLUGIN_NAME, PLUGIN_VERSION, CHUNK_SIZE, DEFAULT_CFG, PH_MEMORY,
 	Lru, withTimeout, fnv1a64, estimateTokens, applySourceFilter, stripPacketComments, stripLegacyHayakuPackets, stripArayaContextArtifacts,
 	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
 	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
