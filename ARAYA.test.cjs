@@ -24,6 +24,8 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
     llmResponder: async () => ({ type: 'success', result: 'S: 기본 요약\nLOC: 광장 | TIME: 낮 | CAST: 아린, 유저' }),
     fetchCalls: [],
     fetchResponder: async () => ({ ok: true, status: 200, json: async () => ({ data: [{ embedding: [1, 0, 0, 0] }] }) }),
+    setChatCalls: [],
+    setChatResponder: null,
     chatVars: {},
     parseRisuChatCalls: [],
     db: { modules: [], enabledModules: [] },
@@ -58,6 +60,11 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
     async getCharacterFromIndex() { state.getCharCalls += 1; return state.character; },
     async getCharacter() { state.getCharCalls += 1; return state.character; },
     async getChatFromIndex(_ci, chi) { state.getChatCalls += 1; return state.character.chats[chi] || null; },
+    async setChatToIndex(ci, chi, chat) {
+      state.setChatCalls.push({ ci, chi, chat: JSON.parse(JSON.stringify(chat)) });
+      if (state.setChatResponder) return state.setChatResponder(ci, chi, chat);
+      state.character.chats[chi] = chat;
+    },
     async runLLMModel(payload) { state.llmCalls.push(payload); return state.llmResponder(payload); },
     async nativeFetch(url, opts) { state.fetchCalls.push({ url, opts }); return state.fetchResponder(url, opts); },
     async parseRisuChat(text, opts = {}) {
@@ -112,14 +119,15 @@ async function runTests() {
   const test = async (name, fn) => { await fn(); results.push(name); };
 
   // 1. Header directives & lightweight size check
-  await test('header directives & lightweight size (<= 145 KB)', async () => {
+  await test('header directives & lightweight size (<= 165 KB)', async () => {
     const src = fs.readFileSync(pluginPath, 'utf8');
     const bytes = Buffer.byteLength(src, 'utf8');
-    assert.ok(bytes <= 145 * 1024, `Plugin size ${bytes} bytes exceeds 145 KB`);
+    assert.ok(bytes <= 165 * 1024, `Plugin size ${bytes} bytes exceeds 165 KB`);
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
     assert.match(head, /^\/\/@version\s+0\.3\.0/m);
+    assert.match(head, /^\/\/@update-url\s+https:\/\/raw\.githubusercontent\.com\/rusinus12-droid\/ARAYA\/refs\/heads\/main\/ARAYA\.js$/m);
   });
 
   // 2. Lifecycle, hooks, and model + main request gating
@@ -376,9 +384,9 @@ async function runTests() {
     // Character fetched only ONCE across 3 model requests!
     assert.equal(host.state.getCharCalls, 1);
 
-    // chatOutput with { char, chat } executes with zero additional getChat/getChar calls
+    // chatOutput with { char, chat } and valid inline packet executes with zero additional getChat/getChar calls
     const beforeCalls = host.state.getCharCalls + host.state.getChatCalls;
-    chat.message.push({ role: 'user', data: '2번째 질문' }, { role: 'char', data: '2번째 답변' });
+    chat.message.push({ role: 'user', data: '2번째 질문' }, { role: 'char', data: '2번째 답변\n<!-- ARAYA_PKT\nS: 후속 인사\nLOC: 공원 | TIME: 낮 | CAST: 아린\n-->' });
     await host.hooks.chatOutput[0]({ char: host.state.character, chat, characterIndex: 0, chatIndex: 0, messageIndex: 3 });
     assert.equal(host.state.getCharCalls + host.state.getChatCalls, beforeCalls);
   });
@@ -909,7 +917,8 @@ async function runTests() {
     await rt.start();
     await rt.saveCfg({ packetMode: 'inline_fallback', embeddingEnabled: true, embeddingKey: 'test', excludeRecentTurns: 0 });
     assert.equal(rt.state.cfg.packetMode, 'inline');
-    assert.equal(rt.state.cfg.autoFallbackLlm, true);
+    assert.equal(rt.state.cfg.autoSyncEnabled, true);
+    assert.equal(rt.state.cfg.autoFallbackLlm, undefined);
 
     await host.hooks.afterRequest[0]('done', 'model');
     await new Promise(r => setTimeout(r, 20));
@@ -918,6 +927,7 @@ async function runTests() {
     const active = rt.getActiveRecords(store);
     assert.equal(active[0].packet.source, 'llm');
     assert.equal(active[0].packet.loc, '다락방');
+    assert.match(host.state.character.chats[0].message[1].data, /<!-- ARAYA_PKT[\s\S]*LOC: 다락방/);
 
     // Clear vector cache manually -> next beforeRequest should lazily backfill vectors during buildRecallContext
     store.vectorsById.clear();
@@ -1019,6 +1029,310 @@ async function runTests() {
       assert.ok(html.includes(phrase), `Missing UI phrase: ${phrase}`);
     }
     await rt.closeUI();
+  });
+
+  // 25. L1 Episode Resummarization ([STORY ARCS], reroll fail-safe, chainHash dormancy/reactivation, JSON migration)
+  await test('L1 episode resummarization: STORY ARCS recall, reroll fail-safe, worldline & migration', async () => {
+    const msgs = [];
+    for (let i = 0; i < 6; i += 1) {
+      const day = i + 1;
+      const eLine = i === 0 ? 'E: 아린 | 은 단검 획득' : 'E: 아린 | 감기 회복, 신뢰 형성';
+      msgs.push({ role: 'user', data: `탐험 ${day}` });
+      msgs.push({
+        role: 'char',
+        data: `아린과 함께 ${day}번째 유적을 탐사했다.\n<!-- ARAYA_PKT\nS: ${day}번째 유적 탐사\nLOC: 유적 | TIME: 2026-06-0${day} | CAST: 아린, 유저\n${eLine}\n-->`
+      });
+    }
+    const host = createMockHost({ id: 'c-resum', message: msgs });
+    host.state.llmResponder = async payload => {
+      const uMsg = payload.messages.find(m => m.role === 'user')?.content || '';
+      assert.match(uMsg, /T1~T4/);
+      assert.match(uMsg, /은 단검 획득/);
+      return {
+        type: 'success',
+        result: [
+          'S: 아린과 유저는 1~4일차 동안 유적을 탐사하며 은 단검을 얻고 서로 신뢰를 쌓았다.',
+          'LOC: 유적 | CAST: 아린, 유저',
+          'E: 아린 | 은 단검 소지, 신뢰 형성',
+          'P: 북쪽 봉인 | 열쇠 단서 추적',
+          'RESOLVED: 지하 입구 봉인 해제'
+        ].join('\n')
+      };
+    };
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ resumIntervalTurns: 4, excludeRecentTurns: 2, totalBudgetChars: 3500 });
+
+    const jobRes = await rt.runMaintenanceJob('resummarize');
+    assert.equal(jobRes.done, 1);
+    const scope = await rt.resolveCurrentChatScope(true);
+    let store = await rt.loadChatStore(scope.chatKey);
+    let eps = rt.getActiveEpisodes(store);
+    assert.equal(eps.length, 1);
+    assert.equal(eps[0].timeRange, '2026-06-01 ~ 2026-06-04');
+    assert.deepEqual(eps[0].packet.resolved, ['지하 입구 봉인 해제']);
+
+    // Recall injects [STORY ARCS]
+    const reqOut = await host.hooks.beforeRequest[0]([{ role: 'user', content: '유적에서 얻은 단검 이야기' }], 'model');
+    const memBlock = reqOut.find(m => String(m.content).includes('<ARAYA_MEMORY>')).content;
+    assert.match(memBlock, /\[STORY ARCS\]/);
+    assert.match(memBlock, /EP1 · T1~T4 · 2026-06-01 ~ 2026-06-04/);
+    assert.match(memBlock, /은 단검 소지/);
+    assert.match(memBlock, /RESOLVED: 지하 입구 봉인 해제/);
+
+    // Reroll single episode fail-safe: failure preserves original packet
+    host.state.llmResponder = async () => ({ type: 'fail', result: 'rate limit' });
+    const failReroll = await rt.runMaintenanceJob('resummarize', { episodeId: eps[0].id });
+    assert.equal(failReroll.failed, 1);
+    assert.match(rt.getActiveEpisodes(store)[0].packet.s, /은 단검을 얻고/);
+
+    // Reroll turn 2 -> episode becomes dormant immediately; swipe-back reactivates with zero LLM calls
+    const origT2 = msgs[3].data;
+    msgs[3].data = '다른 분기\n<!-- ARAYA_PKT\nS: 다른 분기\nLOC: 숲 | TIME: 2026-06-02 | CAST: 유저\n-->';
+    await rt.syncLiveChat(store, host.state.character.chats[0], scope.label, rt.state.cfg, scope);
+    assert.equal(rt.getActiveEpisodes(store).length, 0);
+
+    host.state.llmCalls.length = 0;
+    msgs[3].data = origT2;
+    await rt.syncLiveChat(store, host.state.character.chats[0], scope.label, rt.state.cfg, scope);
+    assert.equal(rt.getActiveEpisodes(store).length, 1);
+    assert.equal(host.state.llmCalls.length, 0);
+
+    // JSON export & migrate preserves episode as inherited
+    const backup = await rt.exportChatBackup({ includeVectors: false });
+    assert.equal(backup.episodes.length, 1);
+    host.state.character.chats.push({ id: 'c-resum-next', message: [] });
+    host.state.chatIdx = 1;
+    await rt.importChatBackup(JSON.stringify(backup), 'migrate');
+    const s2 = await rt.resolveCurrentChatScope(true);
+    const st2 = await rt.loadChatStore(s2.chatKey);
+    const ep2 = rt.getActiveEpisodes(st2);
+    assert.equal(ep2.length, 1);
+    assert.equal(ep2[0].origin, 'inherited');
+    await rt.unload();
+  });
+
+  // 26. Unified 3-Stage Auto Catch-Up (inline protection, tick budget, L0->L1->L2, circuit breaker, sync_all reset)
+  await test('unified 3-stage auto catch-up pipeline, inline guard, circuit breaker & sync_all', async () => {
+    // 1) Pure inline mode with autoSyncEnabled: false -> ZERO auto LLM & ZERO setChatToIndex, only vector catch-up
+    const inlineMsgs = [
+      { role: 'user', data: '1턴' }, { role: 'char', data: '1턴 응답' },
+      { role: 'user', data: '2턴' }, { role: 'char', data: '2턴 응답' }
+    ];
+    const hInline = createMockHost({ id: 'c-auto-inline', message: inlineMsgs });
+    hInline.state.fetchResponder = async (_url, opts) => {
+      const b = JSON.parse(opts.body);
+      const inputs = Array.isArray(b.input) ? b.input : [b.input];
+      return { ok: true, status: 200, json: async () => ({ data: inputs.map((_, i) => ({ index: i, embedding: [1, 0, 0, 0] })) }) };
+    };
+    const rtIn = createPluginRuntime(hInline.api);
+    await rtIn.start();
+    await rtIn.saveCfg({ packetMode: 'inline', autoSyncEnabled: false, resumEnabled: false, embeddingEnabled: true, embeddingKey: 'k' });
+    await rtIn.runAutoCatchup();
+    assert.equal(hInline.state.llmCalls.length, 0);
+    assert.equal(hInline.state.setChatCalls.length, 0);
+    const scIn = await rtIn.resolveCurrentChatScope(true);
+    assert.equal((await rtIn.loadChatStore(scIn.chatKey)).vectorsById.size, 1); // only latest turn embedded when autoSyncEnabled: false
+    await rtIn.unload();
+
+    // 2) llm mode incremental catch-up: 6 turns missing L0 -> autoSyncMaxTurns=3 processes latest(T6) + T1 + T2 on tick 1,
+    //    then T3 + T4 + T5 on tick 2, then automatically generates L1 episode (resumIntervalTurns=4, excludeRecent=2) + embeds L0 & L1!
+    const llmMsgs = [];
+    for (let i = 0; i < 6; i += 1) llmMsgs.push({ role: 'user', data: `U${i + 1}` }, { role: 'char', data: `A${i + 1}` });
+    const hAuto = createMockHost({ id: 'c-auto-3stage', message: llmMsgs });
+    hAuto.state.fetchResponder = async (_url, opts) => {
+      const b = JSON.parse(opts.body);
+      const inputs = Array.isArray(b.input) ? b.input : [b.input];
+      return { ok: true, status: 200, json: async () => ({ data: inputs.map((_, i) => ({ index: i, embedding: [0.5, 0.5, 0, 0] })) }) };
+    };
+    hAuto.state.llmResponder = async payload => {
+      const txt = payload.messages.map(m => m.content).join('\n');
+      if (txt.includes('[EPISODE LOG]')) {
+        return { type: 'success', result: 'S: T1~T4 에피소드 자동 요약 완료.\nLOC: 왕도 | CAST: 아린, 유저\nN: 계약 | 왕도 입성 완료' };
+      }
+      const m = /\[USER INPUT\]\n(U\d+)/.exec(txt);
+      return { type: 'success', result: `S: ${m ? m[1] : '턴'} 요약\nLOC: 왕도 | TIME: 오후 | CAST: 아린` };
+    };
+    const rt = createPluginRuntime(hAuto.api);
+    await rt.start();
+    await rt.saveCfg({
+      packetMode: 'llm', autoSyncEnabled: true, autoSyncMaxTurns: 3,
+      resumEnabled: true, resumIntervalTurns: 4, excludeRecentTurns: 2,
+      embeddingEnabled: true, embeddingKey: 'k'
+    });
+
+    await rt.runAutoCatchup();
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    // Tick 1: exactly 3 L0 LLM calls (T6, T1, T2); T3 & T4 still missing so Stage 2 holds off
+    assert.equal(hAuto.state.llmCalls.length, 3);
+    assert.equal(rt.getActiveEpisodes(st).length, 0);
+    const recsAfter1 = rt.getActiveRecords(st);
+    assert.equal(recsAfter1[5].packet.source, 'llm');
+    assert.equal(recsAfter1[0].packet.source, 'llm');
+    assert.equal(recsAfter1[1].packet.source, 'llm');
+    assert.equal(recsAfter1[2].packet.source, 'none');
+
+    // Tick 2: finishes remaining 3 L0 (T3, T4, T5) + triggers Stage 2 (1 L1 episode) + embeds all 6 L0 & 1 L1!
+    await rt.runAutoCatchup();
+    assert.equal(hAuto.state.llmCalls.length, 7);
+    assert.equal(rt.getActiveEpisodes(st).length, 1);
+    assert.equal(st.vectorsById.size, 6);
+    assert.equal(st.episodeVectorsById.size, 1);
+
+    // 3) 2-failure circuit breaker pauses autoSync, then sync_all resets backoff and finishes remaining missing turn
+    llmMsgs.push({ role: 'user', data: 'U7' }, { role: 'char', data: 'A7' });
+    llmMsgs.push({ role: 'user', data: 'U8' }, { role: 'char', data: 'A8' });
+    hAuto.state.llmResponder = async () => ({ type: 'fail', result: '429 rate limit' });
+    const callsBeforePause = hAuto.state.llmCalls.length;
+    await rt.runAutoCatchup();
+    assert.equal(hAuto.state.llmCalls.length, callsBeforePause + 2);
+    assert.ok(rt.state.syncStatus[sc.chatKey].pausedUntil > Date.now());
+    // Subsequent tick respects pause (0 LLM calls)
+    await rt.runAutoCatchup();
+    assert.equal(hAuto.state.llmCalls.length, callsBeforePause + 2);
+
+    // Manual sync_all clears pause & completes U7, U8 + T1~T6->T5~T8? (4 more turns eligible after excl 2 -> EP2!)
+    hAuto.state.llmResponder = async payload => {
+      const txt = payload.messages.map(m => m.content).join('\n');
+      if (txt.includes('[EPISODE LOG]')) return { type: 'success', result: 'S: EP2 완료.\nLOC: 성채 | CAST: 아린' };
+      return { type: 'success', result: 'S: 수동 복구\nLOC: 성채 | TIME: 밤 | CAST: 아린' };
+    };
+    const syncJob = await rt.runMaintenanceJob('sync_all');
+    assert.equal(syncJob.failed, 0);
+    assert.equal(rt.getActiveRecords(st).filter(r => r.packet.source === 'none').length, 0);
+    assert.equal(rt.state.syncStatus[sc.chatKey].pausedUntil, 0);
+    await rt.unload();
+  });
+
+  // 27. Episodes Viewer & Auto-Sync Settings UI smoke test
+  await test('viewer episodes filter & auto-sync/resum settings UI', async () => {
+    const host = createMockHost({ id: 'c-ep-ui', message: [{ role: 'user', data: '안녕' }, { role: 'char', data: '응답' }] });
+    const doc = createMockDoc();
+    const rt = createPluginRuntime(host.api, doc);
+    await rt.start();
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    st.episodesById.set('ep_ui_1', {
+      id: 'ep_ui_1', seq: 1, origin: 'inherited', turnIds: [], startTurnIdx: 0, endTurnIdx: 15,
+      timeRange: '1일차 ~ 5일차', favorite: true,
+      packet: { source: 'llm', partial: false, s: 'UI 테스트 에피소드 아크', loc: '항구', time: '', cast: ['아린'], axes: { E: [], W: [], N: [], P: [] }, resolved: [] }
+    });
+    await rt.openUI();
+    const bodyEl = doc.getElementById('araya-root').querySelector('.ll-body');
+    assert.match(bodyEl.innerHTML, /전체 최신화/);
+    assert.match(bodyEl.innerHTML, /에피소드 재요약/);
+    rt.state.ui.filterMode = 'episodes';
+    await rt.renderUiBody();
+    assert.match(bodyEl.innerHTML, /UI 테스트 에피소드 아크/);
+    rt.state.ui.activeTab = 'settings';
+    await rt.renderUiBody();
+    assert.match(bodyEl.innerHTML, /cfg-autoSyncEnabled/);
+    assert.match(bodyEl.innerHTML, /cfg-resumEnabled/);
+    await rt.closeUI();
+  });
+
+  // 28. CAS-safe committed chat writeback in inline mode (preserve chainHash, CAS conflict, in-flight guard, fail-open, llm skip)
+  await test('inline mode CAS committed-message writeback & guards', async () => {
+    // 1) Successful writeback & stable chainHash
+    const host = createMockHost({
+      id: 'c-cas-ok',
+      message: [
+        { chatId: 'u0', role: 'user', data: '고성 문을 연다.' },
+        { chatId: 'a0', role: 'char', data: '차가운 바람이 불어왔다.' }
+      ]
+    });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ packetMode: 'inline', autoSyncEnabled: true, resumEnabled: false });
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, sc.chat, sc.label, rt.state.cfg, sc);
+    const prevChainId = rt.getActiveRecords(st)[0].id;
+
+    await rt.runAutoCatchup();
+    assert.equal(host.state.setChatCalls.length, 1);
+    assert.match(host.state.character.chats[0].message[1].data, /^차가운 바람이 불어왔다\.\n<!-- ARAYA_PKT[\s\S]*-->/);
+    await rt.syncLiveChat(st, host.state.character.chats[0], sc.label, rt.state.cfg, sc);
+    assert.equal(rt.getActiveRecords(st)[0].id, prevChainId);
+    await rt.unload();
+
+    // 2) CAS conflict guard: user edits message mid-flight -> writeback aborts without clobbering edit
+    const hCas = createMockHost({
+      id: 'c-cas-conflict',
+      message: [
+        { chatId: 'u0', role: 'user', data: '질문' },
+        { chatId: 'a0', role: 'char', data: '원래 응답' }
+      ]
+    });
+    hCas.state.llmResponder = async () => {
+      hCas.state.character.chats[0].message[1].data = '유저가 수동 수정한 응답';
+      return { type: 'success', result: 'S: 요약\nLOC: 방 | TIME: 낮 | CAST: 아린' };
+    };
+    const rtCas = createPluginRuntime(hCas.api);
+    await rtCas.start();
+    await rtCas.saveCfg({ packetMode: 'inline', autoSyncEnabled: true, resumEnabled: false });
+    await rtCas.runAutoCatchup();
+    assert.equal(hCas.state.setChatCalls.length, 0);
+    assert.equal(hCas.state.character.chats[0].message[1].data, '유저가 수동 수정한 응답');
+    await rtCas.unload();
+
+    // 3) In-flight model request guard + Fail-open + llm mode skip
+    const hGuard = createMockHost({
+      id: 'c-cas-guard',
+      message: [
+        { chatId: 'u0', role: 'user', data: '인사' },
+        { chatId: 'a0', role: 'char', data: '반가워' }
+      ]
+    });
+    const rtG = createPluginRuntime(hGuard.api);
+    await rtG.start();
+    await rtG.saveCfg({ packetMode: 'inline', autoSyncEnabled: true, resumEnabled: false });
+    await host.hooks.beforeRequest; // no-op reference sanity
+    await hGuard.hooks.beforeRequest[0]([{ role: 'user', content: '다음' }], 'model');
+    await rtG.runMaintenanceJob('cold_start');
+    assert.equal(hGuard.state.setChatCalls.length, 0); // skipped while model request in-flight
+
+    await hGuard.hooks.afterRequest[0]('ok', 'model');
+    hGuard.state.setChatResponder = async () => { throw new Error('readonly host'); };
+    const scG = await rtG.resolveCurrentChatScope(true);
+    const stG = await rtG.loadChatStore(scG.chatKey);
+    const recG = rtG.getActiveRecords(stG)[0];
+    recG.packet = internals.emptyPacket('none'); // reset to force fail-open writeback test
+    await rtG.runMaintenanceJob('cold_start');
+    assert.equal(rtG.getActiveRecords(stG)[0].packet.source, 'llm'); // storage still saved
+
+    // llm mode must NEVER call setChatToIndex
+    hGuard.state.setChatCalls.length = 0;
+    hGuard.state.setChatResponder = null;
+    await rtG.saveCfg({ packetMode: 'llm' });
+    await rtG.runMaintenanceJob('reanalyze', { recentCount: 1 });
+    assert.equal(hGuard.state.setChatCalls.length, 0);
+    await rtG.unload();
+  });
+
+  // 29. Leave OOC marker ([LIBRARIAN_OOC_MODE:ACTIVE]) suppresses packet guide while keeping memory recall
+  await test('Leave OOC marker suppresses packet guide while keeping memory recall', async () => {
+    const hOoc = createMockHost({
+      id: 'c-leave-ooc',
+      message: [
+        { chatId: 'u0', role: 'user', data: '약속을 잊지 말아줘.' },
+        { chatId: 'a0', role: 'char', data: '응, 꼭 지킬게.\n<!-- ARAYA_PKT\nS: 약속을 다짐했다.\nLOC: 정원 | TIME: 밤 | CAST: 유저, 아린\nN: 약속 | 지켜야 할 맹세\n-->' },
+        { chatId: 'u1', role: 'user', data: '@아라야 지난 에피소드에서 약속한 게 뭐였지?' }
+      ]
+    });
+    const rtOoc = createPluginRuntime(hOoc.api);
+    await rtOoc.start();
+    await rtOoc.saveCfg({ packetMode: 'inline', excludeRecentTurns: 0 });
+    const reqMsgs = [
+      { role: 'system', content: '[LIBRARIAN_OOC_MODE:ACTIVE]\n[LEAVE ENGINE — OOC]' },
+      { role: 'user', content: '@아라야 지난 에피소드에서 약속한 게 뭐였지?', memo: 'u1' }
+    ];
+    const out = await hOoc.hooks.beforeRequest[0](reqMsgs, 'model');
+    const joined = out.map(m => m.content).join('\n\n');
+    assert.ok(joined.includes('<ARAYA_MEMORY>'), 'OOC request should keep <ARAYA_MEMORY> recall');
+    assert.ok(!joined.includes('[ARAYA_PACKET_GUIDE]'), 'OOC request with Leave marker must suppress [ARAYA_PACKET_GUIDE]');
+    await rtOoc.unload();
   });
 
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);

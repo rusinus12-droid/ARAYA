@@ -2,6 +2,7 @@
 //@display-name ARAYA v0.3.0
 //@api 3.0
 //@version 0.3.0
+//@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
 (function (globalScope) {
 'use strict';
 const PLUGIN_ID = 'araya';
@@ -30,40 +31,15 @@ const STALE_GUIDE_REGEX = /\[ARAYA_PACKET_GUIDE\][\s\S]*?(?:\[\/ARAYA_PACKET_GUI
 const STARTUP_API = globalScope.Risuai || globalScope.risuai || globalScope.RisuAI || globalScope.risuApi || globalScope.risuAPI || null;
 const isCommonJs = typeof module !== 'undefined' && Boolean(module.exports);
 const DEFAULT_CFG = Object.freeze({
-	enabled: true,
-	cleanContextPackets: true,
-	packetMode: 'inline', // 'inline' | 'llm'
-	autoFallbackLlm: false,
-	packetLang: 'source', // 'source' | 'ko' | 'en' | 'ja' | 'zh'
-	llmMode: 'otherAx', // 'otherAx' | 'translate' | 'memory' | 'emotion' | 'model' | 'custom'
-	llmCustomMode: '',
-	llmStaticModel: '',
-	llmAllowPlugins: false,
-	llmTimeoutMs: 60000,
-	totalBudgetChars: 4500,
-	maxItemsPerAxis: 3,
-	contextTurns: 4,
-	excludeRecentTurns: 4,
-	maxExcerptChars: 900,
-	filterTags: 'status, img, image, thought, thinking, reasoning, ooc, details',
-	sourceRules: null,
-	useCharRegex: true,
-	useModuleRegex: true,
-	storyAnchorDate: '',
-	contextCutterEnabled: true,
-	contextCutterMaxTokens: 40000,
-	contextCutterTrimPercent: 30,
-	contextCutterPreserveMessages: 6,
-	contextCutterOnlyMemorized: true,
-	embeddingEnabled: false,
-	embeddingProvider: 'openai', // 'openai' | 'voyage' | 'voyage-context'
-	embeddingUrl: 'https://api.openai.com/v1/embeddings',
-	embeddingKey: '',
-	embeddingModel: 'text-embedding-3-small',
-	embeddingDims: 0,
-	embeddingTimeoutMs: 3000
+	enabled: true, cleanContextPackets: true, packetMode: 'inline', packetLang: 'source',
+	llmMode: 'otherAx', llmCustomMode: '', llmStaticModel: '', llmAllowPlugins: false, llmTimeoutMs: 60000,
+	totalBudgetChars: 4500, maxItemsPerAxis: 3, contextTurns: 4, excludeRecentTurns: 4, maxExcerptChars: 900,
+	filterTags: 'status, img, image, thought, thinking, reasoning, ooc, details', sourceRules: null,
+	useCharRegex: true, useModuleRegex: true, storyAnchorDate: '',
+	contextCutterEnabled: true, contextCutterMaxTokens: 40000, contextCutterTrimPercent: 30, contextCutterPreserveMessages: 6, contextCutterOnlyMemorized: true,
+	autoSyncEnabled: true, autoSyncMaxTurns: 3, resumEnabled: true, resumIntervalTurns: 16, resumMaxRecall: 2, resumInputMode: 'packet',
+	embeddingEnabled: false, embeddingProvider: 'openai', embeddingUrl: 'https://api.openai.com/v1/embeddings', embeddingKey: '', embeddingModel: 'text-embedding-3-small', embeddingDims: 0, embeddingTimeoutMs: 3000
 });
-// Pure utilities: hashing, LRU, tokens, filtering, packets, Int8 vectors
 const clampInt = (v, min, max, fallback) => {
 	const n = Number(v);
 	return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
@@ -364,7 +340,6 @@ const applySourceFilter = (rawText, cfg = DEFAULT_CFG) => {
 	const projected = projectSourceRules(stripped, resolveEffectiveSourceRules(cfg)).text;
 	return projected.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 };
-// CBS fallback & editprocess regex engine
 const evalLightCbs = (input, ctx = {}, depth = 0) => {
 	const str = String(input ?? '');
 	if (!str || depth > 16 || !str.includes('{{')) return str;
@@ -482,7 +457,6 @@ const runRegexScripts = (mode, text, scripts, cbsFn) => {
 	}
 	return cur;
 };
-// Hybrid Story Time Engine (LIBRA cumulative clock + HypaPlus precision parser)
 const STORY_CLOCK_HEADER_RE = /\d{4}[-.\/]\d{1,2}[-.\/]\d{1,2}[^\S\n]*(?:\([^)\n]{1,6}\))?[·|,\s]*(?:오전|오후|아침|점심|저녁|밤|새벽|AM|PM)?[^\S\n]*\d{1,2}:\d{2}(?:[^\S\n]*(?:AM|PM))?|\b\d{1,2}\/\d{1,2}\|[^|\n]{1,12}\|[^\S\n]*(?:AM|PM)?[^\S\n]*\d{1,2}:\d{2}|(?:\d{4}년[^\S\n]*)?\d{1,2}월[^\S\n]*\d{1,2}일[^\S\n]*(?:\([^)\n]{1,6}\))?[·|,\s]*(?:오전|오후|아침|점심|저녁|밤|새벽)?[^\S\n]*\d{1,2}(?::\d{2}|시(?:[^\S\n]*\d{1,2}분)?)/i;
 const storyClockFromText = value => {
 	const src = String(value ?? '');
@@ -681,13 +655,12 @@ const computeStoryTimeline = (orderedActive, anchorDate = '', inheritedSeed = nu
 	const latest = resolved.length ? resolved[resolved.length - 1] : null;
 	return latest ? { display: latest.display, st: latest.st, anchorDate: anchorDate || '' } : null;
 };
-// Packet Parsing & Vector Codec
 const emptyPacket = (source = 'none') => ({
-	source, partial: false, s: '', loc: '', time: '', cast: [], axes: { E: [], W: [], N: [], P: [] }
+	source, partial: false, s: '', loc: '', time: '', cast: [], axes: { E: [], W: [], N: [], P: [] }, resolved: []
 });
 const hasValidPacket = pkt => Boolean(
 	pkt && pkt.source !== 'none' && (
-		pkt.s || pkt.loc || pkt.time || (pkt.cast && pkt.cast.length) ||
+		pkt.s || pkt.loc || pkt.time || (pkt.cast && pkt.cast.length) || pkt.resolved?.length ||
 		(pkt.axes && ['E', 'W', 'N', 'P'].some(a => pkt.axes[a]?.length))
 	)
 );
@@ -727,6 +700,7 @@ const parseFlatPacket = (rawText, options = {}) => {
 			}
 		} else if (tag === 'TIME') pkt.time = val;
 		else if (tag === 'CAST') pkt.cast = val.split(/[,、]/).map(x => x.trim()).filter(Boolean);
+		else if (tag === 'RESOLVED') pkt.resolved.push(...val.split(/[,;|、]/).map(x => x.trim()).filter(Boolean));
 		else if (axisMap[tag]) {
 			const pipeIdx = val.indexOf('|');
 			let key = '', text = val;
@@ -736,6 +710,16 @@ const parseFlatPacket = (rawText, options = {}) => {
 		}
 	}
 	return hasValidPacket(pkt) ? pkt : emptyPacket('none');
+};
+const formatInlinePacketComment = pkt => {
+	const p = pkt || {};
+	const lines = ['<!-- ARAYA_PKT'];
+	if (p.s) lines.push(`S: ${p.s}`);
+	const meta = [`LOC: ${p.loc || '-'}`, `TIME: ${p.time || '-'}`, `CAST: ${(p.cast || []).join(', ') || '-'}`];
+	if (p.loc || p.time || p.cast?.length) lines.push(meta.join(' | '));
+	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${it.key} | ${it.text}`);
+	lines.push('-->');
+	return lines.join('\n');
 };
 const b64EncodeBytes = bytes => {
 	const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -818,7 +802,6 @@ const resolveEmbModel = cfg => {
 	return cfg.embeddingProvider === 'voyage' ? 'voyage-3.5' : (cfg.embeddingProvider === 'voyage-context' ? 'voyage-context-4' : m);
 };
 const embeddingProfileKey = cfg => (!cfg || !cfg.embeddingEnabled) ? '' : fnv1a64(`${cfg.embeddingProvider || 'openai'}|${resolveEmbUrl(cfg)}|${resolveEmbModel(cfg)}|${Number(cfg.embeddingDims) || 0}`);
-// BM25 + Character Bigram Search Kernel
 const tokenizeSearchTerms = value => {
 	const result = [];
 	for (const word of String(value || '').normalize('NFKC').toLocaleLowerCase('und').match(/[\p{L}\p{N}_]+/gu) || []) {
@@ -861,7 +844,6 @@ const textOverlapRatio = (a, b) => {
 	let hit = 0; for (const w of aW) if (bW.has(w)) hit += 1;
 	return hit / aW.size;
 };
-// 2-Source User Input Recognition Helpers (HypaPlus + LIB)
 const hasChatProvenance = msg => Boolean(msg && typeof msg === 'object' && (
 	msg.memo || msg.chatId || msg.chat_id || msg.messageId || msg.message_id || msg.saying ||
 	(msg.generationInfo && typeof msg.generationInfo === 'object' && Object.keys(msg.generationInfo).length > 0)
@@ -891,7 +873,6 @@ const isHardAuxiliaryPrompt = messages => {
 	if (!combined.trim()) return false;
 	return /(?:<\/?\s*lb-process\b|\blb-xnai-editing\b|<lb-npclist>|\[LBDATA START\][\s\S]*?(?:lb-rerolling|lb-pending|lb-xnai)|\b(?:positive|negative)\s+prompt\b|stable\s*diffusion|comfyui|translate\s+(?:the\s+following|to\b)|번역\s*(?:요청|전용))/i.test(combined);
 };
-// Turn Extraction & Prompt Builders
 const extractMessageText = msg => !msg ? '' : (typeof msg === 'string' ? msg : (typeof msg.data === 'string' ? msg.data : (typeof msg.content === 'string' ? msg.content : '')));
 const extractMessageRole = msg => {
 	const r = String(msg?.role || '').toLowerCase();
@@ -987,8 +968,58 @@ const buildEmbeddingInput = record => {
 	const rawSnippet = `${record.cleanU ? 'U: ' + record.cleanU : ''}\n${record.cleanA ? 'A: ' + record.cleanA : ''}`.trim().slice(0, 1800);
 	return (lines.length ? lines.join('\n') + '\n---\n' : '') + rawSnippet;
 };
+const computeEpisodeTimeRange = turnRecs => {
+	const times = (turnRecs || []).map(r => String(r?.computedTime?.display || r?.packet?.time || '').trim()).filter(t => t && t !== '불명');
+	if (!times.length) return '';
+	const first = times[0], last = times[times.length - 1];
+	return first === last ? first : `${first} ~ ${last}`;
+};
+const buildEpisodeResumMessages = (turnRecs, prevEpisodes = [], cfg = DEFAULT_CFG) => {
+	const sys = [
+		'You are a macro narrative archivist consolidating a multi-turn episode into ONE concise episode memory.',
+		`Merge routine actions into overarching plot arcs. ${langInstruction(cfg.packetLang)}`,
+		'Output ONLY the flat packet lines below (no preamble, no markdown code fence):',
+		'S: 3-5 sentences summarizing major plot events & outcomes in past tense using explicit proper nouns (NO pronouns)',
+		'LOC: key locations visited | CAST: key characters involved',
+		'E: character_name | consolidated state, relationship, or inventory change across this episode',
+		'W: place_or_element | established or updated world fact',
+		'N: topic | key plot reveal, oath, or turning point',
+		'P: goal_or_hook | remaining unresolved quest or constraint',
+		'RESOLVED: comma-separated list of prior hooks/quests completed in this episode (omit if none)'
+	].join('\n');
+	const parts = [];
+	const prev = (prevEpisodes || []).slice(-2);
+	if (prev.length) {
+		parts.push('[PREVIOUS ARCS (reference only — do NOT repeat already covered background unless status changed)]\n' +
+			prev.map(e => `- [EP${e.seq}${e.timeRange ? ` · ${e.timeRange}` : ''}] ${e.packet?.s || ''}`).join('\n'));
+	}
+	const tr = computeEpisodeTimeRange(turnRecs);
+	const t0 = turnRecs[0]?.turnIdx ?? 0, t1 = turnRecs[turnRecs.length - 1]?.turnIdx ?? t0;
+	parts.push(`[TURN SPAN: T${t0 + 1}~T${t1 + 1}${tr ? ` · ${tr}` : ''}]`);
+	const useRaw = cfg.resumInputMode === 'raw';
+	const logLines = turnRecs.map(rec => {
+		const p = rec.packet, td = rec.computedTime?.display || p?.time || '-';
+		const hdr = `[T${rec.turnIdx + 1} · ${td}${p?.loc ? ` · ${p.loc}` : ''}]`;
+		if (!useRaw && hasValidPacket(p)) {
+			const ax = ['E', 'W', 'N', 'P'].flatMap(a => (p.axes?.[a] || []).map(it => `${a}:${it.key}=${it.text}`));
+			return `${hdr} S:${p.s || '-'}${ax.length ? ' | ' + ax.join(' ; ') : ''}`;
+		}
+		const snip = `${rec.cleanU ? 'U:' + rec.cleanU.slice(0, 180) : ''} / ${rec.cleanA ? 'A:' + rec.cleanA.slice(0, 270) : ''}`.trim();
+		return `${hdr} ${snip}`;
+	});
+	parts.push(`[EPISODE LOG]\n${logLines.join('\n')}`);
+	return [{ role: 'system', content: sys }, { role: 'user', content: parts.join('\n\n') }];
+};
+const buildEpisodeEmbeddingInput = ep => {
+	const p = ep?.packet || emptyPacket('llm');
+	const lines = [];
+	if (ep?.timeRange || p.loc || p.cast?.length) lines.push(`LOC: ${p.loc || ''} | TIME: ${ep?.timeRange || ''} | CAST: ${(p.cast || []).join(', ')}`);
+	if (p.s) lines.push(`S: ${p.s}`);
+	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${it.key} | ${it.text}`);
+	if (p.resolved?.length) lines.push(`RESOLVED: ${p.resolved.join(', ')}`);
+	return lines.join('\n').slice(0, 2400);
+};
 const escHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-// Plugin Runtime Factory
 function createPluginRuntime(injectedApi = null, injectedDoc = null) {
 const getApi = () => injectedApi || STARTUP_API || globalScope.Risuai || globalScope.risuai || globalScope.RisuAI || null;
 const getDoc = () => injectedDoc || (typeof document !== 'undefined' ? document : null);
@@ -1000,10 +1031,13 @@ const queryEmbCache = new Lru(64);
 const vectorMemo = new Lru(4096);
 const lastProcessedHead = new Map();
 const cutWritten = new Map();
+const syncBackoff = new Map();
+const autoSyncInFlight = new Set();
 let localStoragePromise = null;
 let cutMode = null; // 'var' | 'literal'
 let activeCut = -1;
 let activeCutChatKey = '';
+let modelReqActiveUntil = 0;
 const state = {
 	started: false,
 	unloaded: false,
@@ -1014,6 +1048,7 @@ const state = {
 	llmQueue: Promise.resolve(),
 	activeJob: null,
 	stats: { handledModelRequests: 0, ignoredRequests: {}, lastRecall: null },
+	syncStatus: {},
 	ui: {
 		built: false, open: false, activeTab: 'viewer', scope: 'global',
 		filterMode: 'active', searchQuery: '', expandedId: '', pendingFileMode: 'migrate',
@@ -1036,9 +1071,13 @@ const chatCfgKey = k => `${STORAGE_PREFIX}c:${k}:cfg`;
 const manifestKey = k => `${STORAGE_PREFIX}c:${k}:manifest`;
 const chunkKey = (k, cid) => `${STORAGE_PREFIX}c:${k}:chunk:${cid}`;
 const vecKey = (k, cid) => `${STORAGE_PREFIX}c:${k}:vec:${cid}`;
+const episodesKey = k => `${STORAGE_PREFIX}c:${k}:episodes`;
+const epVecKey = k => `${STORAGE_PREFIX}c:${k}:epvec`;
 const normalizeCfg = raw => {
 	const out = { ...DEFAULT_CFG, ...(raw || {}) };
-	if (out.packetMode === 'inline_fallback') { out.packetMode = 'inline'; out.autoFallbackLlm = true; }
+	if (out.packetMode === 'inline_fallback') { out.packetMode = 'inline'; out.autoSyncEnabled = true; }
+	if (raw?.autoFallbackLlm === true && raw?.autoSyncEnabled === undefined) out.autoSyncEnabled = true;
+	delete out.autoFallbackLlm;
 	if (out.sourceRules && typeof out.sourceRules === 'object') {
 		try { out.sourceRules = normalizeSourceRules(out.sourceRules); } catch (_) { out.sourceRules = null; }
 	} else out.sourceRules = null;
@@ -1095,7 +1134,6 @@ const clearChatCfg = async chatKey => {
 	const st = storage();
 	if (st) await st.removeItem(chatCfgKey(chatKey));
 };
-// Character Cache & Chat Scope
 const liteChar = char => !char ? null : ({
 	chaId: char.chaId, name: char.name, firstMessage: char.firstMessage, alternateGreetings: char.alternateGreetings,
 	customscript: char.customscript, customScripts: char.customScripts, modules: char.modules
@@ -1145,10 +1183,11 @@ const resolveCurrentChatScope = async (fresh = false) => {
 		chatKey: makeChatKey(charObj, chatObj, ci, chi),
 		label: `${charObj?.name || 'Character'} #${chi + 1}`,
 		chat: chatObj,
-		char: charObj
+		char: charObj,
+		charIdx: ci,
+		chatIdx: chi
 	};
 };
-// CBS & editprocess Regex Pipeline
 const parseCBS = async (chatKey, text, opts = {}, fallbackCtx = {}) => {
 	const src = String(text ?? '');
 	if (!src || !src.includes('{{')) return src;
@@ -1213,7 +1252,6 @@ const prepareMessagesWithCbsRegex = async (scope, store, cfg, rawItems) => {
 	const { activeEntries } = await collectRegexEntries(scope, store, cfg);
 	const fallbackCtx = { charName: scope.char?.name || 'Character', personaName: 'User' };
 	const cbsSync = s => evalLightCbs(s, fallbackCtx);
-	// Pre-resolve CBS inside regex scripts when using async host parseRisuChat
 	const preppedScripts = [];
 	for (const s of activeEntries) {
 		const inPat = (s.ableFlag && s.flag.includes('<cbs>') && s.in.includes('{{'))
@@ -1231,18 +1269,19 @@ const prepareMessagesWithCbsRegex = async (scope, store, cfg, rawItems) => {
 	}
 	return out;
 };
-// Chunked Storage Load / Save
 const emptyChatStore = chatKey => ({
 	chatKey,
 	manifest: {
 		schema: 'araya.manifest.v1', chatKey, updatedAt: Date.now(),
 		activeChain: [], inheritedIds: [], chunkIds: [], recordToChunk: {},
-		totalRecords: 0, dormantCount: 0, lastSceneHead: null,
+		totalRecords: 0, dormantCount: 0, lastSceneHead: null, nextEpisodeSeq: 1,
 		chatRegex: [], regexOff: [], storyClock: null, storyClockSeed: null,
 		cutter: { cutIndex: -1, removedIds: [], omittedCount: 0 }
 	},
 	recordsById: new Map(), vectorsById: new Map(),
-	dirtyChunks: new Set(), dirtyVecChunks: new Set(), manifestDirty: false
+	episodesById: new Map(), episodeVectorsById: new Map(),
+	dirtyChunks: new Set(), dirtyVecChunks: new Set(), manifestDirty: false,
+	episodesDirty: false, epVecDirty: false
 });
 const loadChatStore = async chatKey => {
 	if (state.chatsCache.has(chatKey)) return state.chatsCache.get(chatKey);
@@ -1262,6 +1301,15 @@ const loadChatStore = async chatKey => {
 						for (const [id, entry] of Object.entries(vh.entries)) if (entry) store.vectorsById.set(id, entry);
 					}
 				}
+			}
+			const epDoc = await st.getItem(episodesKey(chatKey)).catch(() => null);
+			if (Array.isArray(epDoc?.episodes)) {
+				for (const ep of epDoc.episodes) if (ep?.id) store.episodesById.set(ep.id, ep);
+			}
+			let evDoc = vecSt ? await vecSt.getItem(epVecKey(chatKey)).catch(() => null) : null;
+			if (!evDoc && vecSt !== st) evDoc = await st.getItem(epVecKey(chatKey)).catch(() => null);
+			if (evDoc?.entries && typeof evDoc.entries === 'object') {
+				for (const [id, entry] of Object.entries(evDoc.entries)) if (entry) store.episodeVectorsById.set(id, entry);
 			}
 		} catch (_) {}
 	}
@@ -1302,6 +1350,16 @@ const saveChatStore = async (store, label = '') => {
 		}
 	}
 	store.dirtyVecChunks.clear();
+	if (store.episodesDirty) {
+		await st.setItem(episodesKey(store.chatKey), { episodes: [...store.episodesById.values()] });
+		store.episodesDirty = false;
+	}
+	if (store.epVecDirty && vecSt) {
+		const entries = {};
+		for (const [id, v] of store.episodeVectorsById.entries()) if (store.episodesById.has(id)) entries[id] = v;
+		await vecSt.setItem(epVecKey(store.chatKey), { entries });
+		store.epVecDirty = false;
+	}
 	if (store.manifestDirty) {
 		m.updatedAt = Date.now();
 		m.totalRecords = store.recordsById.size;
@@ -1327,6 +1385,13 @@ const pruneDormantInStore = async (store, maxKeep = 0) => {
 		delete m.recordToChunk[rec.id];
 		store.recordsById.delete(rec.id); store.vectorsById.delete(rec.id);
 	}
+	for (const [eid, ep] of [...store.episodesById.entries()]) {
+		if (ep.origin !== 'inherited' && !(ep.turnIds || []).every(id => activeSet.has(id))) {
+			store.episodesById.delete(eid);
+			if (store.episodeVectorsById.delete(eid)) store.epVecDirty = true;
+			store.episodesDirty = true;
+		}
+	}
 	m.dormantCount = maxKeep; store.manifestDirty = true;
 	await saveChatStore(store);
 	return toDrop.length;
@@ -1337,7 +1402,16 @@ const getActiveRecords = store => {
 	for (const id of store.manifest.activeChain) { const r = store.recordsById.get(id); if (r) out.push(r); }
 	return out;
 };
-// Worldline Sync + CBS/Regex Prep + Cumulative Story Clock
+const getActiveEpisodes = store => {
+	const activeSet = new Set(store.manifest.activeChain);
+	const out = [];
+	for (const ep of store.episodesById.values()) {
+		if (ep.origin === 'inherited' || (Array.isArray(ep.turnIds) && ep.turnIds.length > 0 && ep.turnIds.every(id => activeSet.has(id)))) {
+			out.push(ep);
+		}
+	}
+	return out.sort((a, b) => (a.origin === 'inherited' ? 0 : 1) - (b.origin === 'inherited' ? 0 : 1) || (a.startTurnIdx - b.startTurnIdx) || (a.seq - b.seq));
+};
 const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeObj = null) => {
 	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey);
 	const msgs = Array.isArray(chat?.message) ? chat.message : [];
@@ -1409,6 +1483,13 @@ const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeOb
 	if (store.manifest.dormantCount !== dormantCount) { store.manifest.dormantCount = dormantCount; store.manifestDirty = true; }
 	const orderedActive = getActiveRecords(store);
 	store.manifest.storyClock = computeStoryTimeline(orderedActive, cfg.storyAnchorDate, store.manifest.storyClockSeed);
+	for (const ep of getActiveEpisodes(store)) {
+		if (ep.origin !== 'inherited' && Array.isArray(ep.turnIds)) {
+			const turns = ep.turnIds.map(id => store.recordsById.get(id)).filter(Boolean);
+			const nextTr = computeEpisodeTimeRange(turns);
+			if (nextTr && nextTr !== ep.timeRange) { ep.timeRange = nextTr; store.episodesDirty = true; }
+		}
+	}
 	let head = null;
 	for (let i = orderedActive.length - 1; i >= 0; i -= 1) {
 		if (hasValidPacket(orderedActive[i].packet)) {
@@ -1422,7 +1503,6 @@ const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeOb
 	if (dormantCount > MAX_DORMANT_RECORDS) await pruneDormantInStore(store, MAX_DORMANT_RECORDS);
 	return { store, preppedChatMsgs: prepped };
 };
-// LIBRA Batch Context Cutter + HypaPlus Process Variable Sync
 const cbsSelfTest = async () => {
 	const api = getApi();
 	if (typeof api?.parseRisuChat !== 'function') { cutMode = 'literal'; return cutMode; }
@@ -1463,7 +1543,6 @@ const evaluateContextCut = async (store, chat, messages, cfg) => {
 	const trimPct = clampInt(cfg.contextCutterTrimPercent, 5, 80, 30);
 	const preserveCount = clampInt(cfg.contextCutterPreserveMessages, 2, 50, 6);
 	const onlyMemorized = cfg.contextCutterOnlyMemorized !== false;
-	// Map outgoing message memos + fallback index order
 	const liveIds = new Set(msgs.map((m, i) => m?.chatId ? String(m.chatId) : `__idx_${i}`));
 	const order = [], costs = new Map(), blocked = new Set();
 	for (const m of messages) {
@@ -1511,7 +1590,6 @@ const evaluateContextCut = async (store, chat, messages, cfg) => {
 			rawKeptTokens = simTokens;
 		}
 	}
-	// Compute contiguous prefix cutIndex for RisuAI `process` hook {{chat_index}}
 	let cutIndex = -1;
 	for (let i = 0; i < msgs.length; i += 1) {
 		const id = msgs[i]?.chatId ? String(msgs[i].chatId) : `__idx_${i}`;
@@ -1528,7 +1606,6 @@ const evaluateContextCut = async (store, chat, messages, cfg) => {
 	await syncCutVar(store.chatKey, cutIndex);
 	return { removedSet: removed, blockedSet: blocked, cutIndex, omittedCount: nextRemoved.length };
 };
-// Multi-API runLLMModel Wrapper
 const resolveLlmMode = cfg => cfg.llmMode === 'custom'
 	? (String(cfg.llmCustomMode || '').trim() || 'otherAx')
 	: (String(cfg.llmMode || 'otherAx').trim() || 'otherAx');
@@ -1587,7 +1664,6 @@ const callHostLLM = (messages, options = {}) => {
 	state.llmQueue = queued.catch(() => undefined);
 	return queued;
 };
-// Multi-Provider Batch Embeddings
 const postEmbJson = async (url, key, body, timeoutMs) => {
 	const api = getApi();
 	const fetchFn = typeof api?.nativeFetch === 'function' ? api.nativeFetch.bind(api) : (typeof fetch === 'function' ? fetch : null);
@@ -1654,30 +1730,32 @@ const embedText = async (text, timeoutOverrideMs = null, cfg = state.cfg) => {
 	queryEmbCache.set(ck, vecs[0]);
 	return vecs[0];
 };
-const embedAndStoreRecords = async (store, recs, cfg) => {
-	if (!cfg?.embeddingEnabled || !recs.length) return 0;
+const embedAndStore = async (store, items, cfg, isEp = false) => {
+	if (!cfg?.embeddingEnabled || !items.length) return 0;
 	const profile = embeddingProfileKey(cfg);
+	const vecMap = isEp ? store.episodeVectorsById : store.vectorsById;
+	const textFn = isEp ? buildEpisodeEmbeddingInput : buildEmbeddingInput;
 	try {
-		const vecs = await embedBatch(recs.map(buildEmbeddingInput), 'document', cfg, 30000);
+		const vecs = await embedBatch(items.map(textFn), 'document', cfg, 30000);
 		let stored = 0;
-		for (let i = 0; i < recs.length; i += 1) {
+		for (let i = 0; i < items.length; i += 1) {
 			const q = quantizeVector(vecs[i]);
 			if (!q) continue;
-			store.vectorsById.set(recs[i].id, { profileKey: profile, ...q });
-			markRecordDirty(store, recs[i].id, true);
+			vecMap.set(items[i].id, { profileKey: profile, ...q });
+			if (isEp) store.epVecDirty = true; else markRecordDirty(store, items[i].id, true);
 			stored += 1;
 		}
 		return stored;
 	} catch (_) { return 0; }
 };
-// 2-Source User Input Resolution & Hybrid Recall
+const embedAndStoreRecords = (s, r, c) => embedAndStore(s, r, c, false);
+const embedAndStoreEpisodes = (s, e, c) => embedAndStore(s, e, c, true);
 const resolveUserInputAndContext = (messages, chat, preppedChatMsgs, cfg) => {
 	const list = Array.isArray(messages) ? messages : [];
 	const chatMsgs = Array.isArray(chat?.message) ? chat.message : [];
 	const cleanList = Array.isArray(preppedChatMsgs) && preppedChatMsgs.length === chatMsgs.length
 		? preppedChatMsgs.map((p, idx) => ({ role: extractMessageRole(chatMsgs[idx]), text: p.clean }))
 		: chatMsgs.map(m => ({ role: extractMessageRole(m), text: applySourceFilter(extractMessageText(m), cfg) }));
-	// Terminal assistant prefill index (non-provenance assistant at tail)
 	let terminalPrefillIdx = -1;
 	for (let i = list.length - 1; i >= 0; i -= 1) {
 		const r = String(list[i]?.role || '').toLowerCase();
@@ -1689,7 +1767,6 @@ const resolveUserInputAndContext = (messages, chat, preppedChatMsgs, cfg) => {
 		}
 		if (r === 'user') break;
 	}
-	// Scan outgoing messages for latest provenance user & explicit wrapper
 	let latestProvUser = null;
 	let latestWrapper = null;
 	let fallbackUserIdx = -1;
@@ -1729,7 +1806,8 @@ const resolveUserInputAndContext = (messages, chat, preppedChatMsgs, cfg) => {
 	if (currentInput && chatTail[chatTail.length - 1] !== currentInput) chatTail.push(currentInput);
 	const contextQuery = chatTail.join('\n').slice(-4000);
 	const targetUserMsgIdx = latestProvUser ? latestProvUser.idx : fallbackUserIdx;
-	return { currentInput, contextQuery, targetUserMsgIdx, sourceKind, isOoc: isOocMessage(currentInput) };
+	const hasLeaveOocMarker = list.some(m => typeof m?.content === 'string' && /\[LIBRARIAN_OOC_MODE:ACTIVE\]/i.test(m.content));
+	return { currentInput, contextQuery, targetUserMsgIdx, sourceKind, isOoc: isOocMessage(currentInput) || hasLeaveOocMarker };
 };
 const decodeCachedVector = (chatKey, recId, vEntry) => {
 	if (!vEntry || !vEntry.q8) return null;
@@ -1759,7 +1837,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		.map(m => (typeof m.content === 'string' ? m.content : '')).join('\n');
 	const excludedLiveIds = new Set(excludeRecent > 0 ? store.manifest.activeChain.slice(-excludeRecent) : []);
 	const candidates = active.filter(r => r.origin === 'inherited' || !excludedLiveIds.has(r.id));
-	// Auto-backfill missing vectors lazily (up to 16) when embedding is enabled
+	const activeEps = getActiveEpisodes(store);
 	let queryVec = null;
 	const curProfile = embeddingProfileKey(cfg);
 	if (cfg.embeddingEnabled && curProfile && queryText.trim()) {
@@ -1768,23 +1846,31 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			await embedAndStoreRecords(store, missingVecRecs, cfg);
 			await saveChatStore(store);
 		}
+		const missingVecEps = activeEps.filter(e => store.episodeVectorsById.get(e.id)?.profileKey !== curProfile).slice(0, 8);
+		if (missingVecEps.length) {
+			await embedAndStoreEpisodes(store, missingVecEps, cfg);
+			await saveChatStore(store);
+		}
 		try { queryVec = await embedText(queryText, cfg.embeddingTimeoutMs, cfg); } catch (_) { queryVec = null; }
 	}
-	const turnSemanticSim = new Map();
-	if (queryVec && curProfile) {
-		for (const rec of candidates) {
-			const vEntry = store.vectorsById.get(rec.id);
-			if (vEntry?.profileKey === curProfile) {
-				const dv = decodeCachedVector(store.chatKey, rec.id, vEntry);
-				if (dv && dv.length === queryVec.length) {
-					const sim = cosineSimilarity(queryVec, dv);
-					if (sim > 0.15) turnSemanticSim.set(rec.id, sim);
-				}
+	const scoreSimMap = (items, vecMap) => {
+		const out = new Map();
+		if (!queryVec || !curProfile) return out;
+		for (const it of items) {
+			const vEntry = vecMap.get(it.id);
+			if (vEntry?.profileKey !== curProfile) continue;
+			const dv = decodeCachedVector(store.chatKey, it.id, vEntry);
+			if (dv && dv.length === queryVec.length) {
+				const sim = cosineSimilarity(queryVec, dv);
+				if (sim > 0.15) out.set(it.id, sim);
 			}
 		}
-	}
-	// Track A: Active Scene Head with computed Story Clock
+		return out;
+	};
+	const turnSemanticSim = scoreSimMap(candidates, store.vectorsById);
+	const epSemanticSim = scoreSimMap(activeEps, store.episodeVectorsById);
 	let headBlock = '';
+	const headBudget = Math.floor(totalBudget * (activeEps.length ? 0.18 : 0.22));
 	for (let i = active.length - 1; i >= 0; i -= 1) {
 		const r = active[i], p = r.packet;
 		if (hasValidPacket(p)) {
@@ -1792,10 +1878,56 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			const parts = [];
 			if (p.loc || timeDisp !== '-' || p.cast?.length) parts.push(`LOC: ${p.loc || '-'} | TIME: ${timeDisp} | CAST: ${(p.cast || []).join(', ') || '-'}`);
 			if (p.s) parts.push(`LATEST: ${p.s}`);
-			if (parts.length) { headBlock = `[ACTIVE SCENE]\n${parts.join('\n')}`.slice(0, Math.floor(totalBudget * 0.22)); break; }
+			if (parts.length) { headBlock = `[ACTIVE SCENE]\n${parts.join('\n')}`.slice(0, headBudget); break; }
 		}
 	}
-	// Blended time factor (HypaPlus StoryTime confidence + order distance)
+	let arcBlock = '', arcCount = 0;
+	if (activeEps.length) {
+		const arcBudget = Math.floor(totalBudget * 0.24);
+		const epDocs = activeEps.map((ep, pos) => ({ id: ep.id, ep, pos, text: buildEpisodeEmbeddingInput(ep) }));
+		const epBm25 = bm25ScoreDocs(epDocs, queryText);
+		const epBmRank = new Map([...epBm25.entries()].sort((a, b) => b[1] - a[1]).map(([id], i) => [id, i + 1]));
+		const epSemRank = new Map([...epSemanticSim.entries()].sort((a, b) => b[1] - a[1]).map(([id], i) => [id, i + 1]));
+		const totalEp = Math.max(1, epDocs.length);
+		const scoredEps = epDocs.map(d => {
+			const bS = epBm25.get(d.id) || 0, sS = epSemanticSim.get(d.id) || 0;
+			let score = (queryVec && sS > 0) ? (1 / (60 + (epSemRank.get(d.id) || 999))) + (bS > 0 ? 1 / (60 + (epBmRank.get(d.id) || 999)) : 0) : bS;
+			score += 0.08 / Math.sqrt(1 + Math.max(0, totalEp - 1 - d.pos) / 10);
+			if (d.ep.favorite) score += 0.5;
+			return { ...d, score };
+		});
+		const maxRecall = clampInt(cfg.resumMaxRecall, 1, 6, 2);
+		const picked = new Map();
+		for (const d of scoredEps) if (d.ep.favorite) picked.set(d.id, d.ep);
+		const latestEp = activeEps[activeEps.length - 1];
+		if (latestEp) picked.set(latestEp.id, latestEp);
+		for (const d of [...scoredEps].sort((a, b) => b.score - a.score || b.pos - a.pos)) {
+			if (picked.size >= maxRecall + [...picked.values()].filter(x => x.favorite).length) break;
+			if (!picked.has(d.id)) picked.set(d.id, d.ep);
+		}
+		const orderedPicked = [...picked.values()].sort((a, b) => (a.origin === 'inherited' ? 0 : 1) - (b.origin === 'inherited' ? 0 : 1) || (a.startTurnIdx - b.startTurnIdx) || (a.seq - b.seq));
+		const arcLines = [];
+		let arcUsed = 0;
+		for (const ep of orderedPicked) {
+			const p = ep.packet || emptyPacket('llm');
+			const hdr = `[${ep.favorite ? '★ ' : ''}${ep.origin === 'inherited' ? 'Past-' : ''}EP${ep.seq} · T${ep.startTurnIdx + 1}~T${ep.endTurnIdx + 1}${ep.timeRange ? ` · ${ep.timeRange}` : ''}]`;
+			const epBody = [hdr, p.s || ''];
+			for (const ax of ['E', 'W', 'N', 'P']) {
+				for (const it of (p.axes?.[ax] || []).slice(0, 2)) epBody.push(`- ${ax}: ${it.key} | ${it.text}`);
+			}
+			if (p.resolved?.length) epBody.push(`- RESOLVED: ${p.resolved.join(', ')}`);
+			const chunk = epBody.filter(Boolean).join('\n');
+			if (arcUsed + chunk.length + 14 > arcBudget) {
+				const shortChunk = `${hdr}\n${p.s || ''}`.slice(0, Math.max(0, arcBudget - arcUsed - 14));
+				if (shortChunk.length > hdr.length + 8) { arcLines.push(shortChunk); arcCount += 1; }
+				break;
+			}
+			arcLines.push(chunk);
+			arcUsed += chunk.length + 2;
+			arcCount += 1;
+		}
+		if (arcLines.length) arcBlock = `[STORY ARCS]\n${arcLines.join('\n\n')}`;
+	}
 	const latestSt = store.manifest.storyClock?.st || null;
 	const totalCand = Math.max(1, candidates.length);
 	const timeDecayOf = (rec, pos) => {
@@ -1809,7 +1941,6 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		}
 		return orderScore;
 	};
-	// Track B: Hayaku 4-Axis Recall
 	const axisDocs = [];
 	for (let pos = 0; pos < candidates.length; pos += 1) {
 		const rec = candidates[pos], p = rec.packet;
@@ -1831,7 +1962,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const semRank = new Map([...turnSemanticSim.entries()].sort((a, b) => b[1] - a[1]).map(([id], i) => [id, i + 1]));
 	const axisHitTurnIds = new Set();
 	const selectedByAxis = { E: [], W: [], N: [], P: [] };
-	const axisBudget = Math.floor((totalBudget - headBlock.length) * 0.48);
+	const axisBudget = Math.floor((totalBudget - headBlock.length - arcBlock.length) * (activeEps.length ? 0.45 : 0.48));
 	let axisUsedChars = 0;
 	const scoredAxis = axisDocs.map(doc => {
 		const bScore = axisBm25.get(doc.id) || 0, sSim = turnSemanticSim.get(doc.recordId) || 0;
@@ -1867,7 +1998,6 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const axisLines = [];
 	for (const axis of ['E', 'W', 'N', 'P']) if (selectedByAxis[axis].length) { axisLines.push(`[${axis}]`); axisLines.push(...selectedByAxis[axis]); }
 	const axisBlock = axisLines.length ? `[AXIS SUMMARY]\n${axisLines.join('\n')}` : '';
-	// Track C: Flashback Raw Recall
 	const rawDocs = candidates.map((rec, pos) => ({ id: rec.id, rec, pos, text: `${rec.cleanU}\n${rec.cleanA}`.trim() })).filter(d => d.text.length > 0);
 	const rawBm25 = bm25ScoreDocs(rawDocs, queryText);
 	const scoresById = {}, pinnedRaw = [], scoredRaw = [];
@@ -1881,7 +2011,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		else if (finalScore > 0) scoredRaw.push({ ...d, score: finalScore });
 	}
 	scoredRaw.sort((a, b) => b.score - a.score || b.pos - a.pos);
-	const remainingBudget = totalBudget - headBlock.length - axisBlock.length - 48;
+	const remainingBudget = totalBudget - headBlock.length - arcBlock.length - axisBlock.length - 48;
 	const rawExcerpts = [];
 	let rawUsed = 0;
 	const axisRefText = axisLines.join('\n');
@@ -1903,92 +2033,203 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		scoresById[hit.id].selected = true;
 	}
 	const rawBlock = rawExcerpts.length ? `[PAST EPISODES]\n${rawExcerpts.join('\n\n')}` : '';
-	const sections = [headBlock, axisBlock, rawBlock].filter(Boolean);
+	const sections = [headBlock, arcBlock, axisBlock, rawBlock].filter(Boolean);
 	const block = sections.length ? `<ARAYA_MEMORY>\n${sections.join('\n\n')}\n</ARAYA_MEMORY>` : '';
 	return {
 		block,
 		stats: {
-			mode: turnSemanticSim.size > 0 ? 'semantic_hybrid' : 'bm25_lexical',
+			mode: (turnSemanticSim.size > 0 || epSemanticSim.size > 0) ? 'semantic_hybrid' : 'bm25_lexical',
 			latencyMs: Date.now() - startedAt, totalChars: block.length, budgetChars: totalBudget,
-			activeTurns: active.length, axisCount: Object.values(selectedByAxis).reduce((s, arr) => s + arr.length, 0),
+			activeTurns: active.length, episodeCount: arcCount, axisCount: Object.values(selectedByAxis).reduce((s, arr) => s + arr.length, 0),
 			rawCount: rawExcerpts.length, block, scoresById,
 			inputSource: resolvedQuery?.sourceKind || 'fallback'
 		}
 	};
 };
-// Maintenance Jobs
 const cancelCurrentJob = () => { if (state.activeJob?.running) state.activeJob.cancelRequested = true; };
+const writeInlinePacketToCommittedChat = async (scope, store, rec, pkt) => {
+	const api = getApi();
+	if (state.unloaded || Date.now() < modelReqActiveUntil || !rec || !hasValidPacket(pkt) || typeof api?.getChatFromIndex !== 'function' || typeof api?.setChatToIndex !== 'function' || !Number.isInteger(scope?.charIdx) || !Number.isInteger(scope?.chatIdx)) return false;
+	try {
+		const freshChat = await api.getChatFromIndex(scope.charIdx, scope.chatIdx);
+		if (!freshChat || !Array.isArray(freshChat.message) || (scope.chat?.id && freshChat.id !== scope.chat.id)) return false;
+		const idSet = new Set(Array.isArray(rec.msgChatIds) ? rec.msgChatIds : []);
+		const targetMsg = [...freshChat.message].reverse().find((m, ri) => {
+			const i = freshChat.message.length - 1 - ri;
+			return extractMessageRole(m) === 'assistant' && idSet.has(m?.chatId ? String(m.chatId) : `__idx_${i}`);
+		});
+		if (!targetMsg) return false;
+		const liveStripped = stripPacketComments(extractMessageText(targetMsg)), recStripped = stripPacketComments(rec.rawA);
+		if (liveStripped !== recStripped && !(liveStripped && recStripped && recStripped.endsWith(liveStripped))) return false;
+		const updated = `${liveStripped}${liveStripped ? '\n' : ''}${formatInlinePacketComment(pkt)}`;
+		if (typeof targetMsg.data === 'string') targetMsg.data = updated; else targetMsg.content = updated;
+		await api.setChatToIndex(scope.charIdx, scope.chatIdx, freshChat);
+		if (liveStripped === recStripped) { rec.rawA = updated; markRecordDirty(store, rec.id, false); }
+		return true;
+	} catch (_) { return false; }
+};
+const analyzeTurnWithLlm = async (scope, store, rec, prevRec, cfg) => {
+	let anchor = '';
+	if (prevRec && hasValidPacket(prevRec.packet)) {
+		const p = prevRec.packet;
+		anchor = `LOC: ${p.loc || '-'} | TIME: ${prevRec.computedTime?.display || p.time || '-'} | CAST: ${(p.cast || []).join(', ')}\nS: ${p.s || ''}`;
+	}
+	const prepped = await prepareMessagesWithCbsRegex(scope, store, cfg, [
+		{ index: -1, role: 'user', text: rec.rawU },
+		{ index: -1, role: 'assistant', text: rec.rawA }
+	]);
+	rec.cleanU = prepped[0].clean;
+	rec.cleanA = prepped[1].clean;
+	const outText = await callHostLLM(buildLlmPacketMessages(rec, anchor, cfg), { cfg });
+	const parsed = parseFlatPacket(outText, { source: 'llm', allowBare: true });
+	if (!hasValidPacket(parsed)) throw new Error('패킷 파싱 실패');
+	rec.packet = parsed; rec.updatedAt = Date.now();
+	markRecordDirty(store, rec.id, false);
+	if (cfg.packetMode === 'inline') await writeInlinePacketToCommittedChat(scope, store, rec, parsed);
+	store.manifest.storyClock = computeStoryTimeline(getActiveRecords(store), cfg.storyAnchorDate, store.manifest.storyClockSeed);
+	return rec;
+};
+const uncoveredResumTurns = (store, cfg) => {
+	const excl = clampInt(cfg.excludeRecentTurns, 0, 20, 4);
+	const covered = new Set(getActiveEpisodes(store).flatMap(e => Array.isArray(e.turnIds) ? e.turnIds : []));
+	const live = getActiveRecords(store).filter(r => r.origin === 'live');
+	const eligible = excl > 0 ? live.slice(0, Math.max(0, live.length - excl)) : live;
+	return eligible.filter(r => !covered.has(r.id));
+};
+const findNextResumBatch = (store, cfg, allowIncompleteL0 = false) => {
+	const interval = clampInt(cfg.resumIntervalTurns, 4, 40, 16);
+	const uncovered = uncoveredResumTurns(store, cfg);
+	if (uncovered.length < interval) return null;
+	const batch = uncovered.slice(0, interval);
+	return (!allowIncompleteL0 && batch.some(r => !hasValidPacket(r.packet) || r.packet.partial)) ? null : batch;
+};
+const generateEpisodeForTurns = async (store, batch, prevEps, cfg, scopeLabel, existingEp = null) => {
+	const parsed = parseFlatPacket(await callHostLLM(buildEpisodeResumMessages(batch, prevEps, cfg), { cfg }), { source: 'llm', allowBare: true });
+	if (!hasValidPacket(parsed)) throw new Error('에피소드 패킷 파싱 실패');
+	const turnIds = batch.map(r => r.id);
+	const timeRange = computeEpisodeTimeRange(batch);
+	let ep = existingEp;
+	if (ep) {
+		ep.packet = parsed; ep.timeRange = timeRange; ep.updatedAt = Date.now();
+	} else {
+		const seq = Number(store.manifest.nextEpisodeSeq) || 1;
+		store.manifest.nextEpisodeSeq = seq + 1;
+		store.manifestDirty = true;
+		ep = {
+			id: `ep_${fnv1a64(turnIds.join(','))}`, seq, origin: 'live', turnIds,
+			startTurnIdx: batch[0].turnIdx, endTurnIdx: batch[batch.length - 1].turnIdx,
+			timeRange, favorite: false, packet: parsed, updatedAt: Date.now()
+		};
+		store.episodesById.set(ep.id, ep);
+	}
+	store.episodesDirty = true;
+	if (cfg.embeddingEnabled) await embedAndStoreEpisodes(store, [ep], cfg);
+	await saveChatStore(store, scopeLabel);
+	return ep;
+};
+const computeSyncStatusSnapshot = (store, cfg) => {
+	const active = getActiveRecords(store), activeEps = getActiveEpisodes(store);
+	const missingL0 = active.filter(r => r.origin === 'live' && (r.packet?.source === 'none' || r.packet?.partial)).length;
+	const interval = clampInt(cfg.resumIntervalTurns, 4, 40, 16);
+	const pendingResum = cfg.resumEnabled ? Math.floor(uncoveredResumTurns(store, cfg).length / interval) : 0;
+	const curProfile = embeddingProfileKey(cfg);
+	const missingVec = curProfile
+		? active.filter(r => store.vectorsById.get(r.id)?.profileKey !== curProfile).length +
+			activeEps.filter(e => store.episodeVectorsById.get(e.id)?.profileKey !== curProfile).length
+		: 0;
+	const bo = syncBackoff.get(store.chatKey);
+	const snap = { missingL0, pendingResum, missingVec, pausedUntil: bo?.pausedUntil || 0, lastError: bo?.lastError || '' };
+	state.syncStatus[store.chatKey] = snap;
+	return snap;
+};
 const runMaintenanceJob = async (kind, options = {}) => {
 	if (state.activeJob?.running) throw new Error('이미 실행 중인 작업이 있습니다.');
 	const scope = await resolveCurrentChatScope(true);
 	const cfg = await getEffectiveCfg(scope.chatKey);
 	const store = await loadChatStore(scope.chatKey);
 	await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
-	const active = getActiveRecords(store);
-	let targets = [];
+	const active = getActiveRecords(store), curProfile = embeddingProfileKey(cfg);
+	if (kind === 'sync_all') syncBackoff.delete(scope.chatKey);
+	let targets = [], singleEp = null, resumBatches = 0;
 	if (kind === 'cold_start') targets = active.filter(r => r.origin === 'live' && r.packet?.source === 'none');
-	else if (kind === 'recover_missing') targets = active.filter(r => r.packet?.source === 'none' || r.packet?.partial === true);
+	else if (kind === 'recover_missing' || kind === 'sync_all') targets = active.filter(r => r.origin === 'live' && (r.packet?.source === 'none' || r.packet?.partial === true));
 	else if (kind === 'reanalyze') {
 		if (options.targetId) {
 			const single = active.find(r => r.id === options.targetId) || store.recordsById.get(options.targetId);
 			targets = single ? [single] : [];
 		} else targets = options.recentCount > 0 ? active.slice(-Number(options.recentCount)) : active.slice();
 	} else if (kind === 'backfill_embeddings') {
-		const curProfile = embeddingProfileKey(cfg);
 		if (!curProfile) throw new Error('임베딩이 꺼져 있거나 설정되지 않았습니다.');
 		targets = active.filter(r => store.vectorsById.get(r.id)?.profileKey !== curProfile);
+	} else if (kind === 'resummarize') {
+		if (options.episodeId) singleEp = store.episodesById.get(options.episodeId) || null;
+		else resumBatches = Math.floor(uncoveredResumTurns(store, cfg).length / clampInt(cfg.resumIntervalTurns, 4, 40, 16));
 	}
-	const job = { kind, running: true, cancelRequested: false, done: 0, total: targets.length, failed: 0, currentTurnIdx: -1, lastError: '' };
+	const totalWork = kind === 'resummarize' ? (singleEp ? 1 : resumBatches)
+		: (kind === 'sync_all' ? targets.length + (cfg.resumEnabled ? Math.floor(active.filter(r => r.origin === 'live').length / clampInt(cfg.resumIntervalTurns, 4, 40, 16)) : 0) : targets.length);
+	const job = { kind, running: true, cancelRequested: false, done: 0, total: Math.max(targets.length, totalWork), failed: 0, currentTurnIdx: -1, lastError: '' };
 	state.activeJob = job;
 	const emitProgress = () => {
 		if (typeof options.onProgress === 'function') try { options.onProgress({ ...job }); } catch (_) {}
 		if (state.ui.open) renderUiBody();
 	};
 	emitProgress();
+	const drainResumBatches = async allowInc => {
+		while (!job.cancelRequested && !state.unloaded) {
+			const batch = findNextResumBatch(store, cfg, allowInc);
+			if (!batch) break;
+			job.currentTurnIdx = batch[0].turnIdx; emitProgress();
+			try {
+				await generateEpisodeForTurns(store, batch, getActiveEpisodes(store), cfg, scope.label);
+				job.done += 1;
+			} catch (err) { job.failed += 1; job.lastError = String(err?.message || err); break; }
+			emitProgress();
+		}
+	};
+	const backfillBatches = async (items, step, fn) => {
+		for (let i = 0; i < items.length; i += step) {
+			if (job.cancelRequested || state.unloaded) break;
+			job.currentTurnIdx = items[i]?.turnIdx ?? items[i]?.startTurnIdx ?? -1; emitProgress();
+			const n = await fn(items.slice(i, i + step));
+			if (kind === 'backfill_embeddings') { job.done += n; job.failed += Math.min(step, items.length - i) - n; }
+			await saveChatStore(store, scope.label); emitProgress();
+		}
+	};
 	try {
 		if (kind === 'backfill_embeddings') {
-			for (let i = 0; i < targets.length; i += 16) {
-				if (job.cancelRequested || state.unloaded) break;
-				const batch = targets.slice(i, i + 16);
-				job.currentTurnIdx = batch[0].turnIdx; emitProgress();
-				const stored = await embedAndStoreRecords(store, batch, cfg);
-				job.done += stored; job.failed += (batch.length - stored);
-				await saveChatStore(store, scope.label); emitProgress();
-			}
+			await backfillBatches(targets, 16, b => embedAndStoreRecords(store, b, cfg));
+		} else if (kind === 'resummarize') {
+			if (singleEp) {
+				try {
+					const batch = (singleEp.turnIds || []).map(id => store.recordsById.get(id)).filter(Boolean);
+					if (!batch.length) throw new Error('대상 턴이 없습니다.');
+					await generateEpisodeForTurns(store, batch, getActiveEpisodes(store).filter(e => e.seq < singleEp.seq), cfg, scope.label, singleEp);
+					job.done = 1;
+				} catch (err) { job.failed = 1; job.lastError = String(err?.message || err); }
+			} else await drainResumBatches(true);
 		} else {
 			for (const rec of targets) {
 				if (job.cancelRequested || state.unloaded) break;
 				job.currentTurnIdx = rec.turnIdx; emitProgress();
 				try {
-					const idx = active.indexOf(rec);
-					let anchor = '';
-					if (idx > 0 && hasValidPacket(active[idx - 1].packet)) {
-						const p = active[idx - 1].packet;
-						anchor = `LOC: ${p.loc || '-'} | TIME: ${active[idx - 1].computedTime?.display || p.time || '-'} | CAST: ${(p.cast || []).join(', ')}\nS: ${p.s || ''}`;
-					}
-					const prepped = await prepareMessagesWithCbsRegex(scope, store, cfg, [
-						{ index: -1, role: 'user', text: rec.rawU },
-						{ index: -1, role: 'assistant', text: rec.rawA }
-					]);
-					rec.cleanU = prepped[0].clean;
-					rec.cleanA = prepped[1].clean;
-					const outText = await callHostLLM(buildLlmPacketMessages(rec, anchor, cfg), { cfg });
-					const parsed = parseFlatPacket(outText, { source: 'llm', allowBare: true });
-					if (!hasValidPacket(parsed)) throw new Error('패킷 파싱 실패');
-					rec.packet = parsed; rec.updatedAt = Date.now();
-					markRecordDirty(store, rec.id, false);
-					if (cfg.embeddingEnabled) await embedAndStoreRecords(store, [rec], cfg);
-					store.manifest.storyClock = computeStoryTimeline(getActiveRecords(store), cfg.storyAnchorDate, store.manifest.storyClockSeed);
+					const curActive = getActiveRecords(store), idx = curActive.indexOf(rec);
+					await analyzeTurnWithLlm(scope, store, rec, idx > 0 ? curActive[idx - 1] : null, cfg);
+					if (cfg.embeddingEnabled && kind !== 'sync_all') await embedAndStoreRecords(store, [rec], cfg);
 					await saveChatStore(store, scope.label);
 					job.done += 1;
 				} catch (err) { job.failed += 1; job.lastError = String(err?.message || err); }
 				emitProgress();
 			}
+			if (kind === 'sync_all' && cfg.resumEnabled) await drainResumBatches(false);
+			if (kind === 'sync_all' && cfg.embeddingEnabled && curProfile) {
+				await backfillBatches(getActiveRecords(store).filter(r => store.vectorsById.get(r.id)?.profileKey !== curProfile), 16, b => embedAndStoreRecords(store, b, cfg));
+				await backfillBatches(getActiveEpisodes(store).filter(e => store.episodeVectorsById.get(e.id)?.profileKey !== curProfile), 8, b => embedAndStoreEpisodes(store, b, cfg));
+			}
 		}
+		computeSyncStatusSnapshot(store, cfg);
 	} finally { job.running = false; emitProgress(); }
 	return { ...job };
 };
-// JSON Backup & Migration
 const exportChatBackup = async (options = {}) => {
 	const scope = await resolveCurrentChatScope(true);
 	const cfg = await getEffectiveCfg(scope.chatKey);
@@ -1997,13 +2238,17 @@ const exportChatBackup = async (options = {}) => {
 	const activeIds = new Set([...store.manifest.inheritedIds, ...store.manifest.activeChain]);
 	const records = [...getActiveRecords(store)];
 	if (options.includeDormant) for (const rec of store.recordsById.values()) if (!activeIds.has(rec.id)) records.push(rec);
-	const vectors = {};
-	if (options.includeVectors !== false) for (const rec of records) if (store.vectorsById.has(rec.id)) vectors[rec.id] = store.vectorsById.get(rec.id);
+	const episodes = options.includeDormant ? [...store.episodesById.values()] : [...getActiveEpisodes(store)];
+	const vectors = {}, episodeVectors = {};
+	if (options.includeVectors !== false) {
+		for (const rec of records) if (store.vectorsById.has(rec.id)) vectors[rec.id] = store.vectorsById.get(rec.id);
+		for (const ep of episodes) if (store.episodeVectorsById.has(ep.id)) episodeVectors[ep.id] = store.episodeVectorsById.get(ep.id);
+	}
 	return {
 		schema: 'araya.backup.v1', version: PLUGIN_VERSION, exportedAt: new Date().toISOString(),
 		sourceChatKey: scope.chatKey, sourceLabel: scope.label,
 		storyClockSeed: store.manifest.storyClock || store.manifest.storyClockSeed || null,
-		records, vectors
+		records, vectors, episodes, episodeVectors
 	};
 };
 const importChatBackup = async (rawInput, mode = 'migrate') => {
@@ -2015,6 +2260,7 @@ const importChatBackup = async (rawInput, mode = 'migrate') => {
 	const cfg = await getEffectiveCfg(scope.chatKey);
 	const store = await loadChatStore(scope.chatKey);
 	const vectors = payload.vectors && typeof payload.vectors === 'object' ? payload.vectors : {};
+	const epVectors = payload.episodeVectors && typeof payload.episodeVectors === 'object' ? payload.episodeVectors : {};
 	if (mode === 'migrate' && payload.storyClockSeed) {
 		store.manifest.storyClockSeed = payload.storyClockSeed;
 		store.manifestDirty = true;
@@ -2035,10 +2281,21 @@ const importChatBackup = async (rawInput, mode = 'migrate') => {
 		else markRecordDirty(store, rec.id, false);
 		imported += 1;
 	}
+	if (Array.isArray(payload.episodes)) {
+		let maxSeq = Number(store.manifest.nextEpisodeSeq) || 1;
+		for (const rawEp of payload.episodes) {
+			if (!rawEp || !rawEp.id) continue;
+			const ep = { ...rawEp, favorite: Boolean(rawEp.favorite), origin: mode === 'migrate' ? 'inherited' : (rawEp.origin || 'live'), updatedAt: Date.now() };
+			store.episodesById.set(ep.id, ep); store.episodesDirty = true;
+			if (Number(ep.seq) >= maxSeq) maxSeq = Number(ep.seq) + 1;
+			if (epVectors[rawEp.id]?.q8) { store.episodeVectorsById.set(ep.id, epVectors[rawEp.id]); store.epVecDirty = true; }
+		}
+		store.manifest.nextEpisodeSeq = maxSeq; store.manifestDirty = true;
+	}
 	await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
+	computeSyncStatusSnapshot(store, cfg);
 	return { imported, mode, chatKey: scope.chatKey };
 };
-// RisuAI Hooks (model + main, 2-layer Context Cut & Packet Sanitization)
 const isModelRequest = requestType => {
 	const r = String(requestType ?? '').trim().toLowerCase();
 	return r === 'model' || r === 'main';
@@ -2098,7 +2355,6 @@ const sanitizeOutgoingMessages = (messages, opts = { stripArtifacts: true, strip
 	return { messages: out, strippedCount };
 };
 const injectIntoMessages = (messages, memoryBlock, packetGuide, cfg = state.cfg, targetUserIdx = -1, cutInfo = null) => {
-	// 2nd-layer cutter enforcement: drop outgoing messages marked removed by LIBRA batch cutter
 	const cutRemoved = cutInfo?.removedSet;
 	const cutBlocked = cutInfo?.blockedSet;
 	const filteredMsgs = cutRemoved?.size
@@ -2148,6 +2404,7 @@ const handleBeforeRequest = async (messages = [], requestType = '') => {
 		return messages;
 	}
 	const list = Array.isArray(messages) ? messages : [];
+	modelReqActiveUntil = Date.now() + 90000;
 	try {
 		return await withTimeout((async () => {
 			const scope = await resolveCurrentChatScope(false);
@@ -2172,56 +2429,76 @@ const handleBeforeRequest = async (messages = [], requestType = '') => {
 		return sanitizeOutgoingMessages(list).messages;
 	}
 };
-const processLatestTurnPostCommit = async (preloadedScope = null) => {
-	if (state.unloaded || state.inFlightSelfLlm) return;
+const runAutoCatchup = async (preloadedScope = null) => {
+	if (state.unloaded || state.inFlightSelfLlm || state.activeJob?.running) return;
 	const scope = preloadedScope || await resolveCurrentChatScope(false);
-	const cfg = await getEffectiveCfg(scope.chatKey);
-	if (!cfg.enabled) return;
-	const store = await loadChatStore(scope.chatKey);
-	await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
-	const active = getActiveRecords(store);
-	const latest = active[active.length - 1];
-	if (!latest || latest.origin !== 'live') return;
-	const needLlm = (cfg.packetMode === 'llm' && latest.packet?.source === 'none') ||
-		(cfg.packetMode === 'inline' && cfg.autoFallbackLlm && (latest.packet?.source === 'none' || latest.packet?.partial === true));
-	const needEmb = cfg.embeddingEnabled && store.vectorsById.get(latest.id)?.profileKey !== embeddingProfileKey(cfg);
-	if (!needLlm && !needEmb && lastProcessedHead.get(scope.chatKey) === latest.id) return;
-	lastProcessedHead.set(scope.chatKey, latest.id);
-	if (needLlm) {
-		try {
-			const prev = active.length > 1 ? active[active.length - 2] : null;
-			const anchor = prev && hasValidPacket(prev.packet)
-				? `LOC: ${prev.packet.loc || '-'} | TIME: ${prev.computedTime?.display || prev.packet.time || '-'}\nS: ${prev.packet.s || ''}` : '';
-			const txt = await callHostLLM(buildLlmPacketMessages(latest, anchor, cfg), { cfg });
-			const parsed = parseFlatPacket(txt, { source: 'llm', allowBare: true });
-			if (hasValidPacket(parsed)) {
-				latest.packet = parsed; latest.updatedAt = Date.now();
-				markRecordDirty(store, latest.id, false);
-				store.manifest.storyClock = computeStoryTimeline(getActiveRecords(store), cfg.storyAnchorDate, store.manifest.storyClockSeed);
+	if (!scope?.chatKey || autoSyncInFlight.has(scope.chatKey)) return;
+	autoSyncInFlight.add(scope.chatKey);
+	try {
+		const cfg = await getEffectiveCfg(scope.chatKey);
+		if (!cfg.enabled) return;
+		const store = await loadChatStore(scope.chatKey);
+		await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
+		const allowL0Llm = cfg.packetMode === 'llm' || (cfg.packetMode === 'inline' && cfg.autoSyncEnabled === true);
+		const bo = syncBackoff.get(scope.chatKey) || { failStreak: 0, pausedUntil: 0, lastError: '' };
+		let paused = bo.pausedUntil > Date.now();
+		const tryStep = async fn => {
+			try { await fn(); bo.failStreak = 0; bo.pausedUntil = 0; bo.lastError = ''; return true; }
+			catch (err) { bo.failStreak += 1; bo.lastError = String(err?.message || err); if (bo.failStreak >= 2) { bo.pausedUntil = Date.now() + 180000; paused = true; } return false; }
+		};
+		if (allowL0Llm && !paused) {
+			const activeLive = getActiveRecords(store).filter(r => r.origin === 'live'), latest = activeLive[activeLive.length - 1];
+			const cap = cfg.autoSyncEnabled ? clampInt(cfg.autoSyncMaxTurns, 1, 10, 3) : 1, queue = [];
+			if (latest && (latest.packet?.source === 'none' || latest.packet?.partial)) queue.push(latest);
+			if (cfg.autoSyncEnabled) for (const r of activeLive) { if (queue.length >= cap) break; if (r !== latest && (r.packet?.source === 'none' || r.packet?.partial)) queue.push(r); }
+			for (const rec of queue) {
+				if (paused || state.unloaded || state.activeJob?.running || !store.manifest.activeChain.includes(rec.id)) break;
+				await tryStep(async () => { const cur = getActiveRecords(store), i = cur.indexOf(rec); await analyzeTurnWithLlm(scope, store, rec, i > 0 ? cur[i - 1] : null, cfg); await saveChatStore(store, scope.label); });
 			}
-		} catch (_) {}
-	}
-	if (needEmb) await embedAndStoreRecords(store, [latest], cfg);
-	await saveChatStore(store, scope.label);
+		}
+		if (cfg.autoSyncEnabled && cfg.resumEnabled && !paused && !state.unloaded && !state.activeJob?.running) {
+			const batch = findNextResumBatch(store, cfg, !allowL0Llm);
+			if (batch) await tryStep(() => generateEpisodeForTurns(store, batch, getActiveEpisodes(store), cfg, scope.label));
+		}
+		syncBackoff.set(scope.chatKey, bo);
+		const curProfile = embeddingProfileKey(cfg);
+		if (cfg.embeddingEnabled && curProfile && !state.unloaded && !state.activeJob?.running) {
+			const missL0 = getActiveRecords(store).filter(r => store.vectorsById.get(r.id)?.profileKey !== curProfile);
+			const l0Lim = cfg.autoSyncEnabled ? 16 : 1;
+			const activeLive = getActiveRecords(store).filter(r => r.origin === 'live');
+			const latest = activeLive[activeLive.length - 1];
+			const batchL0 = cfg.autoSyncEnabled ? missL0.slice(-l0Lim) : (latest && missL0.includes(latest) ? [latest] : []);
+			if (batchL0.length) await embedAndStoreRecords(store, batchL0, cfg);
+			if (cfg.autoSyncEnabled) {
+				const missL1 = getActiveEpisodes(store).filter(e => store.episodeVectorsById.get(e.id)?.profileKey !== curProfile).slice(0, 8);
+				if (missL1.length) await embedAndStoreEpisodes(store, missL1, cfg);
+			}
+		}
+		await saveChatStore(store, scope.label);
+		computeSyncStatusSnapshot(store, cfg);
+	} finally { autoSyncInFlight.delete(scope.chatKey); }
 };
 const handleAfterRequest = async (content = '', requestType = '') => {
 	if (state.unloaded) return content;
 	if (!isModelRequest(requestType) || state.inFlightSelfLlm) { recordIgnored(requestType); return content; }
-	Promise.resolve().then(() => processLatestTurnPostCommit()).catch(() => {});
+	modelReqActiveUntil = 0;
+	Promise.resolve().then(() => runAutoCatchup()).catch(() => {});
 	return content;
 };
 const handleChatOutput = async arg => {
 	if (state.unloaded || state.inFlightSelfLlm) return;
+	modelReqActiveUntil = 0;
 	let preloaded = null;
 	if (arg && arg.chat && arg.char) {
 		rememberChar(arg.char, arg.chat.id);
 		preloaded = {
 			chatKey: makeChatKey(arg.char, arg.chat, arg.characterIndex || 0, arg.chatIndex || 0),
 			label: `${arg.char.name || 'Character'} #${(Number(arg.chatIndex) || 0) + 1}`,
-			chat: arg.chat, char: liteChar(arg.char)
+			chat: arg.chat, char: liteChar(arg.char),
+			charIdx: Number(arg.characterIndex) || 0, chatIdx: Number(arg.chatIndex) || 0
 		};
 	}
-	await processLatestTurnPostCommit(preloaded).catch(() => {});
+	await runAutoCatchup(preloaded).catch(() => {});
 };
 const scrubPacketForDisplay = content => typeof content === 'string' ? stripPacketComments(content) : content;
 const CUT_COND = `{{or::{{equal::{{getvar::${CUT_VAR}}}::null}}::{{greater_equal::{{chat_index}}::{{getvar::${CUT_VAR}}}}}}}`;
@@ -2235,7 +2512,6 @@ const handleProcessScript = content => {
 	}
 	return out;
 };
-// UI (viewer / regex / settings)
 const ensureUiStyle = doc => {
 	if (doc.getElementById('araya-style')) return;
 	const st = doc.createElement('style');
@@ -2244,22 +2520,18 @@ const ensureUiStyle = doc => {
 	st.textContent = `${R}{position:fixed;inset:0;z-index:99999;background:rgba(10,12,18,.94);color:#e6eaf2;font-family:system-ui,-apple-system,sans-serif;font-size:13px;display:flex;flex-direction:column}` +
 		`${R} .ah{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;background:#141925;border-bottom:1px solid #263044}` +
 		`${R} .at{display:flex;gap:6px;padding:8px 16px;background:#10141e;border-bottom:1px solid #222b3d}` +
-		`${R} .atb{padding:6px 12px;border-radius:6px;border:1px solid #2c364d;background:#192030;color:#b8c2d6;cursor:pointer}` +
-		`${R} .atb.on{background:#3556b8;color:#fff;border-color:#4b72e0}` +
+		`${R} .atb{padding:6px 12px;border-radius:6px;border:1px solid #2c364d;background:#192030;color:#b8c2d6;cursor:pointer}${R} .atb.on{background:#3556b8;color:#fff;border-color:#4b72e0}` +
 		`${R} .ll-body{flex:1;overflow:auto;padding:14px 16px;max-width:980px;width:100%;margin:0 auto;box-sizing:border-box}` +
 		`${R} .ac{background:#161c29;border:1px solid #263147;border-radius:8px;padding:12px;margin-bottom:10px}` +
-		`${R} .ar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}` +
-		`${R} .sb{justify-content:space-between}${R} .ak{display:block;margin:4px 0;font-size:12px}${R} hr{border-color:#242e42}` +
+		`${R} .ar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}${R} .sb{justify-content:space-between}${R} .ak{display:block;margin:4px 0;font-size:12px}${R} hr{border-color:#242e42}` +
 		`${R} input,${R} select,${R} textarea{background:#0e121b;color:#e6eaf2;border:1px solid #2d3850;border-radius:5px;padding:6px 8px;font-size:12px}` +
 		`${R} button{background:#24304a;color:#e6eaf2;border:1px solid #38496e;border-radius:5px;padding:6px 10px;font-size:12px;cursor:pointer}` +
 		`${R} button.pri{background:#3556b8;border-color:#4b72e0}${R} button.warn{background:#7d2e3a;border-color:#a33d4c}` +
-		`${R} .ab{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;background:#222c40;color:#9fb2d9;margin-right:4px}` +
-		`${R} .ab.hit{background:#244c3c;color:#9de8c7}` +
+		`${R} .ab{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;background:#222c40;color:#9fb2d9;margin-right:4px}${R} .ab.hit{background:#244c3c;color:#9de8c7}` +
 		`${R} pre{background:#0b0e16;padding:10px;border-radius:6px;overflow:auto;white-space:pre-wrap;font-size:12px;border:1px solid #20283a}` +
 		`${R} details{margin-top:6px}${R} summary{cursor:pointer;color:#9fb2d9;font-size:12px}` +
 		`#araya-toast-root{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:6px;z-index:100001;pointer-events:none}` +
-		`.ato{padding:9px 14px;border-radius:8px;background:#1c2538;border-left:3px solid #4b72e0;color:#fff;font-size:12px;box-shadow:0 4px 16px rgba(0,0,0,.4)}` +
-		`.ato.err{border-left-color:#e05668}`;
+		`.ato{padding:9px 14px;border-radius:8px;background:#1c2538;border-left:3px solid #4b72e0;color:#fff;font-size:12px;box-shadow:0 4px 16px rgba(0,0,0,.4)}.ato.err{border-left-color:#e05668}`;
 	doc.head?.appendChild(st);
 };
 const showToast = (msg, kind = 'ok') => {
@@ -2290,11 +2562,12 @@ const renderUiBody = async () => {
 	const store = await loadChatStore(scope.chatKey);
 	await syncLiveChat(store, scope.chat, scope.label, effCfg, scope);
 	const activeSet = new Set([...store.manifest.inheritedIds, ...store.manifest.activeChain]);
-	const allRecords = [...store.recordsById.values()], activeRecords = getActiveRecords(store);
+	const allRecords = [...store.recordsById.values()], activeRecords = getActiveRecords(store), activeEps = getActiveEpisodes(store);
+	const syncSnap = computeSyncStatusSnapshot(store, effCfg);
 	const missingCount = activeRecords.filter(r => r.packet?.source === 'none' || r.packet?.partial).length;
 	const curProfile = embeddingProfileKey(effCfg);
 	const vecCount = activeRecords.filter(r => store.vectorsById.get(r.id)?.profileKey === curProfile && curProfile).length;
-	const estKb = Math.round((JSON.stringify(allRecords).length + JSON.stringify([...store.vectorsById.values()]).length) / 1024);
+	const estKb = Math.round((JSON.stringify(allRecords).length + JSON.stringify([...store.episodesById.values()]).length + JSON.stringify([...store.vectorsById.values()]).length) / 1024);
 	root.querySelectorAll('.atb').forEach(btn => btn.classList.toggle('on', btn.dataset.tab === state.ui.activeTab));
 	const ab = (t, c = '') => `<span class="ab${c ? ' ' + c : ''}">${escHtml(t)}</span>`;
 	const chk = (id, on, lbl) => `<label><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${lbl}</label>`;
@@ -2303,29 +2576,39 @@ const renderUiBody = async () => {
 	if (state.ui.activeTab === 'viewer') {
 		const q = state.ui.searchQuery.trim().toLowerCase();
 		const scoreMap = state.stats.lastRecall?.chatKey === scope.chatKey ? (state.stats.lastRecall?.scoresById || {}) : {};
-		const filtered = allRecords.filter(r => {
-			const isAct = activeSet.has(r.id), fm = state.ui.filterMode;
-			if (fm === 'active' && !isAct) return false;
-			if (fm === 'fav' && (!isAct || !r.favorite)) return false;
-			if (fm === 'missing' && (!isAct || (r.packet?.source !== 'none' && !r.packet?.partial))) return false;
-			if (fm === 'inherited' && r.origin !== 'inherited') return false;
-			if (fm === 'dormant' && isAct) return false;
-			if (q && !`${r.cleanU}\n${r.cleanA}\n${r.packet?.s || ''}\n${r.packet?.loc || ''}\n${r.computedTime?.display || ''}`.toLowerCase().includes(q)) return false;
-			return true;
-		}).sort((a, b2) => (a.turnIdx - b2.turnIdx) || ((a.updatedAt || 0) - (b2.updatedAt || 0)));
-		const rowsHtml = filtered.slice(-80).reverse().map(r => {
-			const isAct = activeSet.has(r.id), p = r.packet || emptyPacket('none'), expanded = state.ui.expandedId === r.id, sc = scoreMap[r.id];
-			const tLabel = r.computedTime?.display || p.time || '', eid = escHtml(r.id);
-			const badge = `${isAct ? '활성' : '비활성'} · ${r.origin === 'inherited' ? '인계' : `T${r.turnIdx + 1}`}${tLabel ? ` · ${tLabel}` : ''} · ${p.source}${p.partial ? '(부분)' : ''}`;
-			const axesHtml = ['E', 'W', 'N', 'P'].map(ax => (p.axes?.[ax] || []).map(it => `<div>${ab(ax)}<b>${escHtml(it.key)}</b> | ${escHtml(it.text)}</div>`).join('')).join('');
-			return `<div class="ac"><div class="ar sb"><div>${b('toggle-fav', r.favorite ? '★' : '☆', '', ` data-id="${eid}"`)}${ab(badge)}${sc?.selected ? ab(`주입 (${sc.score})`, 'hit') : ''}<b>${escHtml(p.s || r.cleanU.slice(0, 60) || '(요약 없음)')}</b></div><div>${b('toggle', expanded ? '접기' : '상세', '', ` data-id="${eid}"`)}${b('reanalyze-one', '재분석', '', ` data-id="${eid}"`)}${b('del-one', '삭제', 'warn', ` data-id="${eid}"`)}</div></div>${expanded ? `<div class="ak"><div>${ab('LOC')}${escHtml(p.loc || '-')} ${ab('TIME')}${escHtml(tLabel || '-')} ${ab('CAST')}${escHtml((p.cast || []).join(', ') || '-')}</div><div style="margin:6px 0">${axesHtml || '<span style="opacity:.7">추출된 축 없음</span>'}</div><pre>U: ${escHtml(r.cleanU)}\n\nA: ${escHtml(r.cleanA)}</pre></div>` : ''}</div>`;
-		}).join('');
+		let rowsHtml = '';
+		const renderAxes = p => ['E', 'W', 'N', 'P'].map(ax => (p.axes?.[ax] || []).map(it => `<div>${ab(ax)}<b>${escHtml(it.key)}</b> | ${escHtml(it.text)}</div>`).join('')).join('');
+		if (state.ui.filterMode === 'episodes') {
+			rowsHtml = [...activeEps].reverse().filter(ep => !q || `${ep.packet?.s || ''}\n${ep.packet?.loc || ''}\n${ep.timeRange || ''}`.toLowerCase().includes(q)).map(ep => {
+				const p = ep.packet || emptyPacket('llm'), exp = state.ui.expandedId === ep.id, eid = escHtml(ep.id);
+				const badge = `${ep.origin === 'inherited' ? '인계' : '활성'} · EP${ep.seq} · T${ep.startTurnIdx + 1}~T${ep.endTurnIdx + 1}${ep.timeRange ? ` · ${ep.timeRange}` : ''}`;
+				return `<div class="ac"><div class="ar sb"><div>${b('toggle-ep-fav', ep.favorite ? '★' : '☆', '', ` data-id="${eid}"`)}${ab(badge, 'hit')}<b>${escHtml(p.s || '(요약 없음)')}</b></div><div>${b('toggle', exp ? '접기' : '상세', '', ` data-id="${eid}"`)}${b('resum-one', '재요약', '', ` data-id="${eid}"`)}${b('del-ep', '삭제', 'warn', ` data-id="${eid}"`)}</div></div>${exp ? `<div class="ak"><div>${ab('LOC')}${escHtml(p.loc || '-')} ${ab('CAST')}${escHtml((p.cast || []).join(', ') || '-')} ${p.resolved?.length ? ab('RESOLVED') + escHtml(p.resolved.join(', ')) : ''}</div><div style="margin:6px 0">${renderAxes(p) || '<span style="opacity:.7">추출된 축 없음</span>'}</div></div>` : ''}</div>`;
+			}).join('');
+		} else {
+			const filtered = allRecords.filter(r => {
+				const isAct = activeSet.has(r.id), fm = state.ui.filterMode;
+				if (fm === 'active' && !isAct) return false;
+				if (fm === 'fav' && (!isAct || !r.favorite)) return false;
+				if (fm === 'missing' && (!isAct || (r.packet?.source !== 'none' && !r.packet?.partial))) return false;
+				if (fm === 'inherited' && r.origin !== 'inherited') return false;
+				if (fm === 'dormant' && isAct) return false;
+				if (q && !`${r.cleanU}\n${r.cleanA}\n${r.packet?.s || ''}\n${r.packet?.loc || ''}\n${r.computedTime?.display || ''}`.toLowerCase().includes(q)) return false;
+				return true;
+			}).sort((a, b2) => (a.turnIdx - b2.turnIdx) || ((a.updatedAt || 0) - (b2.updatedAt || 0)));
+			rowsHtml = filtered.slice(-80).reverse().map(r => {
+				const isAct = activeSet.has(r.id), p = r.packet || emptyPacket('none'), expanded = state.ui.expandedId === r.id, sc = scoreMap[r.id];
+				const tLabel = r.computedTime?.display || p.time || '', eid = escHtml(r.id);
+				const badge = `${isAct ? '활성' : '비활성'} · ${r.origin === 'inherited' ? '인계' : `T${r.turnIdx + 1}`}${tLabel ? ` · ${tLabel}` : ''} · ${p.source}${p.partial ? '(부분)' : ''}`;
+				return `<div class="ac"><div class="ar sb"><div>${b('toggle-fav', r.favorite ? '★' : '☆', '', ` data-id="${eid}"`)}${ab(badge)}${sc?.selected ? ab(`주입 (${sc.score})`, 'hit') : ''}<b>${escHtml(p.s || r.cleanU.slice(0, 60) || '(요약 없음)')}</b></div><div>${b('toggle', expanded ? '접기' : '상세', '', ` data-id="${eid}"`)}${b('reanalyze-one', '재분석', '', ` data-id="${eid}"`)}${b('del-one', '삭제', 'warn', ` data-id="${eid}"`)}</div></div>${expanded ? `<div class="ak"><div>${ab('LOC')}${escHtml(p.loc || '-')} ${ab('TIME')}${escHtml(tLabel || '-')} ${ab('CAST')}${escHtml((p.cast || []).join(', ') || '-')}</div><div style="margin:6px 0">${renderAxes(p) || '<span style="opacity:.7">추출된 축 없음</span>'}</div><pre>U: ${escHtml(r.cleanU)}\n\nA: ${escHtml(r.cleanA)}</pre></div>` : ''}</div>`;
+			}).join('');
+		}
 		const lr = state.stats.lastRecall, job = state.activeJob;
-		const filterBtns = ['active:활성', 'fav:★고정', 'missing:누락', 'inherited:인계', 'dormant:비활성'].map(pair => {
+		const syncLabel = syncSnap.pausedUntil > Date.now() ? '일시정지' : ((!syncSnap.missingL0 && !syncSnap.pendingResum && !syncSnap.missingVec) ? '최신 ✓' : `대기 L0:${syncSnap.missingL0}·L1:${syncSnap.pendingResum}·V:${syncSnap.missingVec}`);
+		const filterBtns = ['active:활성', 'episodes:에피소드', 'fav:★고정', 'missing:누락', 'inherited:인계', 'dormant:비활성'].map(pair => {
 			const [k, lbl] = pair.split(':');
 			return b('filter', lbl, state.ui.filterMode === k ? 'pri' : '', ` data-val="${k}"`);
 		}).join('');
-		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab(scope.label)}${ab('시각:' + (store.manifest.storyClock?.display || '-'))}${ab('활성:' + activeRecords.length)}${ab('누락:' + missingCount)}${ab('비활성:' + store.manifest.dormantCount)}${ab('벡터:' + vecCount)}${ab('컷:' + (store.manifest.cutter?.omittedCount || 0))}${ab(estKb + 'KB')}</div><div class="ar">${b('job', '콜드스타트', 'pri', ' data-kind="cold_start"')}${b('job', `누락복구(${missingCount})`, '', ' data-kind="recover_missing"')}${b('job', '최근5턴 재분석', '', ' data-kind="reanalyze-recent"')}${b('job', '전체 재분석', '', ' data-kind="reanalyze-all"')}${b('prune-dormant', `분기정리(${store.manifest.dormantCount})`, 'warn')}${b('clear-emb-cache', '벡터캐시 비우기')}</div><div class="ar">${b('export-file', 'JSON 백업', 'pri')}${b('pick-file-migrate', '파일 이사 (inherited)')}${b('pick-file-restore', '파일 복원 (restore)')}<input type="file" id="ll-import-file" accept=".json" style="display:none"></div>${job ? `<div class="ar">${ab(job.kind)}<span>${job.running ? '진행' : '완료'}: ${job.done}/${job.total} (실패 ${job.failed})</span>${job.lastError ? `<span style="color:#ff8b94">${escHtml(job.lastError)}</span>` : ''}${job.running ? b('cancel-job', '중단', 'warn') : ''}</div>` : ''}<details><summary>리콜·게이트 진단 (${lr ? `${lr.mode} · ${lr.totalChars}/${lr.budgetChars}자 · 정리 ${lr.strippedArtifacts || 0}` : '대기'})</summary><div class="ar" style="margin-top:6px">${ab('처리:' + state.stats.handledModelRequests)}${ab('무시:' + JSON.stringify(state.stats.ignoredRequests))}${lr ? ab(lr.inputSource) + ab(lr.latencyMs + 'ms') + ab(`축${lr.axisCount}·원문${lr.rawCount}`) : ''}</div>${lr ? `<pre>${escHtml(lr.block || '(없음)')}</pre>` : ''}</details><div class="ar" style="margin-top:8px">${filterBtns}<input id="ll-search" placeholder="검색..." value="${escHtml(state.ui.searchQuery)}" style="flex:1;min-width:160px"></div></div>${rowsHtml || '<div class="ac">표시할 기억이 없습니다.</div>'}`;
+		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab(scope.label)}${ab('시각:' + (store.manifest.storyClock?.display || '-'))}${ab('활성:' + activeRecords.length)}${ab('에피소드:' + activeEps.length)}${ab('누락:' + missingCount)}${ab('비활성:' + store.manifest.dormantCount)}${ab('벡터:' + vecCount)}${ab('컷:' + (store.manifest.cutter?.omittedCount || 0))}${ab(syncLabel, syncLabel === '최신 ✓' ? 'hit' : '')}${ab(estKb + 'KB')}</div><div class="ar">${b('job', '전체 최신화', 'pri', ' data-kind="sync_all"')}${b('job', '콜드스타트', '', ' data-kind="cold_start"')}${b('job', `누락복구(${missingCount})`, '', ' data-kind="recover_missing"')}${b('job', '에피소드 재요약', '', ' data-kind="resummarize"')}${b('job', '최근5턴 재분석', '', ' data-kind="reanalyze-recent"')}${b('job', '전체 재분석', '', ' data-kind="reanalyze-all"')}${b('prune-dormant', `분기정리(${store.manifest.dormantCount})`, 'warn')}${b('clear-emb-cache', '벡터캐시 비우기')}</div><div class="ar">${b('export-file', 'JSON 백업', 'pri')}${b('pick-file-migrate', '파일 이사 (inherited)')}${b('pick-file-restore', '파일 복원 (restore)')}<input type="file" id="ll-import-file" accept=".json" style="display:none"></div>${job ? `<div class="ar">${ab(job.kind)}<span>${job.running ? '진행' : '완료'}: ${job.done}/${job.total} (실패 ${job.failed})</span>${job.lastError ? `<span style="color:#ff8b94">${escHtml(job.lastError)}</span>` : ''}${job.running ? b('cancel-job', '중단', 'warn') : ''}</div>` : ''}<details><summary>리콜·게이트 진단 (${lr ? `${lr.mode} · ${lr.totalChars}/${lr.budgetChars}자 · 정리 ${lr.strippedArtifacts || 0}` : '대기'})</summary><div class="ar" style="margin-top:6px">${ab('처리:' + state.stats.handledModelRequests)}${ab('무시:' + JSON.stringify(state.stats.ignoredRequests))}${lr ? ab(lr.inputSource) + ab(lr.latencyMs + 'ms') + ab(`아크${lr.episodeCount || 0}·축${lr.axisCount}·원문${lr.rawCount}`) : ''}</div>${lr ? `<pre>${escHtml(lr.block || '(없음)')}</pre>` : ''}</details><div class="ar" style="margin-top:8px">${filterBtns}<input id="ll-search" placeholder="검색..." value="${escHtml(state.ui.searchQuery)}" style="flex:1;min-width:160px"></div></div>${rowsHtml || '<div class="ac">표시할 기억이 없습니다.</div>'}`;
 	} else if (state.ui.activeTab === 'regex') {
 		const reg = await collectRegexEntries(scope, store, effCfg), offSet = new Set(store.manifest.regexOff || []);
 		const grp = (title, src, list) => !list.length ? '' : `<div class="ac"><b>${escHtml(title)} (${list.length})</b>` + list.map(e => `<label class="ak"><input type="checkbox" data-rx="${escHtml(regexKey(src, e))}" ${!offSet.has(regexKey(src, e)) ? 'checked' : ''}> <b>${escHtml(e.comment || '(무제)')}</b> <code>${escHtml(e.in.slice(0, 60))}</code></label>`).join('') + '</div>';
@@ -2354,7 +2637,7 @@ const renderUiBody = async () => {
 		const scHtml = Array.isArray(sc) ? `<div class="ak">${sc.length ? sc.map(it => `<div class="ar" style="margin:3px 0">${ab(it.name)}${it.hint ? ab(it.hint) : ''}<span>${it.messages}건(${it.count}회)</span>${it.action ? ab(actOpts.find(x => x[0] === it.action)?.[1] || it.action, 'hit') : b('sr-quick', '+제외', '', ` data-name="${escHtml(it.name)}"`)}<code style="opacity:.8">${escHtml(it.example)}</code></div>`).join('') : '<span>발견된 태그·표식이 없습니다.</span>'}</div>` : '';
 		const srHelp = `<details><summary>규칙 사용 방법</summary><div class="ak">태그 이름(예: original), 여는 태그 또는 XML 예시를 입력하세요. 표준 태그는 닫는 태그를 자동 탐색합니다. [START]…[END]처럼 태그가 아닌 표식은 ‘시작·끝 표식’을 켜고 시작·끝 표식을 입력하세요. 적용 순서는 ‘이 안만 분석 → 내용 전체 제외 → 태그만 제거’이며 불완전·중복 선택 시 전체 본문을 유지합니다.</div></details>`;
 		const srHtml = `<div class="ak"><b>원문 분석 규칙 (LIBRA)</b> <small style="opacity:.75">${escHtml(state.ui.srStatus || '기존 기억은 유지되며 필요한 턴만 재분석하세요.')}</small></div>${srRowsHtml}<div class="ar">${b('sr-add', '+ 규칙 추가')}${b('sr-apply', '규칙 적용', 'pri')}${b('sr-preview', '현재 채팅 미리보기')}${b('sr-scan', '채팅에서 태그 찾기')}${b('sr-reset', '기본값 복원')}</div>${pvHtml}${scHtml}${srHelp}`;
-		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab('범위')}${b('set-scope', '전역', !isChatScope ? 'pri' : '', ' data-val="global"')}${b('set-scope', `현재 채팅 (${ovCount})`, isChatScope ? 'pri' : '', ' data-val="chat"')}${isChatScope && ovCount ? b('clear-chat-cfg', '채팅 설정 초기화', 'warn') : ''}</div><div class="ar">${chk('cfg-enabled', c.enabled, '활성화')}${chk('cfg-cleanContextPackets', c.cleanContextPackets !== false, '패킷 정리')}</div><div class="ar"><label>방식 <select id="cfg-packetMode">${opts([['inline', 'inline (본 응답)'], ['llm', 'llm (runLLMModel)']], c.packetMode)}</select></label>${c.packetMode === 'inline' ? chk('cfg-autoFallbackLlm', c.autoFallbackLlm, '누락 LLM 보충') : ''}<label>언어 <select id="cfg-packetLang">${opts(['source', 'ko', 'en', 'ja', 'zh'].map(x => [x, x]), c.packetLang)}</select></label></div><div class="ar"><label>LLM mode <select id="cfg-llmMode">${opts(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x]), c.llmMode)}</select></label>${c.llmMode === 'custom' ? `<input id="cfg-llmCustomMode" placeholder="custom mode" value="${escHtml(c.llmCustomMode)}" style="width:120px">` : ''}<label>기준일 <input id="cfg-storyAnchorDate" placeholder="YYYY-MM-DD" value="${escHtml(c.storyAnchorDate)}" style="width:120px"></label></div><details><summary>고급 LLM (staticModel / allowPlugins)</summary><div class="ar" style="margin-top:6px"><input id="cfg-llmStaticModel" placeholder="staticModel" value="${escHtml(c.llmStaticModel)}" style="width:170px">${chk('cfg-llmAllowPlugins', c.llmAllowPlugins, 'allowPlugins')}</div></details><hr><div class="ar">${num('cfg-totalBudgetChars', c.totalBudgetChars, '예산(자)', 80)}${num('cfg-maxItemsPerAxis', c.maxItemsPerAxis, '축 상한')}${num('cfg-contextTurns', c.contextTurns, '문맥 턴')}${num('cfg-excludeRecentTurns', c.excludeRecentTurns, '제외 턴')}</div><hr>${srHtml}<hr><div class="ar">${chk('cfg-contextCutterEnabled', c.contextCutterEnabled, 'process 컷')}${num('cfg-contextCutterMaxTokens', c.contextCutterMaxTokens, '임계 토큰', 80)}${num('cfg-contextCutterTrimPercent', c.contextCutterTrimPercent, '비율%', 55)}${num('cfg-contextCutterPreserveMessages', c.contextCutterPreserveMessages, '보호 수', 55)}${chk('cfg-contextCutterOnlyMemorized', c.contextCutterOnlyMemorized, '기억된 턴만')}</div><hr><div class="ar">${chk('cfg-embeddingEnabled', c.embeddingEnabled, '임베딩')}<label>제공자 <select id="cfg-embeddingProvider">${opts([['openai', 'OpenAI'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Ctx']], c.embeddingProvider)}</select></label>${b('test-embed', '연결 테스트')}</div><div class="ar"><input id="cfg-embeddingUrl" placeholder="Embedding URL" value="${escHtml(c.embeddingUrl)}" style="flex:2;min-width:220px"><input id="cfg-embeddingModel" placeholder="Model" value="${escHtml(c.embeddingModel)}" style="flex:1;min-width:130px">${num('cfg-embeddingDims', c.embeddingDims, 'Dims', 70)}</div><div class="ar"><input id="cfg-embeddingKey" type="password" placeholder="API Key" value="${escHtml(c.embeddingKey)}" style="flex:1">${b('save-cfg', '저장', 'pri')}</div></div>`;
+		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab('범위')}${b('set-scope', '전역', !isChatScope ? 'pri' : '', ' data-val="global"')}${b('set-scope', `현재 채팅 (${ovCount})`, isChatScope ? 'pri' : '', ' data-val="chat"')}${isChatScope && ovCount ? b('clear-chat-cfg', '채팅 설정 초기화', 'warn') : ''}</div><div class="ar">${chk('cfg-enabled', c.enabled, '활성화')}${chk('cfg-cleanContextPackets', c.cleanContextPackets !== false, '패킷 정리')}</div><div class="ar"><label>방식 <select id="cfg-packetMode">${opts([['inline', 'inline (본 응답)'], ['llm', 'llm (runLLMModel)']], c.packetMode)}</select></label><label>언어 <select id="cfg-packetLang">${opts(['source', 'ko', 'en', 'ja', 'zh'].map(x => [x, x]), c.packetLang)}</select></label></div><div class="ar"><label>LLM mode <select id="cfg-llmMode">${opts(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x]), c.llmMode)}</select></label>${c.llmMode === 'custom' ? `<input id="cfg-llmCustomMode" placeholder="custom mode" value="${escHtml(c.llmCustomMode)}" style="width:120px">` : ''}<label>기준일 <input id="cfg-storyAnchorDate" placeholder="YYYY-MM-DD" value="${escHtml(c.storyAnchorDate)}" style="width:120px"></label></div><details><summary>고급 LLM (staticModel / allowPlugins)</summary><div class="ar" style="margin-top:6px"><input id="cfg-llmStaticModel" placeholder="staticModel" value="${escHtml(c.llmStaticModel)}" style="width:170px">${chk('cfg-llmAllowPlugins', c.llmAllowPlugins, 'allowPlugins')}</div></details><hr><div class="ar">${chk('cfg-autoSyncEnabled', c.autoSyncEnabled, '자동 최신화')}${num('cfg-autoSyncMaxTurns', c.autoSyncMaxTurns, '턴당 상한', 50)}${chk('cfg-resumEnabled', c.resumEnabled, '에피소드 재요약')}${num('cfg-resumIntervalTurns', c.resumIntervalTurns, '묶음 턴', 55)}${num('cfg-resumMaxRecall', c.resumMaxRecall, '최대 주입', 50)}<label>입력 <select id="cfg-resumInputMode">${opts([['packet', '패킷 우선'], ['raw', '원문 직접']], c.resumInputMode)}</select></label></div><hr><div class="ar">${num('cfg-totalBudgetChars', c.totalBudgetChars, '예산(자)', 80)}${num('cfg-maxItemsPerAxis', c.maxItemsPerAxis, '축 상한')}${num('cfg-contextTurns', c.contextTurns, '문맥 턴')}${num('cfg-excludeRecentTurns', c.excludeRecentTurns, '제외 턴')}</div><hr>${srHtml}<hr><div class="ar">${chk('cfg-contextCutterEnabled', c.contextCutterEnabled, 'process 컷')}${num('cfg-contextCutterMaxTokens', c.contextCutterMaxTokens, '임계 토큰', 80)}${num('cfg-contextCutterTrimPercent', c.contextCutterTrimPercent, '비율%', 55)}${num('cfg-contextCutterPreserveMessages', c.contextCutterPreserveMessages, '보호 수', 55)}${chk('cfg-contextCutterOnlyMemorized', c.contextCutterOnlyMemorized, '기억된 턴만')}</div><hr><div class="ar">${chk('cfg-embeddingEnabled', c.embeddingEnabled, '임베딩')}<label>제공자 <select id="cfg-embeddingProvider">${opts([['openai', 'OpenAI'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Ctx']], c.embeddingProvider)}</select></label>${b('test-embed', '연결 테스트')}</div><div class="ar"><input id="cfg-embeddingUrl" placeholder="Embedding URL" value="${escHtml(c.embeddingUrl)}" style="flex:2;min-width:220px"><input id="cfg-embeddingModel" placeholder="Model" value="${escHtml(c.embeddingModel)}" style="flex:1;min-width:130px">${num('cfg-embeddingDims', c.embeddingDims, 'Dims', 70)}</div><div class="ar"><input id="cfg-embeddingKey" type="password" placeholder="API Key" value="${escHtml(c.embeddingKey)}" style="flex:1">${b('save-cfg', '저장', 'pri')}</div></div>`;
 	}
 };
 const draftToSourceRules = rows => {
@@ -2384,6 +2667,7 @@ const handleUiClick = async e => {
 		return $('#ll-import-file')?.click?.();
 	}
 	if (act === 'reanalyze-one') { runMaintenanceJob('reanalyze', { targetId: btn.dataset.id }).catch(err => showToast(`재분석 오류: ${err.message}`, 'err')); return; }
+	if (act === 'resum-one') { runMaintenanceJob('resummarize', { episodeId: btn.dataset.id }).catch(err => showToast(`재요약 오류: ${err.message}`, 'err')); return; }
 	if (act === 'job') {
 		const k = btn.dataset.kind;
 		(k === 'reanalyze-recent' ? runMaintenanceJob('reanalyze', { recentCount: 5 }) : runMaintenanceJob(k === 'reanalyze-all' ? 'reanalyze' : k, {}))
@@ -2473,10 +2757,22 @@ const handleUiClick = async e => {
 		store.recordsById.delete(id); store.vectorsById.delete(id); store.manifestDirty = true;
 		await saveChatStore(store, scope.label); showToast('기억을 삭제했습니다.'); return renderUiBody();
 	}
+	if (act === 'toggle-ep-fav') {
+		const ep = store.episodesById.get(btn.dataset.id);
+		if (ep) { ep.favorite = !ep.favorite; store.episodesDirty = true; await saveChatStore(store, scope.label); }
+		return renderUiBody();
+	}
+	if (act === 'del-ep') {
+		const id = btn.dataset.id;
+		store.episodesById.delete(id); store.episodeVectorsById.delete(id);
+		store.episodesDirty = true; store.epVecDirty = true;
+		await saveChatStore(store, scope.label); showToast('에피소드를 삭제했습니다.'); return renderUiBody();
+	}
 	if (act === 'prune-dormant') { showToast(`비활성 분기 ${await pruneDormantInStore(store, 0)}건을 정리했습니다.`); return renderUiBody(); }
 	if (act === 'clear-emb-cache') {
 		for (const cid of store.manifest.chunkIds) store.dirtyVecChunks.add(cid);
-		store.vectorsById.clear(); vectorMemo.clear(); queryEmbCache.clear(); store.manifestDirty = true;
+		store.vectorsById.clear(); store.episodeVectorsById.clear(); vectorMemo.clear(); queryEmbCache.clear();
+		store.manifestDirty = true; store.epVecDirty = true;
 		await saveChatStore(store, scope.label); showToast('임베딩 캐시를 비웠습니다.'); return renderUiBody();
 	}
 	if (act === 'clear-chat-rx') {
@@ -2493,7 +2789,7 @@ const handleUiClick = async e => {
 		}
 		const patch = {
 			enabled: qChk('cfg-enabled'), cleanContextPackets: qChk('cfg-cleanContextPackets'),
-			packetMode: qVal('cfg-packetMode'), autoFallbackLlm: $('cfg-autoFallbackLlm') ? qChk('cfg-autoFallbackLlm') : state.cfg.autoFallbackLlm,
+			packetMode: qVal('cfg-packetMode'),
 			packetLang: qVal('cfg-packetLang'), llmMode: qVal('cfg-llmMode'),
 			llmCustomMode: qVal('cfg-llmCustomMode') ?? state.cfg.llmCustomMode,
 			llmStaticModel: qVal('cfg-llmStaticModel') ?? state.cfg.llmStaticModel,
@@ -2501,6 +2797,9 @@ const handleUiClick = async e => {
 			storyAnchorDate: String(qVal('cfg-storyAnchorDate') || '').trim(),
 			totalBudgetChars: clampInt(qVal('cfg-totalBudgetChars'), 800, 20000, 4500), maxItemsPerAxis: clampInt(qVal('cfg-maxItemsPerAxis'), 1, 12, 3),
 			contextTurns: clampInt(qVal('cfg-contextTurns'), 1, 12, 4), excludeRecentTurns: clampInt(qVal('cfg-excludeRecentTurns'), 0, 20, 4),
+			autoSyncEnabled: qChk('cfg-autoSyncEnabled'), autoSyncMaxTurns: clampInt(qVal('cfg-autoSyncMaxTurns'), 1, 10, 3),
+			resumEnabled: qChk('cfg-resumEnabled'), resumIntervalTurns: clampInt(qVal('cfg-resumIntervalTurns'), 4, 40, 16),
+			resumMaxRecall: clampInt(qVal('cfg-resumMaxRecall'), 1, 6, 2), resumInputMode: qVal('cfg-resumInputMode') === 'raw' ? 'raw' : 'packet',
 			...(sr ? { sourceRules: sr, filterTags: sr.ignoredTags.filter(x => typeof x === 'string').join(', ') } : {}),
 			contextCutterEnabled: qChk('cfg-contextCutterEnabled'),
 			contextCutterMaxTokens: clampInt(qVal('cfg-contextCutterMaxTokens'), 4000, 200000, 40000),
@@ -2607,56 +2906,46 @@ const closeUI = async () => {
 	if (root?.remove) root.remove();
 	try { await getApi()?.hideContainer?.(); } catch (_) {}
 };
-// Lifecycle: start & unload
 const start = async () => {
 	if (state.started) return;
 	state.started = true; state.unloaded = false;
 	await loadCfg();
 	const api = getApi();
 	if (!api) return;
-	if (typeof api.addRisuReplacer === 'function') {
-		state.handles.beforeReq = handleBeforeRequest; state.handles.afterReq = handleAfterRequest;
-		await api.addRisuReplacer('beforeRequest', state.handles.beforeReq);
-		await api.addRisuReplacer('afterRequest', state.handles.afterReq);
-	}
-	if (typeof api.addRisuScriptHandler === 'function') {
-		state.handles.display = scrubPacketForDisplay; state.handles.process = handleProcessScript;
-		await api.addRisuScriptHandler('display', state.handles.display);
-		await api.addRisuScriptHandler('process', state.handles.process);
-	}
-	if (typeof api.addRisuChatListener === 'function') {
-		state.handles.chatOutput = handleChatOutput;
-		await api.addRisuChatListener('output', state.handles.chatOutput);
-	}
-	if (typeof api.registerSetting === 'function') await api.registerSetting(PLUGIN_NAME, openUI, '📚', 'html', UI_PART_SETTING_ID);
-	if (typeof api.registerButton === 'function') await api.registerButton({ name: PLUGIN_NAME, icon: '📚', iconType: 'html', location: 'chat', id: UI_PART_BUTTON_ID }, openUI);
-	if (typeof api.onUnload === 'function') await api.onUnload(unload);
+	state.handles = { beforeReq: handleBeforeRequest, afterReq: handleAfterRequest, display: scrubPacketForDisplay, process: handleProcessScript, chatOutput: handleChatOutput };
+	await api.addRisuReplacer?.('beforeRequest', state.handles.beforeReq);
+	await api.addRisuReplacer?.('afterRequest', state.handles.afterReq);
+	await api.addRisuScriptHandler?.('display', state.handles.display);
+	await api.addRisuScriptHandler?.('process', state.handles.process);
+	await api.addRisuChatListener?.('output', state.handles.chatOutput);
+	await api.registerSetting?.(PLUGIN_NAME, openUI, '📚', 'html', UI_PART_SETTING_ID);
+	await api.registerButton?.({ name: PLUGIN_NAME, icon: '📚', iconType: 'html', location: 'chat', id: UI_PART_BUTTON_ID }, openUI);
+	await api.onUnload?.(unload);
 };
 const unload = async () => {
 	if (state.unloaded) return;
 	state.unloaded = true;
 	cancelCurrentJob();
 	for (const store of state.chatsCache.values()) {
-		if (store.dirtyChunks.size || store.dirtyVecChunks.size || store.manifestDirty) await saveChatStore(store).catch(() => {});
+		if (store.dirtyChunks.size || store.dirtyVecChunks.size || store.manifestDirty || store.episodesDirty || store.epVecDirty) await saveChatStore(store).catch(() => {});
 	}
 	await closeUI();
 	const api = getApi();
 	if (!api) return;
-	try { if (state.handles.beforeReq) await api.removeRisuReplacer?.('beforeRequest', state.handles.beforeReq); } catch (_) {}
-	try { if (state.handles.afterReq) await api.removeRisuReplacer?.('afterRequest', state.handles.afterReq); } catch (_) {}
-	try { if (state.handles.display) await api.removeRisuScriptHandler?.('display', state.handles.display); } catch (_) {}
-	try { if (state.handles.process) await api.removeRisuScriptHandler?.('process', state.handles.process); } catch (_) {}
-	try { if (state.handles.chatOutput) await api.removeRisuChatListener?.('output', state.handles.chatOutput); } catch (_) {}
-	try { await api.unregisterUIPart?.(UI_PART_BUTTON_ID); } catch (_) {}
-	try { await api.unregisterUIPart?.(UI_PART_SETTING_ID); } catch (_) {}
+	const drop = async fn => { try { await fn(); } catch (_) {} };
+	for (const [m, t, h] of [['removeRisuReplacer', 'beforeRequest', state.handles.beforeReq], ['removeRisuReplacer', 'afterRequest', state.handles.afterReq], ['removeRisuScriptHandler', 'display', state.handles.display], ['removeRisuScriptHandler', 'process', state.handles.process], ['removeRisuChatListener', 'output', state.handles.chatOutput]]) {
+		if (h) await drop(() => api[m]?.(t, h));
+	}
+	await drop(() => api.unregisterUIPart?.(UI_PART_BUTTON_ID));
+	await drop(() => api.unregisterUIPart?.(UI_PART_SETTING_ID));
 };
 return {
 	state, start, unload, loadCfg, saveCfg, loadChatOverride, getEffectiveCfg, saveChatCfg, clearChatCfg,
-	resolveCurrentChatScope, loadChatStore, syncLiveChat, getActiveRecords,
+	resolveCurrentChatScope, loadChatStore, syncLiveChat, getActiveRecords, getActiveEpisodes,
 	handleBeforeRequest, handleAfterRequest, handleChatOutput, scrubPacketForDisplay,
 	scrubPacketForContext: handleProcessScript, handleProcessScript, evaluateContextCut, syncCutVar,
 	resolveUserInputAndContext, collectRegexEntries, buildRecallContext, callHostLLM, embedBatch, embedText,
-	runMaintenanceJob, cancelCurrentJob, exportChatBackup, importChatBackup, openUI, closeUI, renderUiBody
+	runMaintenanceJob, runAutoCatchup, cancelCurrentJob, exportChatBackup, importChatBackup, openUI, closeUI, renderUiBody
 };
 }
 const internals = {
@@ -2664,8 +2953,9 @@ const internals = {
 	Lru, withTimeout, fnv1a64, estimateTokens, applySourceFilter, stripPacketComments, stripArayaContextArtifacts,
 	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
 	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
-	computeStoryTimeline, hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt,
-	isOocMessage, parseFlatPacket, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
+	computeStoryTimeline, computeEpisodeTimeRange, buildEpisodeResumMessages, buildEpisodeEmbeddingInput,
+	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt,
+	isOocMessage, parseFlatPacket, formatInlinePacketComment, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
 	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
 	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages
 };
