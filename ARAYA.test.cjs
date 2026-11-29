@@ -134,7 +134,8 @@ async function runTests() {
     const rt = createPluginRuntime(host.api);
     await rt.start();
 
-    assert.equal(host.hooks.buttons.get('araya_btn').arg.location, 'action');
+    assert.equal(host.hooks.buttons.get('araya_btn').arg.location, 'chat');
+    assert.ok(![...host.hooks.buttons.values()].some(b => b.arg.location === 'action'));
     const sampleMsgs = [{ role: 'user', content: '안녕' }];
     for (const badType of ['otherAx', 'translate', 'memory', 'emotion', 'submodel', '', undefined]) {
       assert.deepEqual(await host.hooks.beforeRequest[0](sampleMsgs, badType), sampleMsgs);

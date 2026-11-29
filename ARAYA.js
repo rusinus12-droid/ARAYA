@@ -2286,7 +2286,7 @@ const start = async () => {
 		await api.addRisuChatListener('output', state.handles.chatOutput);
 	}
 	if (typeof api.registerSetting === 'function') await api.registerSetting(PLUGIN_NAME, openUI, '📚', 'html', UI_PART_SETTING_ID);
-	if (typeof api.registerButton === 'function') await api.registerButton({ name: PLUGIN_NAME, icon: '📚', iconType: 'html', location: 'action', id: UI_PART_BUTTON_ID }, openUI);
+	if (typeof api.registerButton === 'function') await api.registerButton({ name: PLUGIN_NAME, icon: '📚', iconType: 'html', location: 'chat', id: UI_PART_BUTTON_ID }, openUI);
 	if (typeof api.onUnload === 'function') await api.onUnload(unload);
 };
 const unload = async () => {
