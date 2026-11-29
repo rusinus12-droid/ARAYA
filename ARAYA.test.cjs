@@ -126,7 +126,7 @@ async function runTests() {
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
-    assert.match(head, /^\/\/@version\s+0\.3\.2/m);
+    assert.match(head, /^\/\/@version\s+0\.3\.3/m);
     assert.match(head, /^\/\/@update-url\s+https:\/\/raw\.githubusercontent\.com\/rusinus12-droid\/ARAYA\/refs\/heads\/main\/ARAYA\.js$/m);
   });
 
@@ -1522,6 +1522,121 @@ async function runTests() {
     assert.doesNotMatch(recallCut.block, /수락 여부를 결정해야 함/);
     assert.match(recallCut.block, /\[T2\] 휴대폰 \| 전원 꺼짐/);
     assert.match(recallCut.block, /\[T1\] 열쇠 단서 \| 창고 열쇠의 주인을 아직 찾아야 함/);
+    await rt.unload();
+  });
+
+  // 34. Durable-only P guidance, RESOLVED serialization, and pre-ranking expiration of stale transient P hooks
+  await test('stale transient P hooks expire before [P] ranking while durable promises and RESOLVED round-trip', async () => {
+    const inlineGuide = internals.buildInlinePacketGuide({ packetLang: 'ko' });
+    assert.match(inlineGuide, /durable unresolved promise, deadline, or quest ONLY/);
+    assert.match(inlineGuide, /RESOLVED: comma-separated prior P hooks\/tasks completed in this turn/);
+
+    const llmMsgs = internals.buildLlmPacketMessages({ cleanU: 'u', cleanA: 'a' }, '', { packetLang: 'ko' });
+    assert.match(llmMsgs[0].content, /durable unresolved promise, deadline, or quest ONLY/);
+    assert.match(llmMsgs[0].content, /RESOLVED: comma-separated prior P hooks\/tasks completed in this turn/);
+
+    const serialized = internals.formatInlinePacketComment({
+      s: '우산 반납',
+      loc: '카페',
+      time: '1일차',
+      cast: ['혜연', '유저'],
+      axes: { E: [], W: [], N: [], P: [{ key: '시험', text: '2과목 합격 목표' }] },
+      resolved: ['우산 반납 약속', '메뉴 선택']
+    });
+    assert.match(serialized, /RESOLVED: 우산 반납 약속, 메뉴 선택/);
+    const reparsed = internals.parseFlatPacket(serialized, { source: 'inline' });
+    assert.deepEqual(reparsed.resolved, ['우산 반납 약속', '메뉴 선택']);
+
+    const latestSt = { ax: 'abs', s: 10000, e: 10000, p: 1 };
+    assert.equal(
+      internals.isStaleTransientPending(
+        { origin: 'live', turnIdx: 2, packet: { loc: '횡단보도' }, computedTime: { st: { ax: 'abs', s: 9900, e: 9900, p: 1 } } },
+        { key: '대기', text: '혜연은 신호가 바뀌기를 기다리며 삼 분 거리를 건너려 함' },
+        5, latestSt, '버스정류장'
+      ),
+      true
+    );
+    assert.equal(
+      internals.isStaleTransientPending(
+        { origin: 'live', turnIdx: 4, packet: { loc: '버스정류장' }, computedTime: { st: { ax: 'abs', s: 9400, e: 9400, p: 1 } } },
+        { key: '대기', text: '전송 후 답을 기다리는 중' },
+        5, latestSt, '버스정류장'
+      ),
+      true,
+      'Time jump >= 360 min expires transient waiting hook'
+    );
+    assert.equal(
+      internals.isStaleTransientPending(
+        { origin: 'live', turnIdx: 3, packet: { loc: '횡단보도' }, computedTime: { st: { ax: 'abs', s: 9950, e: 9950, p: 1 } } },
+        { key: '대기', text: '혜연은 신호가 바뀌기를 기다리는 중' },
+        5, latestSt, '버스정류장'
+      ),
+      true,
+      'Location shift at turnAge >= 2 expires transient hook'
+    );
+    assert.equal(
+      internals.isStaleTransientPending(
+        { origin: 'live', turnIdx: 4, packet: { loc: '버스정류장' }, computedTime: { st: { ax: 'abs', s: 9980, e: 9980, p: 1 } } },
+        { key: '대기', text: '답을 기다리는 중' },
+        5, latestSt, '버스정류장'
+      ),
+      false,
+      'Recent same-scene hook (< 2 turns, < 6h) stays alive'
+    );
+    assert.equal(
+      internals.isStaleTransientPending(
+        { origin: 'live', turnIdx: 0, packet: { loc: '로비' }, computedTime: { st: { ax: 'abs', s: 1000, e: 1000, p: 1 } } },
+        { key: '시험', text: '남은 2과목 합격 계획' },
+        5, latestSt, '버스정류장'
+      ),
+      false,
+      'Durable goal/promise never expires via transient filter'
+    );
+
+    const turnBodies = [
+      ['카페 앞.', '답을 기다렸다.\n<!-- ARAYA_PKT\nS: 1턴\nLOC: 카페 | TIME: 2026-06-11 19:40 | CAST: 혜연, 유저\nP: 답장 | 혜연은 전송 후 답을 기다리는 중\n-->'],
+      ['로비에서 우산 빌림.', '검은 우산을 건넸다.\n<!-- ARAYA_PKT\nS: 2턴\nLOC: 로비 | TIME: 2026-08-17 21:38 | CAST: 혜연, 유저\nP: 검은 우산 | 빌린 검은 우산을 다음에 돌려주기로 약속함\nP: 동행 | 사용자가 계단 아래 혜연을 따라 나와 역까지 동행해야 함\n-->'],
+      ['횡단보도 앞.', '신호를 보았다.\n<!-- ARAYA_PKT\nS: 3턴\nLOC: 횡단보도 | TIME: 2026-08-17 21:45 | CAST: 혜연, 유저\nP: 신호 | 혜연은 신호가 바뀌기를 기다리며 삼 분 거리를 건너려 함\n-->'],
+      ['편의점 앞.', '아이스크림을 먹었다.\n<!-- ARAYA_PKT\nS: 4턴\nLOC: 편의점 | TIME: 2026-08-20 21:00 | CAST: 혜연, 유저\n-->'],
+      ['사무실 야근.', '계산을 다시 확인했다.\n<!-- ARAYA_PKT\nS: 5턴\nLOC: 사무실 | TIME: 2026-09-01 21:00 | CAST: 혜연, 유저\n-->'],
+      ['버스정류장.', '빵을 건넸다.\n<!-- ARAYA_PKT\nS: 6턴\nLOC: 버스정류장 | TIME: 2026-09-08 21:05 | CAST: 혜연, 유저\n-->']
+    ];
+    const msgs = [];
+    for (let i = 0; i < turnBodies.length; i += 1) {
+      msgs.push({ chatId: `pu${i + 1}`, role: 'user', data: turnBodies[i][0] }, { chatId: `pa${i + 1}`, role: 'char', data: turnBodies[i][1] });
+    }
+    const host = createMockHost({ id: 'c-p-expire', message: msgs });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 2, maxItemsPerAxis: 3, totalBudgetChars: 4500 });
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, host.state.character.chats[0]);
+
+    const cutInfo = { removedSet: new Set(['pu1', 'pa1', 'pu2', 'pa2', 'pu3', 'pa3']), blockedSet: new Set() };
+    const recall = await rt.buildRecallContext(
+      st,
+      msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      rt.state.cfg,
+      { contextQuery: '전송 후 답을 기다리는 중 신호가 바뀌기를 기다리며 계단 아래 동행 검은 우산 돌려주기' },
+      cutInfo
+    );
+    assert.doesNotMatch(recall.block, /전송 후 답을 기다리는 중/);
+    assert.doesNotMatch(recall.block, /계단 아래 혜연을 따라 나와 역까지 동행해야 함/);
+    assert.doesNotMatch(recall.block, /신호가 바뀌기를 기다리며/);
+    assert.match(recall.block, /\[T2\] 검은 우산 \| 빌린 검은 우산을 다음에 돌려주기로 약속함/);
+
+    // Pinned (favorite: true) record's [P] hook stays preserved
+    const rec1 = st.recordsById.get(st.manifest.activeChain[0]);
+    rec1.favorite = true;
+    const recallPinned = await rt.buildRecallContext(
+      st,
+      msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      rt.state.cfg,
+      { contextQuery: '전송 후 답을 기다리는 중 검은 우산' },
+      cutInfo
+    );
+    assert.match(recallPinned.block, /\[T1\] 답장 \| 혜연은 전송 후 답을 기다리는 중/);
     await rt.unload();
   });
 

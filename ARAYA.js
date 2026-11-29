@@ -1,12 +1,12 @@
 //@name araya
-//@display-name ARAYA v0.3.2
+//@display-name ARAYA v0.3.3
 //@api 3.0
-//@version 0.3.2
+//@version 0.3.3
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
 (function (globalScope) {
 'use strict';
 const PLUGIN_NAME = 'ARAYA';
-const PLUGIN_VERSION = '0.3.2';
+const PLUGIN_VERSION = '0.3.3';
 const CHUNK_SIZE = 25;
 const MAX_DORMANT_RECORDS = 200;
 const CHAR_TTL_MS = 60000;
@@ -734,6 +734,7 @@ const formatInlinePacketComment = pkt => {
 	const meta = [`LOC: ${p.loc || '-'}`, `TIME: ${p.time || '-'}`, `CAST: ${(p.cast || []).join(', ') || '-'}`];
 	if (p.loc || p.time || p.cast?.length) lines.push(meta.join(' | '));
 	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${formatAxisItem(it)}`);
+	if (p.resolved?.length) lines.push(`RESOLVED: ${p.resolved.join(', ')}`);
 	lines.push('-->');
 	return lines.join('\n');
 };
@@ -945,6 +946,19 @@ const langInstruction = lang => ({
 	ja: 'Write all packet values in Japanese (日本語).',
 	zh: 'Write all packet values in Chinese (中文).'
 }[lang] || 'Write packet values in the same language as the conversation.');
+const TRANSIENT_P_RE = /답을 기다|전송 후.*기다|기다리는 중|신호가 바뀌|건너려 함|따라 나와|동행해야|메뉴를 골라|화면 꺼지기 전|수락 여부|선택해야|고르[고며]|waiting for (?:a )?reply|waiting for the (?:signal|light)|about to cross|follow (?:her|him) down|before the screen turns off/i;
+const DURABLE_P_RE = /시험|합격|마감|기한|돌려주|비밀|빚|약속|계약|목표|계획|열쇠|단서|주인|범인|조사|추적|exam|deadline|promise|secret|return|plan|quest|clue|mystery/i;
+const isStaleTransientPending = (rec, it, latestTurnIdx = 0, latestSt = null, activeLoc = '') => {
+	const text = `${it?.key || ''} ${it?.text || ''}`.trim();
+	if (!text || !TRANSIENT_P_RE.test(text) || DURABLE_P_RE.test(text)) return false;
+	const turnAge = rec?.origin === 'inherited' ? 99 : Math.max(0, latestTurnIdx - (rec?.turnIdx ?? 0));
+	if (turnAge >= 3) return true;
+	const rSt = rec?.computedTime?.st;
+	if (latestSt && rSt && latestSt.ax === rSt.ax && (latestSt.s - rSt.e) >= 360) return true;
+	const recLoc = normalizeKey(rec?.packet?.loc || ''), curLoc = normalizeKey(activeLoc || '');
+	if (turnAge >= 2 && recLoc && curLoc && recLoc !== curLoc && !curLoc.includes(recLoc) && !recLoc.includes(curLoc)) return true;
+	return false;
+};
 const buildInlinePacketGuide = cfg => [
 	'[ARAYA_PACKET_GUIDE]',
 	`At the very end of your response, append a hidden memory packet in this exact flat format (${langInstruction(cfg.packetLang)}):`,
@@ -954,7 +968,8 @@ const buildInlinePacketGuide = cfg => [
 	'E: character_name | state, relationship, or inventory change (0-3 lines)',
 	'W: place_or_element | world or scene fact (0-2 lines)',
 	'N: topic | key event, promise, or secret (0-2 lines)',
-	'P: goal_or_hook | unresolved task or constraint (0-2 lines)',
+	'P: goal_or_hook | durable unresolved promise, deadline, or quest ONLY (0-2 lines; omit 1-turn waiting/reply/movement beats)',
+	'RESOLVED: comma-separated prior P hooks/tasks completed in this turn (omit if none)',
 	'-->',
 	'[/ARAYA_PACKET_GUIDE]'
 ].join('\n');
@@ -968,7 +983,8 @@ const buildLlmPacketMessages = (turn, prevAnchor, cfg) => {
 		'E: character_name | state, relationship, or inventory change',
 		'W: place_or_element | world or scene fact',
 		'N: topic | key event, promise, or secret',
-		'P: goal_or_hook | unresolved task or constraint',
+		'P: goal_or_hook | durable unresolved promise, deadline, or quest ONLY (omit 1-turn waiting/reply/movement beats)',
+		'RESOLVED: comma-separated prior P hooks/tasks completed in this turn (omit if none)',
 		'Omit empty axes except S and LOC.'
 	].join('\n');
 	const parts = [];
@@ -1922,11 +1938,12 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	};
 	const turnSemanticSim = scoreSimMap(candidates, store.vectorsById);
 	const epSemanticSim = scoreSimMap(activeEps, store.episodeVectorsById);
-	let headBlock = '';
+	let headBlock = '', activeLoc = '';
 	const headBudget = Math.floor(totalBudget * (activeEps.length ? 0.18 : 0.22));
 	for (let i = active.length - 1; i >= 0; i -= 1) {
 		const r = active[i], p = r.packet;
 		if (hasValidPacket(p)) {
+			activeLoc = p.loc || '';
 			const timeDisp = r.computedTime?.display || p.time || '-';
 			const parts = [];
 			if (p.loc || timeDisp !== '-' || p.cast?.length) parts.push(`LOC: ${p.loc || '-'} | TIME: ${timeDisp} | CAST: ${(p.cast || []).join(', ') || '-'}`);
@@ -1995,6 +2012,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		return orderScore;
 	};
 	const activePosById = new Map(active.map((r, i) => [r.id, i]));
+	const latestTurnIdx = active.reduce((mx, r) => (r.origin === 'live' && r.turnIdx > mx ? r.turnIdx : mx), 0);
 	const latestActivePosByKey = { E: new Map(), W: new Map(), P: new Map() };
 	const resolvedEntries = [];
 	for (let aPos = 0; aPos < active.length; aPos += 1) {
@@ -2037,7 +2055,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 				const nk = normalizeKey(it.key);
 				if (!rec.favorite) {
 					if ((axis === 'E' || axis === 'W' || axis === 'P') && nk && latestActivePosByKey[axis].get(nk) > aPos) continue;
-					if (axis === 'P' && isPendingResolved(rec, it)) continue;
+					if (axis === 'P' && (isPendingResolved(rec, it) || isStaleTransientPending(rec, it, latestTurnIdx, latestSt, activeLoc))) continue;
 				}
 				const itemLine = formatAxisItem(it);
 				axisDocs.push({
@@ -3051,7 +3069,7 @@ const internals = {
 	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
 	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
 	computeStoryTimeline, computeEpisodeTimeRange, buildEpisodeResumMessages, buildEpisodeEmbeddingInput,
-	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt, isSyntheticUserMeta, formatAxisItem,
+	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt, isSyntheticUserMeta, formatAxisItem, isStaleTransientPending,
 	isOocMessage, parseFlatPacket, formatInlinePacketComment, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
 	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
 	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages
