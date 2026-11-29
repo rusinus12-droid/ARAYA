@@ -11,6 +11,7 @@ const CHUNK_SIZE = 25;
 const MAX_DORMANT_RECORDS = 200;
 const CHAR_TTL_MS = 60000;
 const BEFORE_REQ_TIMEOUT_MS = 25000;
+const RECALL_EMB_TIMEOUT_MS = 6000;
 const DAY_MIN = 1440;
 const DEFAULT_YEAR = 2000;
 const STORAGE_PREFIX = 'araya:v1:';
@@ -1088,7 +1089,8 @@ const autoSyncInFlight = new Set();
 const pendingCatchup = new Map();
 let localStoragePromise = null;
 let cutMode = null; // 'var' | 'literal'
-let activeCut = -1;
+const cutByChat = new Map();
+let lastChatKey = '', lastChatIdx = '', lastIdxProbe = 0;
 let modelReqActiveUntil = 0;
 const state = {
 	started: false,
@@ -1104,7 +1106,8 @@ const state = {
 	ui: {
 		open: false, activeTab: 'viewer', scope: 'global',
 		filterMode: 'active', searchQuery: '', expandedId: '', pendingFileMode: 'migrate',
-		srDraft: null, srPreview: null, srScan: null, srStatus: ''
+		srDraft: null, srPreview: null, srScan: null, srStatus: '',
+		favOnly: false, limit: 80, secs: {}, armed: null, undo: null
 	},
 	handles: { beforeReq: null, afterReq: null, display: null, process: null, chatOutput: null }
 };
@@ -1231,8 +1234,9 @@ const resolveCurrentChatScope = async (fresh = false) => {
 		const fullChar = await api.getCharacter().catch(() => null);
 		if (fullChar && Array.isArray(fullChar.chats)) chatObj = fullChar.chats[chi] || fullChar.chats[0] || null;
 	}
+	lastChatKey = makeChatKey(charObj, chatObj, ci, chi); lastChatIdx = `${ci}:${chi}`;
 	return {
-		chatKey: makeChatKey(charObj, chatObj, ci, chi),
+		chatKey: lastChatKey,
 		label: `${charObj?.name || 'Character'} #${chi + 1}`,
 		chat: chatObj,
 		char: charObj,
@@ -1569,7 +1573,7 @@ const cbsSelfTest = async () => {
 	return cutMode;
 };
 const syncCutVar = async (chatKey, cutIdx) => {
-	activeCut = cutIdx;
+	cutByChat.set(chatKey, cutIdx);
 	if (cutMode === null) await cbsSelfTest();
 	if (cutMode === 'var') {
 		const val = cutIdx < 0 ? -99999 : cutIdx;
@@ -1780,26 +1784,30 @@ const embedText = async (text, timeoutOverrideMs = null, cfg = state.cfg) => {
 	queryEmbCache.set(ck, vecs[0]);
 	return vecs[0];
 };
-const embedAndStore = async (store, items, cfg, isEp = false) => {
+const embedAndStore = async (store, items, cfg, isEp = false, timeoutMs = 30000) => {
 	if (!cfg?.embeddingEnabled || !items.length) return 0;
 	const profile = embeddingProfileKey(cfg);
 	const vecMap = isEp ? store.episodeVectorsById : store.vectorsById;
 	const textFn = isEp ? buildEpisodeEmbeddingInput : buildEmbeddingInput;
+	// embedBatch drops blank texts, so pair texts with items first to keep vecs[i] aligned with valid[i].
+	const valid = items.map(it => ({ it, text: String(textFn(it) || '').trim() })).filter(x => x.text);
+	if (!valid.length) return 0;
 	try {
-		const vecs = await embedBatch(items.map(textFn), 'document', cfg, 30000);
+		const vecs = await embedBatch(valid.map(x => x.text), 'document', cfg, timeoutMs);
+		if (!Array.isArray(vecs) || vecs.length !== valid.length) return 0;
 		let stored = 0;
-		for (let i = 0; i < items.length; i += 1) {
+		for (let i = 0; i < valid.length; i += 1) {
 			const q = quantizeVector(vecs[i]);
 			if (!q) continue;
-			vecMap.set(items[i].id, { profileKey: profile, ...q });
-			if (isEp) store.epVecDirty = true; else markRecordDirty(store, items[i].id, true);
+			vecMap.set(valid[i].it.id, { profileKey: profile, ...q });
+			if (isEp) store.epVecDirty = true; else markRecordDirty(store, valid[i].it.id, true);
 			stored += 1;
 		}
 		return stored;
 	} catch (_) { return 0; }
 };
-const embedAndStoreRecords = (s, r, c) => embedAndStore(s, r, c, false);
-const embedAndStoreEpisodes = (s, e, c) => embedAndStore(s, e, c, true);
+const embedAndStoreRecords = (s, r, c, ms) => embedAndStore(s, r, c, false, ms);
+const embedAndStoreEpisodes = (s, e, c, ms) => embedAndStore(s, e, c, true, ms);
 const resolveUserInputAndContext = (messages, chat, preppedChatMsgs, cfg) => {
 	const list = Array.isArray(messages) ? messages : [];
 	const chatMsgs = Array.isArray(chat?.message) ? chat.message : [];
@@ -1880,6 +1888,8 @@ const filterCutMessages = (messages, cutInfo) => {
 		return !(memo && cutRemoved.has(memo) && !cutBlocked?.has(memo));
 	});
 };
+// Reciprocal-rank fusion scaled to 0..1 (rank 1 in both lists = 1) so time-decay/axis/favorite bonuses stay tie-breakers.
+const rrfScore = (semRank, lexRank = 0) => (1 / (60 + semRank) + (lexRank ? 1 / (60 + lexRank) : 0)) * 30.5;
 const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null, cutInfo = null) => {
 	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey);
 	const startedAt = Date.now();
@@ -1915,7 +1925,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		.map(cleanVisibleMsgText).filter(Boolean).join('\n').slice(-4000);
 	const visibleWindowText = (conversationalVisible.length ? conversationalVisible : visibleNonSystem).map(cleanVisibleMsgText).filter(Boolean).join('\n');
 	const excludedLiveIds = new Set(excludeRecent > 0 ? store.manifest.activeChain.slice(-excludeRecent) : []);
-	const candidates = active.filter(r => r.origin === 'inherited' || !excludedLiveIds.has(r.id));
+	const candidates = active.filter(r => !r.muted && (r.origin === 'inherited' || !excludedLiveIds.has(r.id)));
 	const isRecVisibleInRequest = rec => {
 		if (!rec || rec.origin !== 'live' || rec.favorite) return false;
 		if (Array.isArray(rec.msgChatIds) && rec.msgChatIds.some(id => visibleChatIds.has(id))) return true;
@@ -1925,21 +1935,23 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		return false;
 	};
 	const recallCandidates = candidates.filter(r => !isRecVisibleInRequest(r));
-	const activeEps = getActiveEpisodes(store);
+	const activeEps = getActiveEpisodes(store).filter(e => !e.muted);
 	let queryVec = null;
 	const curProfile = embeddingProfileKey(cfg);
 	if (cfg.embeddingEnabled && curProfile && queryText.trim()) {
+		// Runs inside beforeRequest (25s cap): bound each embedding call; runAutoCatchup does the full backfill.
+		const recallEmbMs = Math.min(clampInt(cfg.embeddingTimeoutMs, 500, 60000, 3000), RECALL_EMB_TIMEOUT_MS);
 		const missingVecRecs = candidates.filter(r => store.vectorsById.get(r.id)?.profileKey !== curProfile).slice(0, 16);
 		if (missingVecRecs.length) {
-			await embedAndStoreRecords(store, missingVecRecs, cfg);
+			await embedAndStoreRecords(store, missingVecRecs, cfg, recallEmbMs);
 			await saveChatStore(store);
 		}
 		const missingVecEps = activeEps.filter(e => store.episodeVectorsById.get(e.id)?.profileKey !== curProfile).slice(0, 8);
 		if (missingVecEps.length) {
-			await embedAndStoreEpisodes(store, missingVecEps, cfg);
+			await embedAndStoreEpisodes(store, missingVecEps, cfg, recallEmbMs);
 			await saveChatStore(store);
 		}
-		try { queryVec = await embedText(queryText, cfg.embeddingTimeoutMs, cfg); } catch (_) { queryVec = null; }
+		try { queryVec = await embedText(queryText, recallEmbMs, cfg); } catch (_) { queryVec = null; }
 	}
 	const scoreSimMap = (items, vecMap) => {
 		const out = new Map();
@@ -1980,7 +1992,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		const totalEp = Math.max(1, epDocs.length);
 		const scoredEps = epDocs.map(d => {
 			const bS = epBm25.get(d.id) || 0, sS = epSemanticSim.get(d.id) || 0;
-			let score = (queryVec && sS > 0) ? (1 / (60 + (epSemRank.get(d.id) || 999))) + (bS > 0 ? 1 / (60 + (epBmRank.get(d.id) || 999)) : 0) : bS;
+			let score = (queryVec && sS > 0) ? rrfScore(epSemRank.get(d.id) || 999, bS > 0 ? (epBmRank.get(d.id) || 999) : 0) : bS;
 			score += 0.08 / Math.sqrt(1 + Math.max(0, totalEp - 1 - d.pos) / 10);
 			if (d.ep.favorite) score += 0.5;
 			return { ...d, score };
@@ -2095,7 +2107,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const scoredAxis = axisDocs.map(doc => {
 		const bScore = axisBm25.get(doc.id) || 0, sSim = turnSemanticSim.get(doc.recordId) || 0;
 		let score = (queryVec && sSim > 0)
-			? (1 / (60 + (semRank.get(doc.recordId) || 9999))) + (bScore > 0 ? 1 / (60 + (bm25Rank.get(doc.id) || 9999)) : 0)
+			? rrfScore(semRank.get(doc.recordId) || 9999, bScore > 0 ? (bm25Rank.get(doc.id) || 9999) : 0)
 			: bScore;
 		if (score > 0 || doc.favorite) {
 			score += 0.08 * timeDecayOf(doc.rec, doc.orderPos);
@@ -2254,7 +2266,7 @@ const generateEpisodeForTurns = async (store, batch, prevEps, cfg, scopeLabel, e
 };
 const computeSyncStatusSnapshot = (store, cfg) => {
 	const active = getActiveRecords(store), activeEps = getActiveEpisodes(store);
-	const missingL0 = active.filter(r => r.origin === 'live' && (r.packet?.source === 'none' || r.packet?.partial)).length;
+	const missingL0 = active.filter(r => r.origin === 'live' && !r.muted && (r.packet?.source === 'none' || r.packet?.partial)).length;
 	const interval = clampInt(cfg.resumIntervalTurns, 4, 40, 16);
 	const pendingResum = cfg.resumEnabled ? Math.floor(uncoveredResumTurns(store, cfg).length / interval) : 0;
 	const curProfile = embeddingProfileKey(cfg);
@@ -2276,8 +2288,8 @@ const runMaintenanceJob = async (kind, options = {}) => {
 	const active = getActiveRecords(store), curProfile = embeddingProfileKey(cfg);
 	if (kind === 'sync_all') syncBackoff.delete(scope.chatKey);
 	let targets = [], singleEp = null, resumBatches = 0;
-	if (kind === 'cold_start') targets = active.filter(r => r.origin === 'live' && r.packet?.source === 'none');
-	else if (kind === 'recover_missing' || kind === 'sync_all') targets = active.filter(r => r.origin === 'live' && (r.packet?.source === 'none' || r.packet?.partial === true));
+	if (kind === 'cold_start') targets = active.filter(r => r.origin === 'live' && !r.muted && r.packet?.source === 'none');
+	else if (kind === 'recover_missing' || kind === 'sync_all') targets = active.filter(r => r.origin === 'live' && !r.muted && (r.packet?.source === 'none' || r.packet?.partial === true));
 	else if (kind === 'reanalyze') {
 		if (options.targetId) {
 			const single = active.find(r => r.id === options.targetId) || store.recordsById.get(options.targetId);
@@ -2296,7 +2308,7 @@ const runMaintenanceJob = async (kind, options = {}) => {
 	state.activeJob = job;
 	const emitProgress = () => {
 		if (typeof options.onProgress === 'function') try { options.onProgress({ ...job }); } catch (_) {}
-		if (state.ui.open) renderUiBody();
+		uiJobTick();
 	};
 	emitProgress();
 	const drainResumBatches = async allowInc => {
@@ -2584,8 +2596,8 @@ const runAutoCatchup = async (preloadedScope = null) => {
 		if (allowL0Llm && !paused) {
 			const activeLive = getActiveRecords(store).filter(r => r.origin === 'live'), latest = activeLive[activeLive.length - 1];
 			const cap = cfg.autoSyncEnabled ? clampInt(cfg.autoSyncMaxTurns, 1, 10, 3) : 1, queue = [];
-			if (latest && (latest.packet?.source === 'none' || latest.packet?.partial)) queue.push(latest);
-			if (cfg.autoSyncEnabled) for (const r of activeLive) { if (queue.length >= cap) break; if (r !== latest && (r.packet?.source === 'none' || r.packet?.partial)) queue.push(r); }
+			if (latest && !latest.muted && (latest.packet?.source === 'none' || latest.packet?.partial)) queue.push(latest);
+			if (cfg.autoSyncEnabled) for (const r of activeLive) { if (queue.length >= cap) break; if (r !== latest && !r.muted && (r.packet?.source === 'none' || r.packet?.partial)) queue.push(r); }
 			for (const rec of queue) {
 				if (paused || state.unloaded || state.activeJob?.running || !store.manifest.activeChain.includes(rec.id)) break;
 				await tryStep(async () => { const cur = getActiveRecords(store), i = cur.indexOf(rec); await analyzeTurnWithLlm(scope, store, rec, i > 0 ? cur[i - 1] : null, cfg); await saveChatStore(store, scope.label); });
@@ -2646,12 +2658,22 @@ const handleChatOutput = async arg => {
 	}
 	await runAutoCatchup(preloaded).catch(() => {});
 };
-const scrubPacketForDisplay = content => typeof content === 'string' ? stripPacketComments(content) : content;
+// Display runs when a chat is opened: cheaply notice a chat switch so the sync process hook stops using the old chat's cut/cfg.
+const probeChatSwitch = () => {
+	const api = getApi(), now = Date.now();
+	if (!lastChatKey || now - lastIdxProbe < 2000 || typeof api?.getCurrentChatIndex !== 'function') return;
+	lastIdxProbe = now;
+	Promise.all([api.getCurrentCharacterIndex?.() ?? 0, api.getCurrentChatIndex()])
+		.then(([a, b]) => { if (`${Number(a) || 0}:${Number(b) || 0}` !== lastChatIdx) lastChatKey = ''; }).catch(() => {});
+};
+const scrubPacketForDisplay = content => { probeChatSwitch(); return typeof content === 'string' ? stripPacketComments(content) : content; };
 const CUT_COND = `{{or::{{equal::{{getvar::${CUT_VAR}}}::null}}::{{greater_equal::{{chat_index}}::{{getvar::${CUT_VAR}}}}}}}`;
 const handleProcessScript = content => {
-	if (state.unloaded || !state.cfg.enabled || typeof content !== 'string') return content;
-	let out = state.cfg.cleanContextPackets !== false ? stripPacketComments(content) : content;
-	if (state.cfg.cleanLegacyHayakuPackets === true) out = stripLegacyHayakuPackets(out);
+	const ov = (lastChatKey && state.chatOverrides.get(lastChatKey)) || {}, pc = k => (k in ov ? ov[k] : state.cfg[k]);
+	if (state.unloaded || !pc('enabled') || typeof content !== 'string') return content;
+	let out = pc('cleanContextPackets') !== false ? stripPacketComments(content) : content;
+	if (pc('cleanLegacyHayakuPackets') === true) out = stripLegacyHayakuPackets(out);
+	const activeCut = lastChatKey ? (cutByChat.get(lastChatKey) ?? -1) : -1;
 	if (activeCut > 0) {
 		out = cutMode === 'var'
 			? `{{#if ${CUT_COND}}}\n${out}\n{{/if}}`
@@ -2659,35 +2681,46 @@ const handleProcessScript = content => {
 	}
 	return out;
 };
+const UI_CSS = '&{--bg:#0f1218;--sf:#171b24;--s2:#202633;--bd:#2b3242;--tx:#e8ebf1;--mu:#8e97a9;--ac:#4f7fff;--ok:#5ccf98;--okb:#173a2b;--wn:#f2b860;--wnb:#3b2d15;--dg:#ff7480;position:fixed;inset:0;z-index:99999;background:var(--bg);color:var(--tx);font:14px/1.5 system-ui,-apple-system,sans-serif;display:flex;flex-direction:column}' +
+	'@media (prefers-color-scheme:light){&{--bg:#f4f5f8;--sf:#fff;--s2:#eceef3;--bd:#dce0e8;--tx:#1b1f27;--mu:#667085;--ac:#2f66f0;--ok:#16834f;--okb:#e2f4ea;--wn:#965800;--wnb:#fcefd9;--dg:#c8303e}}' +
+	'*{box-sizing:border-box}.hd{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--sf);border-bottom:1px solid var(--bd)}.sp{flex:1}.ll-body{flex:1;overflow:auto;padding:14px 12px 40px;max-width:720px;width:100%;margin:0 auto}' +
+	'button{font:inherit;font-size:13px;color:var(--tx);background:var(--sf);border:1px solid var(--bd);border-radius:8px;padding:6px 12px;min-height:34px;cursor:pointer}button.pri{background:var(--ac);border-color:var(--ac);color:#fff}button.dg{color:var(--dg)}button.armed{background:var(--dg);border-color:var(--dg);color:#fff}button.ln{border:0;background:none;color:var(--ac);padding:0 2px;min-height:0}button.wide{width:100%;margin-top:10px}' +
+	'.tb{display:flex;background:var(--s2);border-radius:9px;padding:2px;flex:none}.tb button{border:0;background:none;color:var(--mu);min-height:30px}.tb button.on{background:var(--sf);color:var(--tx);font-weight:600}' +
+	'input,select{font:inherit;font-size:13px;color:var(--tx);background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:6px 9px;min-height:34px;min-width:0}' +
+	'.cd{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin-bottom:12px}.st.ok{background:var(--okb);border-color:transparent}.st.wn{background:var(--wnb);border-color:transparent}.st.ok b{color:var(--ok)}.st.wn b{color:var(--wn)}' +
+	'.pg{height:6px;border-radius:9px;background:var(--s2);margin:10px 0 6px;overflow:hidden}.pg i{display:block;height:100%;background:var(--ac)}' +
+	'.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}.row.sb{justify-content:space-between;margin:0}#ll-search{flex:1}.mu{color:var(--mu);font-size:12px}' +
+	'.ls{background:var(--sf);border:1px solid var(--bd);border-radius:12px;overflow:hidden}.it{border-top:1px solid var(--bd)}.it:first-child{border-top:0}.it.op{background:var(--s2)}' +
+	'.ih{display:flex;gap:8px;align-items:center;padding:10px 14px;cursor:pointer}.ih .n{flex:none;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ih .s{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.it.op .s{white-space:normal;font-weight:600}.fv{color:var(--wn)}.id{padding:0 14px 12px}' +
+	'.tg{font-size:11px;padding:1px 7px;border-radius:6px;background:var(--s2);color:var(--mu);white-space:nowrap}.tg.ok{background:var(--okb);color:var(--ok)}.tg.wn{background:var(--wnb);color:var(--wn)}' +
+	'.ax{display:grid;grid-template-columns:52px minmax(0,1fr);gap:4px 10px;font-size:13px;margin:4px 0 8px}.ax>span{color:var(--mu)}.btns{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}' +
+	'pre{white-space:pre-wrap;word-break:break-word;font-size:12px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:320px;overflow:auto;margin:6px 0}code{font-size:12px}' +
+	'.sg{display:block;background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:0 14px;margin-bottom:12px}.sg>summary{padding:12px 0;font-weight:600;cursor:pointer;list-style:none;display:flex;justify-content:space-between}.sg>summary:after{content:"▾";color:var(--mu)}.sg[open]>summary:after{content:"▴"}summary::-webkit-details-marker{display:none}.sg[open]{padding-bottom:10px}' +
+	'details:not(.sg)>summary{cursor:pointer;color:var(--mu);font-size:12px;padding:6px 0}h4{margin:16px 0 2px;font-size:12px;color:var(--mu)}' +
+	'.f{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--bd)}.sg>.f:first-child,h4+.f,summary+.f{border-top:0}.f>div{min-width:0}.f input[type=number]{width:100px}.f.w{display:block}.f.w input{width:100%;margin-top:6px}' +
+	'input.sw{appearance:none;-webkit-appearance:none;width:42px;height:24px;min-height:24px;padding:0;border:0;border-radius:99px;background:var(--bd);position:relative;flex:none;cursor:pointer}input.sw:before{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s}input.sw:checked{background:var(--ac)}input.sw:checked:before{left:21px}' +
+	'.sr{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 0;border-top:1px solid var(--bd)}.sr input:not([type=checkbox]){flex:1;min-width:140px}' +
+	'@media (max-width:600px){.ll-body{padding:10px 10px 40px}button,input:not(.sw),select{min-height:40px}.ar-chat{display:none}}' +
+	'#araya-toast-root{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;z-index:100001;pointer-events:none}' +
+	'.ato{pointer-events:auto;display:flex;gap:12px;align-items:center;padding:9px 14px;border-radius:10px;background:#232a38;color:#fff;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.35)}.ato.err{background:#80262f}.ato button{border:0;background:none;color:#9dbcff;padding:0;min-height:0;font-weight:600}';
+// Scope every selector under the UI root ("&" = the root itself); @-rules pass through.
 const ensureUiStyle = doc => {
 	if (doc.getElementById('araya-style')) return;
-	const st = doc.createElement('style');
+	const st = doc.createElement('style'), R = `#${UI_ROOT_ID}`;
 	st.id = 'araya-style';
-	const R = `#${UI_ROOT_ID}`;
-	st.textContent = `${R}{position:fixed;inset:0;z-index:99999;background:rgba(10,12,18,.94);color:#e6eaf2;font-family:system-ui,-apple-system,sans-serif;font-size:13px;display:flex;flex-direction:column}` +
-		`${R} .ah{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;background:#141925;border-bottom:1px solid #263044}` +
-		`${R} .at{display:flex;gap:6px;padding:8px 16px;background:#10141e;border-bottom:1px solid #222b3d}` +
-		`${R} .atb{padding:6px 12px;border-radius:6px;border:1px solid #2c364d;background:#192030;color:#b8c2d6;cursor:pointer}${R} .atb.on{background:#3556b8;color:#fff;border-color:#4b72e0}` +
-		`${R} .ll-body{flex:1;overflow:auto;padding:14px 16px;max-width:980px;width:100%;margin:0 auto;box-sizing:border-box}` +
-		`${R} .ac{background:#161c29;border:1px solid #263147;border-radius:8px;padding:12px;margin-bottom:10px}` +
-		`${R} .ar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}${R} .sb{justify-content:space-between}${R} .ak{display:block;margin:4px 0;font-size:12px}${R} hr{border-color:#242e42}` +
-		`${R} input,${R} select,${R} textarea{background:#0e121b;color:#e6eaf2;border:1px solid #2d3850;border-radius:5px;padding:6px 8px;font-size:12px}` +
-		`${R} button{background:#24304a;color:#e6eaf2;border:1px solid #38496e;border-radius:5px;padding:6px 10px;font-size:12px;cursor:pointer}` +
-		`${R} button.pri{background:#3556b8;border-color:#4b72e0}${R} button.warn{background:#7d2e3a;border-color:#a33d4c}` +
-		`${R} .ab{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;background:#222c40;color:#9fb2d9;margin-right:4px}${R} .ab.hit{background:#244c3c;color:#9de8c7}` +
-		`${R} pre{background:#0b0e16;padding:10px;border-radius:6px;overflow:auto;white-space:pre-wrap;font-size:12px;border:1px solid #20283a}` +
-		`${R} details{margin-top:6px}${R} summary{cursor:pointer;color:#9fb2d9;font-size:12px}` +
-		`#araya-toast-root{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:6px;z-index:100001;pointer-events:none}` +
-		`.ato{padding:9px 14px;border-radius:8px;background:#1c2538;border-left:3px solid #4b72e0;color:#fff;font-size:12px;box-shadow:0 4px 16px rgba(0,0,0,.4)}.ato.err{border-left-color:#e05668}`;
+	st.textContent = UI_CSS.replace(/([^{}]+)\{/g, (m, sel) => sel.trim()[0] === '@' ? m : `${sel.split(',').map(x => x.trim() === '&' ? R : `${R} ${x.trim()}`).join(',')}{`);
 	doc.head?.appendChild(st);
 };
-const showToast = (msg, kind = 'ok') => {
+const showToast = (msg, kind = 'ok', act = '') => {
 	const doc = getDoc(), root = doc?.getElementById('araya-toast-root');
 	if (!root) return;
 	const el = doc.createElement('div');
 	el.className = `ato ${kind}`; el.textContent = String(msg);
+	if (act) {
+		root.querySelectorAll?.(`[data-act="${act}"]`).forEach(x => x.parentElement?.remove());
+		const bt = doc.createElement('button'); bt.dataset.act = act; bt.textContent = '되돌리기'; el.appendChild(bt); }
 	root.appendChild(el);
-	setTimeout(() => { try { el.remove?.(); } catch (_) {} }, 2600);
+	setTimeout(() => { try { el.remove?.(); } catch (_) {} }, act ? 4500 : kind === 'err' ? 4000 : 2600);
 };
 const downloadJsonFile = (filename, data) => {
 	const doc = getDoc();
@@ -2700,72 +2733,161 @@ const downloadJsonFile = (filename, data) => {
 		return true;
 	} catch (_) { return false; }
 };
+// [type, label, hint, min|options, max]; b=switch n=number s=select t=text p=password
+const CFG_FIELDS = {
+	enabled: ['b', 'ARAYA 사용'],
+	autoSyncEnabled: ['b', '답변마다 자동으로 기억', '새 턴을 자동으로 분석해요'],
+	contextCutterEnabled: ['b', '긴 채팅 자동 줄이기', '이미 기억한 오래된 턴을 요청에서 빼요'],
+	embeddingEnabled: ['b', '의미 검색 (임베딩)', '뜻이 비슷한 기억도 찾아요. 임베딩 API가 필요해요'],
+	embeddingProvider: ['s', '제공자', '', [['openai', 'OpenAI 호환'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Context']]],
+	embeddingUrl: ['t', 'API 주소'], embeddingModel: ['t', '모델'], embeddingKey: ['p', 'API 키'],
+	embeddingDims: ['n', '차원', '0이면 모델 기본값', 0, 8192],
+	totalBudgetChars: ['n', '기억 예산 (글자)', '', 800, 20000], maxItemsPerAxis: ['n', '종류별 최대 항목', '', 1, 12],
+	contextTurns: ['n', '검색에 쓰는 최근 턴', '', 1, 12], excludeRecentTurns: ['n', '주입하지 않을 최근 턴', '이미 대화에 보이는 턴이에요', 0, 20],
+	maxExcerptChars: ['n', '원문 발췌 최대 글자', '', 240, 3000],
+	autoSyncMaxTurns: ['n', '한 번에 자동 분석할 턴', '', 1, 10],
+	resumEnabled: ['b', '에피소드로 묶기', '여러 턴을 한 줄거리로 요약해요'], resumIntervalTurns: ['n', '에피소드당 턴 수', '', 4, 40],
+	resumMaxRecall: ['n', '주입할 에피소드 수', '', 1, 6], resumInputMode: ['s', '묶을 때 쓰는 내용', '', [['packet', '분석 결과'], ['raw', '원문']]],
+	contextCutterMaxTokens: ['n', '줄이기 시작할 토큰', '', 4000, 200000], contextCutterTrimPercent: ['n', '한 번에 줄일 비율 (%)', '', 5, 80],
+	contextCutterPreserveMessages: ['n', '항상 남길 최근 메시지', '', 2, 50], contextCutterOnlyMemorized: ['b', '기억한 턴만 줄이기'],
+	packetMode: ['s', '분석 방식', 'inline은 답변과 함께, llm은 별도 요청으로 분석해요', [['inline', '답변과 함께 (inline)'], ['llm', '별도 요청 (llm)']]],
+	packetLang: ['s', '기억 언어', '', [['source', '원문 언어'], ['ko', '한국어'], ['en', 'English'], ['ja', '日本語'], ['zh', '中文']]],
+	llmMode: ['s', '별도 요청 모델 (LLM mode)', '', ['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x])],
+	llmCustomMode: ['t', 'custom mode 이름'], llmStaticModel: ['t', 'staticModel'], llmAllowPlugins: ['b', 'allowPlugins'],
+	llmTimeoutMs: ['n', 'LLM 대기 시간 (ms)', '', 5000, 300000], embeddingTimeoutMs: ['n', '임베딩 대기 시간 (ms)', '', 500, 60000],
+	cleanContextPackets: ['b', '요청에서 분석 표식 정리'], storyAnchorDate: ['t', '이야기 기준일 (YYYY-MM-DD)'],
+	cleanLegacyHayakuPackets: ['b', 'HAYAKU 패킷 컨텍스트 정리']
+};
+const CFG_RERENDER = new Set(['embeddingEnabled', 'llmMode']);
+const BUDGET_PRESETS = [['적게', 2500, 2], ['보통', 4500, 3], ['많이', 8000, 5]];
+const AXIS_LABEL = { E: '인물', W: '세계', N: '사건', P: '목표' };
+const JOB_LABEL = { sync_all: '기억 채우는', recover_missing: '기억 채우는', cold_start: '기억 채우는', reanalyze: '다시 분석하는', resummarize: '에피소드 묶는', backfill_embeddings: '벡터 채우는' };
+const DANGER_ACTS = new Set(['del-one', 'del-ep', 'prune-dormant', 'clear-emb-cache', 'pick-file-restore', 'clear-chat-rx', 'clear-chat-cfg', 'sr-reset']);
+let uiCache = null, uiSeq = 0, uiJobTimer = null, uiSaveChain = Promise.resolve();
+const ub = (act, lbl, cls = '', ex = '') => `<button${cls ? ` class="${cls}"` : ''} data-act="${act}"${ex}>${lbl}</button>`;
+const utg = (t, c = '') => `<span class="tg${c ? ' ' + c : ''}">${escHtml(t)}</span>`;
+const parseCfgInput = (k, el) => {
+	const [t, , , a, b] = CFG_FIELDS[k];
+	if (t === 'b') return Boolean(el.checked);
+	if (t === 'n') return clampInt(el.value, a, b, DEFAULT_CFG[k]);
+	return t === 's' ? el.value : String(el.value || '').trim();
+};
+const cfgFieldHtml = (k, c) => {
+	const [t, lbl, hint = '', a] = CFG_FIELDS[k], v = c[k], id = `cfg-${k}`, h = hint ? `<div class="mu">${hint}</div>` : '';
+	if (t === 'b') return `<label class="f"><div>${lbl}${h}</div><input type="checkbox" class="sw" id="${id}" data-cfg="${k}"${v ? ' checked' : ''}></label>`;
+	if (t === 's') return `<label class="f"><div>${lbl}${h}</div><select id="${id}" data-cfg="${k}">${a.map(([x, l]) => `<option value="${x}"${x === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>`;
+	return `<label class="f${t === 'n' ? '' : ' w'}"><div>${lbl}${h}</div><input id="${id}" data-cfg="${k}" type="${t === 'n' ? 'number' : t === 'p' ? 'password' : 'text'}" value="${escHtml(v ?? '')}"${t === 'p' ? ' autocomplete="off"' : ''}></label>`;
+};
+const isMissingRec = r => !r.muted && (r.packet?.source === 'none' || Boolean(r.packet?.partial));
+// Live turns/episodes are rebuilt from the chat, so "delete" would only regenerate them; they get mute instead.
+const forgetBtn = (x, act, delAct) => x.origin === 'inherited'
+	? ub(delAct, '삭제', 'dg', ` data-id="${escHtml(x.id)}"`)
+	: ub(act, x.muted ? '다시 기억하기' : '기억에서 빼기', x.muted ? '' : 'dg', ` data-id="${escHtml(x.id)}"`);
+const itemGrid = (pairs, p) => {
+	const rows = pairs.filter(([, x]) => x).map(([k, x]) => `<span>${k}</span><div>${escHtml(x)}</div>`);
+	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) rows.push(`<span>${AXIS_LABEL[ax]}</span><div><b>${escHtml(it.key)}</b> ${escHtml(it.text)}</div>`);
+	return rows.length ? `<div class="ax">${rows.join('')}</div>` : '<div class="mu">분석된 내용이 없어요.</div>';
+};
+const recRowHtml = (r, v) => {
+	const p = r.packet || emptyPacket('none'), op = state.ui.expandedId === r.id, id = escHtml(r.id), sc = v.scores[r.id];
+	const t0 = r.computedTime?.display || p.time || '', t = t0 === '불명' ? '' : t0;
+	const tags = r.muted ? utg('뺌') : (sc?.selected ? utg(`주입 ${Number(sc.score).toFixed(2)}`, 'ok') : '') + (p.source === 'none' ? utg('미기억', 'wn') : p.partial ? utg('일부만', 'wn') : '');
+	const head = `<div class="ih" data-act="toggle" data-id="${id}"><span class="mu n">${r.origin === 'inherited' ? '이어받음' : `T${r.turnIdx + 1}`}${t ? ` · ${escHtml(t)}` : ''}</span><span class="s">${r.favorite ? '<span class="fv">★</span> ' : ''}${escHtml(p.s || r.cleanU.slice(0, 80) || '(요약 없음)')}</span>${tags}</div>`;
+	if (!op) return `<div class="it">${head}</div>`;
+	return `<div class="it op">${head}<div class="id">${itemGrid([['시각', t], ['장소', p.loc], ['등장', (p.cast || []).join(', ')]], p)}<details><summary>원문 보기</summary><pre>${escHtml(`U: ${r.cleanU}\n\nA: ${r.cleanA}`)}</pre></details><div class="btns">${ub('toggle-fav', r.favorite ? '★ 고정 해제' : '☆ 고정', '', ` data-id="${id}"`)}${ub('reanalyze-one', '다시 분석', '', ` data-id="${id}"`)}${forgetBtn(r, 'mute-one', 'del-one')}</div></div></div>`;
+};
+const epRowHtml = ep => {
+	const p = ep.packet || emptyPacket('llm'), op = state.ui.expandedId === ep.id, id = escHtml(ep.id);
+	const head = `<div class="ih" data-act="toggle" data-id="${id}"><span class="mu n">EP${ep.seq} · T${ep.startTurnIdx + 1}~${ep.endTurnIdx + 1}</span><span class="s">${ep.favorite ? '<span class="fv">★</span> ' : ''}${escHtml(p.s || '(요약 없음)')}</span>${ep.muted ? utg('뺌') : ''}${ep.origin === 'inherited' ? utg('이어받음') : ''}</div>`;
+	if (!op) return `<div class="it">${head}</div>`;
+	return `<div class="it op">${head}<div class="id">${itemGrid([['기간', ep.timeRange], ['장소', p.loc], ['등장', (p.cast || []).join(', ')], ['해결됨', (p.resolved || []).join(', ')]], p)}<div class="btns">${ub('toggle-ep-fav', ep.favorite ? '★ 고정 해제' : '☆ 고정', '', ` data-id="${id}"`)}${ub('resum-one', '다시 묶기', '', ` data-id="${id}"`)}${forgetBtn(ep, 'mute-ep', 'del-ep')}</div></div></div>`;
+};
+const listHtml = v => {
+	const q = state.ui.searchQuery.trim().toLowerCase(), fm = state.ui.filterMode, fav = state.ui.favOnly, lim = state.ui.limit || 80;
+	const has = s => !q || s.toLowerCase().includes(q);
+	const items = fm === 'episodes'
+		? [...v.eps].reverse().filter(ep => (!fav || ep.favorite) && has(`${ep.packet?.s || ''}\n${ep.packet?.loc || ''}\n${ep.timeRange || ''}`))
+		: v.recs.filter(r => (!fav || r.favorite) && (fm !== 'missing' || isMissingRec(r)) && has(`${r.cleanU}\n${r.cleanA}\n${r.packet?.s || ''}\n${r.packet?.loc || ''}\n${r.computedTime?.display || ''}`))
+			.sort((a, b) => (b.turnIdx - a.turnIdx) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
+	if (!items.length) return `<div class="cd mu">${q ? `‘${escHtml(state.ui.searchQuery.trim())}’와 맞는 기억이 없어요.` : fav ? '고정한 기억이 없어요. 기억을 눌러 펼친 뒤 고정할 수 있어요.' : fm === 'episodes' ? '아직 에피소드가 없어요. 턴이 쌓이면 자동으로 묶여요.' : fm === 'missing' ? '기억되지 않은 턴이 없어요.' : '아직 기억이 없어요. 대화를 이어가면 자동으로 쌓여요.'}</div>`;
+	const rows = items.slice(0, lim).map(x => fm === 'episodes' ? epRowHtml(x) : recRowHtml(x, v)).join('');
+	return `<div class="ls">${rows}</div>${items.length > lim ? ub('more', `${items.length - lim}개 더 보기`, 'wide') : ''}`;
+};
+const statusHtml = v => {
+	const job = state.activeJob, s = v.snap;
+	if (job?.running) {
+		const pct = job.total ? Math.min(100, Math.round(job.done / job.total * 100)) : 0;
+		return `<div class="cd st"><b>${JOB_LABEL[job.kind] || '작업하는'} 중이에요 · ${job.done}/${job.total}</b><div class="pg"><i style="width:${pct}%"></i></div><div class="row sb"><span class="mu">${job.currentTurnIdx >= 0 ? `T${job.currentTurnIdx + 1} 처리 중` : '준비 중'}${job.failed ? ` · 실패 ${job.failed}` : ''}</span>${ub('cancel-job', '중단')}</div></div>`;
+	}
+	const fill = ub('fill', '지금 채우기', 'pri wide');
+	let cls = 'ok', title = '모두 기억했어요', extra = '', btn = '';
+	if (!v.cfg.enabled) { cls = ''; title = 'ARAYA가 꺼져 있어요'; btn = ub('enable', '켜기', 'pri wide'); }
+	else if (s.pausedUntil > Date.now()) { cls = 'wn'; title = '자동 기억이 잠시 멈췄어요'; extra = `${escHtml(s.lastError || '오류가 반복됐어요')} · ${Math.max(1, Math.ceil((s.pausedUntil - Date.now()) / 60000))}분 뒤 다시 시도해요`; btn = fill; }
+	else if (s.missingL0) { cls = 'wn'; title = `${s.missingL0}턴이 아직 기억되지 않았어요`; extra = ub('filter', '어떤 턴인지 보기', 'ln', ' data-val="missing"'); btn = fill; }
+	else if (s.pendingResum) { cls = 'wn'; title = `에피소드 ${s.pendingResum}개를 더 묶을 수 있어요`; btn = fill; }
+	else if (s.missingVec) { cls = 'wn'; title = `의미 검색 벡터 ${s.missingVec}개가 비어 있어요`; btn = fill; }
+	const sub = `대화 ${v.recs.length}턴 · 에피소드 ${v.eps.length}${v.clock && v.clock !== '불명' ? ` · ${escHtml(v.clock)}` : ''}`;
+	const last = job && !job.running && job.failed ? `<div class="mu">마지막 작업에서 ${job.failed}개가 실패했어요${job.lastError ? `: ${escHtml(job.lastError)}` : ''}</div>` : '';
+	return `<div class="cd st ${cls}"><b>${title}</b><div class="mu">${sub}</div>${extra ? `<div class="mu">${extra}</div>` : ''}${last}${btn}</div>`;
+};
+const paintList = () => {
+	const el = getDoc()?.getElementById(UI_ROOT_ID)?.querySelector?.('.ar-list');
+	if (!el || !uiCache || state.ui.activeTab !== 'viewer') return renderUiBody();
+	el.innerHTML = listHtml(uiCache);
+};
+const uiJobTick = () => {
+	if (!state.ui.open) return;
+	if (!state.activeJob?.running) { if (uiJobTimer) clearTimeout(uiJobTimer); uiJobTimer = null; renderUiBody(); return; }
+	if (uiJobTimer) return;
+	uiJobTimer = setTimeout(() => {
+		uiJobTimer = null;
+		const el = getDoc()?.getElementById(UI_ROOT_ID)?.querySelector?.('.ar-st');
+		if (el && uiCache && state.ui.activeTab === 'viewer' && state.activeJob?.running) el.innerHTML = statusHtml(uiCache);
+	}, 250);
+};
+const applyCfgPatch = patch => (uiSaveChain = uiSaveChain.then(async () => {
+	const scope = await resolveCurrentChatScope(false), chat = state.ui.scope === 'chat';
+	const prev = chat ? { ...(await loadChatOverride(scope.chatKey)) } : Object.fromEntries(Object.keys(patch).map(k => [k, state.cfg[k]]));
+	if (chat) await saveChatCfg(scope.chatKey, patch); else await saveCfg(patch);
+	state.ui.undo = { chat, chatKey: scope.chatKey, prev };
+	showToast(chat ? '이 채팅에 저장했어요' : '저장했어요', 'ok', 'undo');
+}).catch(err => showToast(`저장하지 못했어요: ${err.message}`, 'err')));
 const renderUiBody = async () => {
 	const doc = getDoc(), root = doc?.getElementById(UI_ROOT_ID), bodyEl = root?.querySelector('.ll-body');
 	if (!bodyEl) return;
+	const seq = ++uiSeq;
+	if (state.ui.activeTab !== 'settings') state.ui.activeTab = 'viewer';
 	const scope = await resolveCurrentChatScope(true);
 	const effCfg = await getEffectiveCfg(scope.chatKey);
 	const chatOv = await loadChatOverride(scope.chatKey);
 	const store = await loadChatStore(scope.chatKey);
 	await syncLiveChat(store, scope.chat, scope.label, effCfg, scope);
-	const activeSet = new Set([...store.manifest.inheritedIds, ...store.manifest.activeChain]);
-	const allRecords = [...store.recordsById.values()], activeRecords = getActiveRecords(store), activeEps = getActiveEpisodes(store);
-	const syncSnap = computeSyncStatusSnapshot(store, effCfg);
-	const missingCount = activeRecords.filter(r => r.packet?.source === 'none' || r.packet?.partial).length;
-	const curProfile = embeddingProfileKey(effCfg);
-	const vecCount = curProfile ? activeRecords.filter(r => store.vectorsById.get(r.id)?.profileKey === curProfile).length : 0;
-	const estKb = Math.round((JSON.stringify(allRecords).length + JSON.stringify([...store.episodesById.values()]).length + JSON.stringify([...store.vectorsById.values()]).length) / 1024);
-	root.querySelectorAll('.atb').forEach(btn => btn.classList.toggle('on', btn.dataset.tab === state.ui.activeTab));
-	const ab = (t, c = '') => `<span class="ab${c ? ' ' + c : ''}">${escHtml(t)}</span>`;
-	const chk = (id, on, lbl) => `<label><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${lbl}</label>`;
-	const num = (id, v, lbl, w = 60) => `<label>${lbl} <input id="${id}" type="number" value="${v}" style="width:${w}px"></label>`;
-	const b = (act, lbl, cls = '', ex = '') => `<button${cls ? ` class="${cls}"` : ''} data-act="${act}"${ex}>${lbl}</button>`;
+	const activeRecords = getActiveRecords(store), activeEps = getActiveEpisodes(store);
+	const snap = computeSyncStatusSnapshot(store, effCfg);
+	const scores = state.stats.lastRecall?.chatKey === scope.chatKey ? (state.stats.lastRecall?.scoresById || {}) : {};
+	const v = { cfg: effCfg, snap, recs: activeRecords, eps: activeEps, scores, clock: store.manifest.storyClock?.display || '' };
+	let html = '';
 	if (state.ui.activeTab === 'viewer') {
-		const q = state.ui.searchQuery.trim().toLowerCase();
-		const scoreMap = state.stats.lastRecall?.chatKey === scope.chatKey ? (state.stats.lastRecall?.scoresById || {}) : {};
-		let rowsHtml = '';
-		const renderAxes = p => ['E', 'W', 'N', 'P'].map(ax => (p.axes?.[ax] || []).map(it => `<div>${ab(ax)}<b>${escHtml(it.key)}</b> | ${escHtml(it.text)}</div>`).join('')).join('');
-		if (state.ui.filterMode === 'episodes') {
-			rowsHtml = [...activeEps].reverse().filter(ep => !q || `${ep.packet?.s || ''}\n${ep.packet?.loc || ''}\n${ep.timeRange || ''}`.toLowerCase().includes(q)).map(ep => {
-				const p = ep.packet || emptyPacket('llm'), exp = state.ui.expandedId === ep.id, eid = escHtml(ep.id);
-				const badge = `${ep.origin === 'inherited' ? '인계' : '활성'} · EP${ep.seq} · T${ep.startTurnIdx + 1}~T${ep.endTurnIdx + 1}${ep.timeRange ? ` · ${ep.timeRange}` : ''}`;
-				return `<div class="ac"><div class="ar sb"><div>${b('toggle-ep-fav', ep.favorite ? '★' : '☆', '', ` data-id="${eid}"`)}${ab(badge, 'hit')}<b>${escHtml(p.s || '(요약 없음)')}</b></div><div>${b('toggle', exp ? '접기' : '상세', '', ` data-id="${eid}"`)}${b('resum-one', '재요약', '', ` data-id="${eid}"`)}${b('del-ep', '삭제', 'warn', ` data-id="${eid}"`)}</div></div>${exp ? `<div class="ak"><div>${ab('LOC')}${escHtml(p.loc || '-')} ${ab('CAST')}${escHtml((p.cast || []).join(', ') || '-')} ${p.resolved?.length ? ab('RESOLVED') + escHtml(p.resolved.join(', ')) : ''}</div><div style="margin:6px 0">${renderAxes(p) || '<span style="opacity:.7">추출된 축 없음</span>'}</div></div>` : ''}</div>`;
-			}).join('');
-		} else {
-			const filtered = allRecords.filter(r => {
-				const isAct = activeSet.has(r.id), fm = state.ui.filterMode;
-				if (fm === 'active' && !isAct) return false;
-				if (fm === 'fav' && (!isAct || !r.favorite)) return false;
-				if (fm === 'missing' && (!isAct || (r.packet?.source !== 'none' && !r.packet?.partial))) return false;
-				if (fm === 'inherited' && r.origin !== 'inherited') return false;
-				if (fm === 'dormant' && isAct) return false;
-				if (q && !`${r.cleanU}\n${r.cleanA}\n${r.packet?.s || ''}\n${r.packet?.loc || ''}\n${r.computedTime?.display || ''}`.toLowerCase().includes(q)) return false;
-				return true;
-			}).sort((a, b2) => (a.turnIdx - b2.turnIdx) || ((a.updatedAt || 0) - (b2.updatedAt || 0)));
-			rowsHtml = filtered.slice(-80).reverse().map(r => {
-				const isAct = activeSet.has(r.id), p = r.packet || emptyPacket('none'), expanded = state.ui.expandedId === r.id, sc = scoreMap[r.id];
-				const tLabel = r.computedTime?.display || p.time || '', eid = escHtml(r.id);
-				const badge = `${isAct ? '활성' : '비활성'} · ${r.origin === 'inherited' ? '인계' : `T${r.turnIdx + 1}`}${tLabel ? ` · ${tLabel}` : ''} · ${p.source}${p.partial ? '(부분)' : ''}`;
-				return `<div class="ac"><div class="ar sb"><div>${b('toggle-fav', r.favorite ? '★' : '☆', '', ` data-id="${eid}"`)}${ab(badge)}${sc?.selected ? ab(`주입 (${sc.score})`, 'hit') : ''}<b>${escHtml(p.s || r.cleanU.slice(0, 60) || '(요약 없음)')}</b></div><div>${b('toggle', expanded ? '접기' : '상세', '', ` data-id="${eid}"`)}${b('reanalyze-one', '재분석', '', ` data-id="${eid}"`)}${b('del-one', '삭제', 'warn', ` data-id="${eid}"`)}</div></div>${expanded ? `<div class="ak"><div>${ab('LOC')}${escHtml(p.loc || '-')} ${ab('TIME')}${escHtml(tLabel || '-')} ${ab('CAST')}${escHtml((p.cast || []).join(', ') || '-')}</div><div style="margin:6px 0">${renderAxes(p) || '<span style="opacity:.7">추출된 축 없음</span>'}</div><pre>U: ${escHtml(r.cleanU)}\n\nA: ${escHtml(r.cleanA)}</pre></div>` : ''}</div>`;
-			}).join('');
-		}
-		const lr = state.stats.lastRecall, job = state.activeJob;
-		const syncLabel = syncSnap.pausedUntil > Date.now() ? '일시정지' : ((!syncSnap.missingL0 && !syncSnap.pendingResum && !syncSnap.missingVec) ? '최신 ✓' : `대기 L0:${syncSnap.missingL0}·L1:${syncSnap.pendingResum}·V:${syncSnap.missingVec}`);
-		const filterBtns = ['active:활성', 'episodes:에피소드', 'fav:★고정', 'missing:누락', 'inherited:인계', 'dormant:비활성'].map(pair => {
-			const [k, lbl] = pair.split(':');
-			return b('filter', lbl, state.ui.filterMode === k ? 'pri' : '', ` data-val="${k}"`);
-		}).join('');
-		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab(scope.label)}${ab('시각:' + (store.manifest.storyClock?.display || '-'))}${ab('활성:' + activeRecords.length)}${ab('에피소드:' + activeEps.length)}${ab('누락:' + missingCount)}${ab('비활성:' + store.manifest.dormantCount)}${ab('벡터:' + vecCount)}${ab('컷:' + (store.manifest.cutter?.omittedCount || 0))}${ab(syncLabel, syncLabel === '최신 ✓' ? 'hit' : '')}${ab(estKb + 'KB')}</div><div class="ar">${b('job', '전체 최신화', 'pri', ' data-kind="sync_all"')}${b('job', '콜드스타트', '', ' data-kind="cold_start"')}${b('job', `누락복구(${missingCount})`, '', ' data-kind="recover_missing"')}${b('job', '에피소드 재요약', '', ' data-kind="resummarize"')}${b('job', '최근5턴 재분석', '', ' data-kind="reanalyze-recent"')}${b('job', '전체 재분석', '', ' data-kind="reanalyze-all"')}${b('prune-dormant', `분기정리(${store.manifest.dormantCount})`, 'warn')}${b('clear-emb-cache', '벡터캐시 비우기')}</div><div class="ar">${b('export-file', 'JSON 백업', 'pri')}${b('pick-file-migrate', '파일 이사 (inherited)')}${b('pick-file-restore', '파일 복원 (restore)')}<input type="file" id="ll-import-file" accept=".json" style="display:none"></div>${job ? `<div class="ar">${ab(job.kind)}<span>${job.running ? '진행' : '완료'}: ${job.done}/${job.total} (실패 ${job.failed})</span>${job.lastError ? `<span style="color:#ff8b94">${escHtml(job.lastError)}</span>` : ''}${job.running ? b('cancel-job', '중단', 'warn') : ''}</div>` : ''}<details><summary>리콜·게이트 진단 (${lr ? `${lr.mode} · ${lr.totalChars}/${lr.budgetChars}자 · 정리 ${lr.strippedArtifacts || 0}` : '대기'})</summary><div class="ar" style="margin-top:6px">${ab('처리:' + state.stats.handledModelRequests)}${ab('무시:' + JSON.stringify(state.stats.ignoredRequests))}${lr ? ab(lr.inputSource) + ab(lr.latencyMs + 'ms') + ab(`아크${lr.episodeCount || 0}·축${lr.axisCount}·원문${lr.rawCount}`) : ''}</div>${lr ? `<pre>${escHtml(lr.block || '(없음)')}</pre>` : ''}</details><div class="ar" style="margin-top:8px">${filterBtns}<input id="ll-search" placeholder="검색..." value="${escHtml(state.ui.searchQuery)}" style="flex:1;min-width:160px"></div></div>${rowsHtml || '<div class="ac">표시할 기억이 없습니다.</div>'}`;
-	} else if (state.ui.activeTab === 'regex') {
-		const reg = await collectRegexEntries(scope, store, effCfg), offSet = new Set(store.manifest.regexOff || []);
-		const grp = (title, src, list) => !list.length ? '' : `<div class="ac"><b>${escHtml(title)} (${list.length})</b>` + list.map(e => `<label class="ak"><input type="checkbox" data-rx="${escHtml(regexKey(src, e))}" ${!offSet.has(regexKey(src, e)) ? 'checked' : ''}> <b>${escHtml(e.comment || '(무제)')}</b> <code>${escHtml(e.in.slice(0, 60))}</code></label>`).join('') + '</div>';
-		bodyEl.innerHTML = `<div class="ac"><div class="ar">${chk('rx-useChar', effCfg.useCharRegex, '캐릭터 정규식')}${chk('rx-useMod', effCfg.useModuleRegex, '모듈 정규식')}${b('refresh-mod-rx', '모듈 새로고침')}</div><div class="ar">${b('pick-chat-rx', '정규식 JSON 업로드')}${reg.chatUpload ? b('clear-chat-rx', '초기화', 'warn') : ''}<input type="file" id="ll-rx-file" accept=".json" style="display:none"></div></div>${grp(reg.chatUpload ? '채팅방 정규식' : '캐릭터 editprocess', reg.charSrc, reg.charList)}${grp('모듈 editprocess', 'module', reg.modList)}${!reg.charList.length && !reg.modList.length ? '<div class="ac">적용된 editprocess 정규식이 없습니다.</div>' : ''}`;
-	} else if (state.ui.activeTab === 'settings') {
+		const fm = state.ui.filterMode;
+		html = `<div class="ar-st">${statusHtml(v)}</div><div class="row"><input id="ll-search" placeholder="기억 검색" value="${escHtml(state.ui.searchQuery)}"><div class="tb">${ub('filter', '턴', fm !== 'episodes' ? 'on' : '', ' data-val="active"')}${ub('filter', '에피소드', fm === 'episodes' ? 'on' : '', ' data-val="episodes"')}</div>${ub('fav-only', '★', state.ui.favOnly ? 'pri' : '', ' title="고정한 기억만 보기" aria-label="고정한 기억만 보기"')}</div>${fm === 'missing' ? `<div class="row">${utg('기억되지 않은 턴만 보는 중', 'wn')}${ub('filter', '모두 보기', 'ln', ' data-val="active"')}</div>` : ''}<div class="ar-list">${listHtml(v)}</div>`;
+	} else {
 		const isChatScope = state.ui.scope === 'chat', c = isChatScope ? effCfg : state.cfg, ovCount = Object.keys(chatOv).length;
+		const fld = k => cfgFieldHtml(k, c);
+		const sec = (k, title, inner) => `<details class="sg"${state.ui.secs[k] ? ' open' : ''}><summary data-act="sec" data-sec="${k}">${title}</summary>${inner}</details>`;
+		const scopeHtml = isChatScope
+			? `<div class="cd st wn"><b>이 채팅 전용 설정을 바꾸는 중이에요</b><div class="mu">${ovCount ? `공통 설정과 다른 항목 ${ovCount}개` : '아직 공통 설정과 같아요'}</div><div class="btns">${ub('set-scope', '공통 설정으로', '', ' data-val="global"')}${ovCount ? ub('clear-chat-cfg', '이 채팅 설정 지우기', 'dg') : ''}</div></div>`
+			: `<div class="row mu"><span>모든 채팅 공통 설정 · 바꾸면 바로 저장돼요</span>${ub('set-scope', `이 채팅만 따로 설정${ovCount ? ` (${ovCount})` : ''}`, 'ln', ' data-val="chat"')}</div>`;
+		const preset = `<div class="f"><div>기억 분량<div class="mu">대화에 넣는 기억의 양이에요</div></div><div class="tb">${BUDGET_PRESETS.map(([l, bc, mx], i) => ub('preset', l, c.totalBudgetChars === bc && c.maxItemsPerAxis === mx ? 'on' : '', ` data-val="${i}"`)).join('')}</div></div>`;
+		const vecMissing = snap.missingVec;
+		const embed = c.embeddingEnabled ? `${fld('embeddingProvider')}${fld('embeddingUrl')}${fld('embeddingModel')}${fld('embeddingKey')}${fld('embeddingDims')}<div class="btns">${ub('test-embed', '연결 테스트')}${ub('job', `벡터 채우기${vecMissing ? ` (${vecMissing})` : ''}`, '', ' data-kind="backfill_embeddings"')}</div>` : '';
+		const basic = `<div class="sg">${fld('enabled')}${fld('autoSyncEnabled')}${preset}${fld('contextCutterEnabled')}${fld('embeddingEnabled')}${embed}</div>`;
+		// 원문 읽기 규칙: RisuAI 정규식 + LIBRA 원문 분석 규칙
+		const reg = await collectRegexEntries(scope, store, effCfg), offSet = new Set(store.manifest.regexOff || []);
+		const grp = (title, src, list) => !list.length ? '' : `<details><summary>${escHtml(title)} · 켜짐 ${list.filter(e => !offSet.has(regexKey(src, e))).length}/${list.length}</summary>${list.map(e => `<label class="f"><div><b>${escHtml(e.comment || '(이름 없음)')}</b><div class="mu"><code>${escHtml(e.in.slice(0, 60))}</code></div></div><input type="checkbox" class="sw" data-rx="${escHtml(regexKey(src, e))}"${!offSet.has(regexKey(src, e)) ? ' checked' : ''}></label>`).join('')}</details>`;
+		const sw = (id, on, lbl) => `<label class="f"><div>${lbl}</div><input type="checkbox" class="sw" id="${id}"${on ? ' checked' : ''}></label>`;
 		const scopeKey = isChatScope ? `chat:${scope.chatKey}` : 'global';
-		const effRules = resolveEffectiveSourceRules(c);
 		if (!state.ui.srDraft || state.ui.srDraft.scopeKey !== scopeKey) {
-			const rows = [];
+			const effRules = resolveEffectiveSourceRules(c), rows = [];
 			for (const act of ['ignoredTags', 'unwrapTags', 'sourceTags']) {
 				for (const e of effRules[act]) rows.push(typeof e === 'object' ? { custom: true, value: '', open: e.open, close: e.close, action: act, control: null } : { custom: false, value: e, open: '', close: '', action: act, control: null });
 			}
@@ -2776,16 +2898,37 @@ const renderUiBody = async () => {
 			rows.push({ custom: false, value: '', open: '', close: '', action: 'ignoredTags', control: null });
 			state.ui.srDraft = { scopeKey, rows };
 		}
-		const opts = (arr, cur) => arr.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l || v}</option>`).join('');
 		const actOpts = [['ignoredTags', '내용 전체 제외'], ['unwrapTags', '태그만 제거'], ['sourceTags', '이 안만 분석']];
-		const srRowsHtml = state.ui.srDraft.rows.map((r, i) => `<div class="ar" style="border-bottom:1px solid #20283a;padding-bottom:6px">${r.custom ? `<input data-sr-open="${i}" placeholder="시작 표식" value="${escHtml(r.open)}" style="width:130px"><input data-sr-close="${i}" placeholder="끝 표식 (비우면 단일)" value="${escHtml(r.close)}" style="width:130px">` : `<input data-sr-val="${i}" placeholder="예: decoration 또는 <decoration>예시</decoration>" value="${escHtml(r.value)}" style="flex:1;min-width:190px">`}<label><input type="checkbox" data-sr-custom="${i}" ${r.custom ? 'checked' : ''}> 시작·끝 표식</label><select data-sr-act="${i}">${opts(actOpts, r.action)}</select>${r.control ? ab(SOURCE_CONTROL_FORMS[r.control]?.label || r.control) : ''}${b('sr-del', '삭제', 'warn', ` data-idx="${i}"`)}</div>`).join('');
-		const pv = state.ui.srPreview, sc = state.ui.srScan;
-		const pvHtml = pv ? `<div class="ak">${ab(pv.label || '미리보기')}${pv.warnings?.length ? `<span style="color:#ff8b94">${escHtml(pv.warnings.join(' '))}</span>` : ''}<pre>${escHtml(pv.text || '(분석할 내용 없음)')}</pre></div>` : '';
-		const scHtml = Array.isArray(sc) ? `<div class="ak">${sc.length ? sc.map(it => `<div class="ar" style="margin:3px 0">${ab(it.name)}${it.hint ? ab(it.hint) : ''}<span>${it.messages}건(${it.count}회)</span>${it.action ? ab(actOpts.find(x => x[0] === it.action)?.[1] || it.action, 'hit') : b('sr-quick', '+제외', '', ` data-name="${escHtml(it.name)}"`)}<code style="opacity:.8">${escHtml(it.example)}</code></div>`).join('') : '<span>발견된 태그·표식이 없습니다.</span>'}</div>` : '';
-		const srHelp = `<details><summary>규칙 사용 방법</summary><div class="ak">태그 이름(예: original), 여는 태그 또는 XML 예시를 입력하세요. 표준 태그는 닫는 태그를 자동 탐색합니다. [START]…[END]처럼 태그가 아닌 표식은 ‘시작·끝 표식’을 켜고 시작·끝 표식을 입력하세요. 적용 순서는 ‘이 안만 분석 → 내용 전체 제외 → 태그만 제거’이며 불완전·중복 선택 시 전체 본문을 유지합니다.</div></details>`;
-		const srHtml = `<div class="ak"><b>원문 분석 규칙 (LIBRA)</b> <small style="opacity:.75">${escHtml(state.ui.srStatus || '기존 기억은 유지되며 필요한 턴만 재분석하세요.')}</small></div>${srRowsHtml}<div class="ar">${b('sr-add', '+ 규칙 추가')}${b('sr-apply', '규칙 적용', 'pri')}${b('sr-preview', '현재 채팅 미리보기')}${b('sr-scan', '채팅에서 태그 찾기')}${b('sr-reset', '기본값 복원')}</div>${pvHtml}${scHtml}${srHelp}`;
-		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab('범위')}${b('set-scope', '전역', !isChatScope ? 'pri' : '', ' data-val="global"')}${b('set-scope', `현재 채팅 (${ovCount})`, isChatScope ? 'pri' : '', ' data-val="chat"')}${isChatScope && ovCount ? b('clear-chat-cfg', '채팅 설정 초기화', 'warn') : ''}</div><div class="ar">${chk('cfg-enabled', c.enabled, '활성화')}${chk('cfg-cleanContextPackets', c.cleanContextPackets !== false, '패킷 정리')}</div><div class="ar"><label>방식 <select id="cfg-packetMode">${opts([['inline', 'inline (본 응답)'], ['llm', 'llm (runLLMModel)']], c.packetMode)}</select></label><label>언어 <select id="cfg-packetLang">${opts(['source', 'ko', 'en', 'ja', 'zh'].map(x => [x, x]), c.packetLang)}</select></label></div><div class="ar"><label>LLM mode <select id="cfg-llmMode">${opts(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x]), c.llmMode)}</select></label>${c.llmMode === 'custom' ? `<input id="cfg-llmCustomMode" placeholder="custom mode" value="${escHtml(c.llmCustomMode)}" style="width:120px">` : ''}<label>기준일 <input id="cfg-storyAnchorDate" placeholder="YYYY-MM-DD" value="${escHtml(c.storyAnchorDate)}" style="width:120px"></label></div><details><summary>고급 LLM (staticModel / allowPlugins)</summary><div class="ar" style="margin-top:6px"><input id="cfg-llmStaticModel" placeholder="staticModel" value="${escHtml(c.llmStaticModel)}" style="width:170px">${chk('cfg-llmAllowPlugins', c.llmAllowPlugins, 'allowPlugins')}</div></details><details><summary>레거시 옵션</summary><div class="ar" style="margin-top:6px">${chk('cfg-cleanLegacyHayakuPackets', Boolean(c.cleanLegacyHayakuPackets), 'HAYAKU 패킷 컨텍스트 정리')}</div></details><hr><div class="ar">${chk('cfg-autoSyncEnabled', c.autoSyncEnabled, '자동 최신화')}${num('cfg-autoSyncMaxTurns', c.autoSyncMaxTurns, '턴당 상한', 50)}${chk('cfg-resumEnabled', c.resumEnabled, '에피소드 재요약')}${num('cfg-resumIntervalTurns', c.resumIntervalTurns, '묶음 턴', 55)}${num('cfg-resumMaxRecall', c.resumMaxRecall, '최대 주입', 50)}<label>입력 <select id="cfg-resumInputMode">${opts([['packet', '패킷 우선'], ['raw', '원문 직접']], c.resumInputMode)}</select></label></div><hr><div class="ar">${num('cfg-totalBudgetChars', c.totalBudgetChars, '예산(자)', 80)}${num('cfg-maxItemsPerAxis', c.maxItemsPerAxis, '축 상한')}${num('cfg-contextTurns', c.contextTurns, '문맥 턴')}${num('cfg-excludeRecentTurns', c.excludeRecentTurns, '제외 턴')}</div><hr>${srHtml}<hr><div class="ar">${chk('cfg-contextCutterEnabled', c.contextCutterEnabled, 'process 컷')}${num('cfg-contextCutterMaxTokens', c.contextCutterMaxTokens, '임계 토큰', 80)}${num('cfg-contextCutterTrimPercent', c.contextCutterTrimPercent, '비율%', 55)}${num('cfg-contextCutterPreserveMessages', c.contextCutterPreserveMessages, '보호 수', 55)}${chk('cfg-contextCutterOnlyMemorized', c.contextCutterOnlyMemorized, '기억된 턴만')}</div><hr><div class="ar">${chk('cfg-embeddingEnabled', c.embeddingEnabled, '임베딩')}<label>제공자 <select id="cfg-embeddingProvider">${opts([['openai', 'OpenAI'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Ctx']], c.embeddingProvider)}</select></label>${b('test-embed', '연결 테스트')}</div><div class="ar"><input id="cfg-embeddingUrl" placeholder="Embedding URL" value="${escHtml(c.embeddingUrl)}" style="flex:2;min-width:220px"><input id="cfg-embeddingModel" placeholder="Model" value="${escHtml(c.embeddingModel)}" style="flex:1;min-width:130px">${num('cfg-embeddingDims', c.embeddingDims, 'Dims', 70)}</div><div class="ar"><input id="cfg-embeddingKey" type="password" placeholder="API Key" value="${escHtml(c.embeddingKey)}" style="flex:1">${b('save-cfg', '저장', 'pri')}</div></div>`;
+		const opts = (arr, cur) => arr.map(([x, l]) => `<option value="${x}"${cur === x ? ' selected' : ''}>${l}</option>`).join('');
+		const srRows = state.ui.srDraft.rows.map((r, i) => `<div class="sr">${r.custom ? `<input data-sr-open="${i}" placeholder="시작 표식" value="${escHtml(r.open)}"><input data-sr-close="${i}" placeholder="끝 표식 (비우면 단일)" value="${escHtml(r.close)}">` : `<input data-sr-val="${i}" placeholder="태그 이름 또는 <tag>예시</tag>" value="${escHtml(r.value)}">`}<select data-sr-act="${i}">${opts(actOpts, r.action)}</select><label class="mu"><input type="checkbox" data-sr-custom="${i}"${r.custom ? ' checked' : ''}> 시작·끝 표식</label>${r.control ? utg(SOURCE_CONTROL_FORMS[r.control]?.label || r.control) : ''}${ub('sr-del', '삭제', 'dg', ` data-idx="${i}"`)}</div>`).join('');
+		const pv = state.ui.srPreview, scn = state.ui.srScan;
+		const pvHtml = pv ? `<div>${utg(pv.label || '미리보기')}${pv.warnings?.length ? ` <span class="mu" style="color:var(--dg)">${escHtml(pv.warnings.join(' '))}</span>` : ''}<pre>${escHtml(pv.text || '(분석할 내용 없음)')}</pre></div>` : '';
+		const scHtml = Array.isArray(scn) ? `<div>${scn.length ? scn.map(it => `<div class="sr">${utg(it.name)}${it.hint ? utg(it.hint) : ''}<span class="mu">${it.messages}개 메시지 · ${it.count}회</span>${it.action ? utg(actOpts.find(x => x[0] === it.action)?.[1] || it.action, 'ok') : ub('sr-quick', '+ 제외', '', ` data-name="${escHtml(it.name)}"`)}<code class="mu">${escHtml(it.example)}</code></div>`).join('') : '<div class="mu">찾은 태그나 표식이 없어요.</div>'}</div>` : '';
+		const rules = `<h4>RisuAI 정규식 · 이 채팅에 적용</h4>${sw('rx-useChar', effCfg.useCharRegex, '캐릭터 정규식 사용')}${sw('rx-useMod', effCfg.useModuleRegex, '모듈 정규식 사용')}<div class="btns">${ub('refresh-mod-rx', '모듈 정규식 새로고침')}${ub('pick-chat-rx', '정규식 JSON 올리기')}${reg.chatUpload ? ub('clear-chat-rx', '올린 정규식 지우기', 'dg') : ''}<input type="file" id="ll-rx-file" accept=".json" hidden></div>${grp(reg.chatUpload ? '올린 정규식' : '캐릭터 editprocess', reg.charSrc, reg.charList)}${grp('모듈 editprocess', 'module', reg.modList)}${!reg.charList.length && !reg.modList.length ? '<div class="mu">적용된 editprocess 정규식이 없어요.</div>' : ''}` +
+			`<h4>원문 분석 규칙</h4><div class="mu">${escHtml(state.ui.srStatus || '기억할 때 원문에서 빼거나 남길 부분을 정해요. 기존 기억은 그대로예요.')}</div>${srRows}<div class="btns">${ub('sr-apply', '규칙 적용', 'pri')}${ub('sr-add', '+ 규칙 추가')}${ub('sr-preview', '현재 채팅 미리보기')}${ub('sr-scan', '채팅에서 태그 찾기')}${ub('sr-reset', '기본값 복원', 'dg')}</div>${pvHtml}${scHtml}<details><summary>규칙 사용 방법</summary><div class="mu">태그 이름(예: original), 여는 태그 또는 XML 예시를 입력하세요. 표준 태그는 닫는 태그를 자동으로 찾아요. [START]…[END]처럼 태그가 아닌 표식은 ‘시작·끝 표식’을 켜고 입력하세요. 적용 순서는 ‘이 안만 분석 → 내용 전체 제외 → 태그만 제거’이고, 표식이 불완전하거나 겹치면 본문 전체를 유지해요.</div></details>`;
+		const allRecs = [...store.recordsById.values()], curProfile = embeddingProfileKey(effCfg);
+		const vecCount = curProfile ? activeRecords.filter(r => store.vectorsById.get(r.id)?.profileKey === curProfile).length : 0;
+		const estKb = Math.round((JSON.stringify(allRecs).length + JSON.stringify([...store.episodesById.values()]).length + JSON.stringify([...store.vectorsById.values()]).length) / 1024);
+		const dormant = store.manifest.dormantCount || 0;
+		const data = `<div class="mu">저장 용량 약 ${estKb}KB · 벡터 ${vecCount}개 · 요청에서 줄인 턴 ${store.manifest.cutter?.omittedCount || 0}개</div>` +
+			`<h4>백업</h4><div class="btns">${ub('export-file', 'JSON으로 백업', 'pri')}${ub('pick-file-migrate', '백업에서 이어받기')}${ub('pick-file-restore', '백업으로 되돌리기', 'dg')}<input type="file" id="ll-import-file" accept=".json" hidden></div><div class="mu">이어받기는 백업한 기억을 이 채팅 앞부분에 붙여요. 되돌리기는 이 채팅의 기억을 백업 내용으로 바꿔요.</div>` +
+			`<h4>다시 만들기</h4><div class="btns">${ub('job', '최근 5턴 다시 분석', '', ' data-kind="reanalyze-recent"')}${ub('job', '전체 다시 분석', 'dg', ' data-kind="reanalyze-all"')}${ub('job', '남은 턴 에피소드로 묶기', '', ' data-kind="resummarize"')}</div>` +
+			`<h4>정리</h4><div class="btns">${ub('prune-dormant', `갈라진 기록 정리 (${dormant})`, 'dg')}${ub('clear-emb-cache', '저장된 벡터 지우기', 'dg')}</div><div class="mu">갈라진 기록은 리롤이나 되돌리기로 버려진 턴이에요.</div>`;
+		const lr = state.stats.lastRecall;
+		const diag = `<details><summary>리콜·게이트 진단 (${lr ? `${escHtml(lr.mode)} · ${lr.totalChars}/${lr.budgetChars}자 · 정리 ${lr.strippedArtifacts || 0}` : '대기'})</summary><div class="btns">${utg(`처리 ${state.stats.handledModelRequests}`)}${utg(`무시 ${JSON.stringify(state.stats.ignoredRequests)}`)}${utg(`대기 L0 ${snap.missingL0} · L1 ${snap.pendingResum} · V ${snap.missingVec}`)}${lr ? utg(lr.inputSource) + utg(`${lr.latencyMs}ms`) + utg(`에피소드 ${lr.episodeCount || 0} · 항목 ${lr.axisCount} · 원문 ${lr.rawCount}`) : ''}</div>${lr ? `<pre>${escHtml(lr.block || '(없음)')}</pre>` : ''}</details>`;
+		const adv = `<h4>기억 분량 세부</h4>${['totalBudgetChars', 'maxItemsPerAxis', 'contextTurns', 'excludeRecentTurns', 'maxExcerptChars'].map(fld).join('')}` +
+			`<h4>자동 기억과 에피소드</h4>${['autoSyncMaxTurns', 'resumEnabled', 'resumIntervalTurns', 'resumMaxRecall', 'resumInputMode'].map(fld).join('')}` +
+			`<h4>긴 채팅 줄이기</h4>${['contextCutterMaxTokens', 'contextCutterTrimPercent', 'contextCutterPreserveMessages', 'contextCutterOnlyMemorized'].map(fld).join('')}` +
+			`<h4>분석 방식</h4>${['packetMode', 'packetLang', 'llmMode', ...(c.llmMode === 'custom' ? ['llmCustomMode'] : []), 'llmStaticModel', 'llmAllowPlugins', 'llmTimeoutMs', 'embeddingTimeoutMs', 'cleanContextPackets'].map(fld).join('')}` +
+			`<h4>이야기 시계${v.clock ? ` · 지금 ${escHtml(v.clock)}` : ''}</h4>${fld('storyAnchorDate')}<h4>레거시 옵션</h4>${fld('cleanLegacyHayakuPackets')}<h4>진단</h4>${diag}`;
+		html = `${scopeHtml}${basic}${sec('rules', '원문 읽기 규칙', rules)}${sec('data', '데이터 · 백업과 정리', data)}${sec('adv', '고급', adv)}`;
 	}
+	if (seq !== uiSeq) return;
+	uiCache = v;
+	root.querySelectorAll('.atb').forEach(btn => btn.classList.toggle('on', btn.dataset.tab === state.ui.activeTab));
+	const chatEl = root.querySelector('.ar-chat');
+	if (chatEl) chatEl.textContent = scope.label || '';
+	bodyEl.innerHTML = html;
 };
 const draftToSourceRules = rows => {
 	const draft = { version: 1, ignoredTags: [], unwrapTags: [], sourceTags: [], controls: [] };
@@ -2801,40 +2944,81 @@ const draftToSourceRules = rows => {
 	}
 	return normalizeSourceRules(draft);
 };
+const startUiJob = (kind, opts = {}) => {
+	state.ui.activeTab = 'viewer';
+	runMaintenanceJob(kind, opts).catch(err => showToast(`작업하지 못했어요: ${err.message}`, 'err'));
+	return renderUiBody();
+};
 const handleUiClick = async e => {
-	const btn = e.target?.closest?.('button[data-act]');
+	const btn = e.target?.closest?.('[data-act]');
 	if (!btn) return;
 	const act = btn.dataset.act, root = getDoc()?.getElementById(UI_ROOT_ID);
 	const $ = id => root?.querySelector(`#${id}`);
+	if (DANGER_ACTS.has(act) || btn.dataset.kind === 'reanalyze-all') {
+		const key = `${act}|${btn.dataset.id || btn.dataset.kind || ''}`, armed = state.ui.armed;
+		if (!armed || armed.key !== key || armed.until < Date.now()) {
+			const label = btn.textContent;
+			state.ui.armed = { key, until: Date.now() + 3000 };
+			btn.textContent = '한 번 더 누르면 실행'; btn.classList.add('armed');
+			setTimeout(() => { if (state.ui.armed?.key === key) state.ui.armed = null; btn.textContent = label; btn.classList.remove('armed'); }, 3000);
+			return;
+		}
+		state.ui.armed = null;
+	}
 	if (act === 'close') return closeUI();
+	if (act === 'sec') { state.ui.secs[btn.dataset.sec] = !btn.parentElement?.open; return; }
 	if (act === 'cancel-job') return cancelCurrentJob();
-	if (act === 'pick-chat-rx') return $('#ll-rx-file')?.click?.();
+	if (act === 'pick-chat-rx') return $('ll-rx-file')?.click?.();
 	if (act === 'pick-file-migrate' || act === 'pick-file-restore') {
 		state.ui.pendingFileMode = act === 'pick-file-migrate' ? 'migrate' : 'restore';
-		return $('#ll-import-file')?.click?.();
+		return $('ll-import-file')?.click?.();
 	}
-	if (act === 'reanalyze-one') { runMaintenanceJob('reanalyze', { targetId: btn.dataset.id }).catch(err => showToast(`재분석 오류: ${err.message}`, 'err')); return; }
-	if (act === 'resum-one') { runMaintenanceJob('resummarize', { episodeId: btn.dataset.id }).catch(err => showToast(`재요약 오류: ${err.message}`, 'err')); return; }
+	if (act === 'reanalyze-one') return startUiJob('reanalyze', { targetId: btn.dataset.id });
+	if (act === 'resum-one') return startUiJob('resummarize', { episodeId: btn.dataset.id });
 	if (act === 'job') {
 		const k = btn.dataset.kind;
-		(k === 'reanalyze-recent' ? runMaintenanceJob('reanalyze', { recentCount: 5 }) : runMaintenanceJob(k === 'reanalyze-all' ? 'reanalyze' : k, {}))
-			.catch(err => showToast(`작업 오류: ${err.message}`, 'err'));
-		return;
+		return k === 'reanalyze-recent' ? startUiJob('reanalyze', { recentCount: 5 }) : startUiJob(k === 'reanalyze-all' ? 'reanalyze' : k);
+	}
+	if (act === 'toggle') { state.ui.expandedId = state.ui.expandedId === btn.dataset.id ? '' : btn.dataset.id; return paintList(); }
+	if (act === 'fav-only') { state.ui.favOnly = !state.ui.favOnly; state.ui.limit = 80; return renderUiBody(); }
+	if (act === 'more') { state.ui.limit = (state.ui.limit || 80) + 80; return paintList(); }
+	if (act === 'preset') { const [, bc, mx] = BUDGET_PRESETS[+btn.dataset.val] || BUDGET_PRESETS[1]; await applyCfgPatch({ totalBudgetChars: bc, maxItemsPerAxis: mx }); return renderUiBody(); }
+	if (act === 'undo') {
+		const u = state.ui.undo; state.ui.undo = null;
+		btn.parentElement?.remove?.();
+		if (!u) return;
+		await uiSaveChain;
+		if (u.chat) { await clearChatCfg(u.chatKey); if (Object.keys(u.prev).length) await saveChatCfg(u.chatKey, u.prev); }
+		else await saveCfg(u.prev);
+		showToast('되돌렸어요'); return renderUiBody();
 	}
 	const scope = await resolveCurrentChatScope(false);
-	if (act === 'tab' || act === 'filter' || act === 'set-scope' || act === 'toggle') {
+	if (act === 'fill') { syncBackoff.delete(scope.chatKey); return startUiJob('sync_all'); }
+	if (act === 'enable') {
+		const ov = await loadChatOverride(scope.chatKey);
+		if ('enabled' in ov) await saveChatCfg(scope.chatKey, { enabled: true }); else await saveCfg({ enabled: true });
+		showToast('ARAYA를 켰어요'); return renderUiBody();
+	}
+	if (act === 'tab' || act === 'filter' || act === 'set-scope') {
 		if (act === 'tab') state.ui.activeTab = btn.dataset.tab;
-		else if (act === 'filter') state.ui.filterMode = btn.dataset.val;
-		else if (act === 'set-scope') { state.ui.scope = btn.dataset.val; state.ui.srDraft = null; state.ui.srPreview = null; state.ui.srScan = null; }
-		else state.ui.expandedId = state.ui.expandedId === btn.dataset.id ? '' : btn.dataset.id;
+		else if (act === 'filter') { state.ui.filterMode = btn.dataset.val; state.ui.expandedId = ''; state.ui.limit = 80; }
+		else { state.ui.scope = btn.dataset.val; state.ui.srDraft = null; state.ui.srPreview = null; state.ui.srScan = null; }
 		return renderUiBody();
 	}
-	if (act === 'clear-chat-cfg') { await clearChatCfg(scope.chatKey); state.ui.srDraft = null; showToast('이 채팅방 설정을 초기화했습니다.'); return renderUiBody(); }
-	if (act === 'refresh-mod-rx') { await loadModuleRegex(scope.chatKey, scope.char, scope.chat, true); showToast('모듈 정규식을 새로고침했습니다.'); return renderUiBody(); }
+	if (act === 'test-embed') {
+		await uiSaveChain;
+		try {
+			const v = await embedText('ARAYA embedding connectivity test', 8000, await getEffectiveCfg(scope.chatKey));
+			showToast(v ? `연결됐어요 (${v.length}차원)` : '임베딩이 꺼져 있거나 설정이 부족해요', v ? 'ok' : 'err');
+		} catch (err) { showToast(`연결하지 못했어요: ${err.message}`, 'err'); }
+		return;
+	}
+	if (act === 'clear-chat-cfg') { await clearChatCfg(scope.chatKey); state.ui.srDraft = null; showToast('이 채팅 설정을 지웠어요. 이제 공통 설정을 따라요.'); return renderUiBody(); }
+	if (act === 'refresh-mod-rx') { await loadModuleRegex(scope.chatKey, scope.char, scope.chat, true); showToast('모듈 정규식을 새로고침했어요'); return renderUiBody(); }
 	if (act === 'export-file') {
 		const data = await exportChatBackup({ includeDormant: false, includeVectors: true });
 		const ok = downloadJsonFile(`araya_backup_${scope.chatKey}.json`, data);
-		showToast(ok ? `JSON 백업 완료 (${data.records.length}턴)` : '다운로드 차단됨', ok ? 'ok' : 'err');
+		showToast(ok ? `백업했어요 (${data.records.length}턴)` : '다운로드가 막혔어요', ok ? 'ok' : 'err');
 		return;
 	}
 	if (act === 'sr-add' && state.ui.srDraft) {
@@ -2904,6 +3088,15 @@ const handleUiClick = async e => {
 		store.recordsById.delete(id); store.vectorsById.delete(id); store.manifestDirty = true;
 		await saveChatStore(store, scope.label); showToast('기억을 삭제했습니다.'); return renderUiBody();
 	}
+	if (act === 'mute-one' || act === 'mute-ep') {
+		const x = (act === 'mute-one' ? store.recordsById : store.episodesById).get(btn.dataset.id);
+		if (!x) return renderUiBody();
+		x.muted = !x.muted;
+		if (act === 'mute-one') markRecordDirty(store, x.id, false); else store.episodesDirty = true;
+		await saveChatStore(store, scope.label);
+		showToast(x.muted ? '기억에서 뺐어요. 다음 답변부터 넣지 않아요.' : '다시 기억해요.');
+		return renderUiBody();
+	}
 	if (act === 'toggle-ep-fav') {
 		const ep = store.episodesById.get(btn.dataset.id);
 		if (ep) { ep.favorite = !ep.favorite; store.episodesDirty = true; await saveChatStore(store, scope.label); }
@@ -2926,49 +3119,6 @@ const handleUiClick = async e => {
 		store.manifest.chatRegex = []; store.manifestDirty = true; await saveChatStore(store, scope.label);
 		showToast('채팅방 정규식을 초기화했습니다.'); return renderUiBody();
 	}
-	if (act === 'save-cfg' || act === 'test-embed') {
-		const qVal = id => $(id)?.value, qChk = id => Boolean($(id)?.checked);
-		const urlVal = qVal('cfg-embeddingUrl'), modelVal = qVal('cfg-embeddingModel');
-		let sr = undefined;
-		if (state.ui.srDraft) {
-			try { sr = draftToSourceRules(state.ui.srDraft.rows); }
-			catch (err) { showToast(`원문 규칙 오류: ${err.message}`, 'err'); return; }
-		}
-		const curCfg = state.ui.scope === 'chat' ? await getEffectiveCfg(scope.chatKey) : state.cfg;
-		const patch = {
-			enabled: qChk('cfg-enabled'), cleanContextPackets: qChk('cfg-cleanContextPackets'),
-			cleanLegacyHayakuPackets: $('cfg-cleanLegacyHayakuPackets') ? qChk('cfg-cleanLegacyHayakuPackets') : Boolean(curCfg.cleanLegacyHayakuPackets),
-			packetMode: qVal('cfg-packetMode'),
-			packetLang: qVal('cfg-packetLang'), llmMode: qVal('cfg-llmMode'),
-			llmCustomMode: qVal('cfg-llmCustomMode') ?? curCfg.llmCustomMode,
-			llmStaticModel: qVal('cfg-llmStaticModel') ?? curCfg.llmStaticModel,
-			llmAllowPlugins: $('cfg-llmAllowPlugins') ? qChk('cfg-llmAllowPlugins') : curCfg.llmAllowPlugins,
-			storyAnchorDate: String(qVal('cfg-storyAnchorDate') || '').trim(),
-			totalBudgetChars: clampInt(qVal('cfg-totalBudgetChars'), 800, 20000, 4500), maxItemsPerAxis: clampInt(qVal('cfg-maxItemsPerAxis'), 1, 12, 3),
-			contextTurns: clampInt(qVal('cfg-contextTurns'), 1, 12, 4), excludeRecentTurns: clampInt(qVal('cfg-excludeRecentTurns'), 0, 20, 4),
-			autoSyncEnabled: qChk('cfg-autoSyncEnabled'), autoSyncMaxTurns: clampInt(qVal('cfg-autoSyncMaxTurns'), 1, 10, 3),
-			resumEnabled: qChk('cfg-resumEnabled'), resumIntervalTurns: clampInt(qVal('cfg-resumIntervalTurns'), 4, 40, 16),
-			resumMaxRecall: clampInt(qVal('cfg-resumMaxRecall'), 1, 6, 2), resumInputMode: qVal('cfg-resumInputMode') === 'raw' ? 'raw' : 'packet',
-			...(sr ? { sourceRules: sr, filterTags: sr.ignoredTags.filter(x => typeof x === 'string').join(', ') } : {}),
-			contextCutterEnabled: qChk('cfg-contextCutterEnabled'),
-			contextCutterMaxTokens: clampInt(qVal('cfg-contextCutterMaxTokens'), 4000, 200000, 40000),
-			contextCutterTrimPercent: clampInt(qVal('cfg-contextCutterTrimPercent'), 5, 80, 30),
-			contextCutterPreserveMessages: clampInt(qVal('cfg-contextCutterPreserveMessages'), 2, 50, 6),
-			contextCutterOnlyMemorized: qChk('cfg-contextCutterOnlyMemorized'), embeddingEnabled: qChk('cfg-embeddingEnabled'),
-			embeddingProvider: qVal('cfg-embeddingProvider') || detectEmbeddingProvider(urlVal, modelVal),
-			embeddingUrl: urlVal, embeddingModel: modelVal,
-			embeddingDims: clampInt(qVal('cfg-embeddingDims'), 0, 8192, 0), embeddingKey: qVal('cfg-embeddingKey')
-		};
-		const eff = state.ui.scope === 'chat' ? await saveChatCfg(scope.chatKey, patch) : await saveCfg(patch);
-		state.ui.srDraft = null; state.ui.srStatus = '';
-		if (act === 'test-embed') {
-			try {
-				const v = await embedText('ARAYA embedding connectivity test', 8000, eff);
-				showToast(v ? `임베딩 성공 (${v.length}차원)` : '임베딩 꺼짐 또는 설정 부족');
-			} catch (err) { showToast(`임베딩 오류: ${err.message}`, 'err'); }
-		} else showToast(`설정 저장됨 (${state.ui.scope === 'chat' ? '채팅방' : '전역'})`);
-		return renderUiBody();
-	}
 };
 const ensureUiShell = doc => {
 	let root = doc.getElementById(UI_ROOT_ID);
@@ -2976,11 +3126,11 @@ const ensureUiShell = doc => {
 	ensureUiStyle(doc);
 	root = doc.createElement('div');
 	root.id = UI_ROOT_ID;
-	root.innerHTML = `<div class="ah"><b>${escHtml(PLUGIN_NAME)} v${escHtml(PLUGIN_VERSION)}</b><button data-act="close">닫기</button></div><div class="at"><button class="atb" data-act="tab" data-tab="viewer">뷰어</button><button class="atb" data-act="tab" data-tab="regex">정규식</button><button class="atb" data-act="tab" data-tab="settings">설정</button></div><div class="ll-body"></div><div id="araya-toast-root"></div>`;
+	root.innerHTML = `<div class="hd"><b>${escHtml(PLUGIN_NAME)}</b><span class="mu ar-chat"></span><span class="sp"></span><div class="tb"><button class="atb" data-act="tab" data-tab="viewer">기억</button><button class="atb" data-act="tab" data-tab="settings">설정</button></div><button data-act="close" aria-label="닫기" title="닫기 · v${escHtml(PLUGIN_VERSION)}">✕</button></div><div class="ll-body"></div><div id="araya-toast-root"></div>`;
 	root.addEventListener('click', handleUiClick);
 	root.addEventListener('input', e => {
 		const t = e.target;
-		if (t?.id === 'll-search') { state.ui.searchQuery = t.value || ''; renderUiBody(); return; }
+		if (t?.id === 'll-search') { state.ui.searchQuery = t.value || ''; state.ui.limit = 80; paintList(); return; }
 		const r = state.ui.srDraft?.rows;
 		if (!r || !t?.dataset) return;
 		if (t.dataset.srVal !== undefined) { const row = r[+t.dataset.srVal]; if (row) { row.value = t.value; state.ui.srStatus = '변경한 규칙을 적용해 주세요.'; } }
@@ -2989,6 +3139,13 @@ const ensureUiShell = doc => {
 	});
 	root.addEventListener('change', async e => {
 		const t = e.target;
+		if (t?.dataset?.cfg && CFG_FIELDS[t.dataset.cfg]) {
+			const k = t.dataset.cfg, val = parseCfgInput(k, t);
+			if (CFG_FIELDS[k][0] === 'n') t.value = val;
+			await applyCfgPatch({ [k]: val });
+			if (CFG_RERENDER.has(k)) await renderUiBody();
+			return;
+		}
 		if (t?.dataset?.srCustom !== undefined) {
 			const row = state.ui.srDraft?.rows?.[+t.dataset.srCustom];
 			if (row) {
@@ -3092,7 +3249,7 @@ return {
 	resolveCurrentChatScope, loadChatStore, syncLiveChat, getActiveRecords, getActiveEpisodes,
 	handleBeforeRequest, handleAfterRequest, handleChatOutput, scrubPacketForDisplay,
 	handleProcessScript, evaluateContextCut, syncCutVar,
-	resolveUserInputAndContext, collectRegexEntries, buildRecallContext, callHostLLM, embedBatch, embedText,
+	resolveUserInputAndContext, collectRegexEntries, buildRecallContext, callHostLLM, embedBatch, embedText, embedAndStoreRecords,
 	runMaintenanceJob, runAutoCatchup, cancelCurrentJob, exportChatBackup, importChatBackup, openUI, closeUI, renderUiBody
 };
 }

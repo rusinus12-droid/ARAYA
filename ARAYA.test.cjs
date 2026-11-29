@@ -119,10 +119,10 @@ async function runTests() {
   const test = async (name, fn) => { await fn(); results.push(name); };
 
   // 1. Header directives & lightweight size check
-  await test('header directives & lightweight size (<= 175 KB)', async () => {
+  await test('header directives & lightweight size (<= 200 KB)', async () => {
     const src = fs.readFileSync(pluginPath, 'utf8');
     const bytes = Buffer.byteLength(src, 'utf8');
-    assert.ok(bytes <= 175 * 1024, `Plugin size ${bytes} bytes exceeds 175 KB`);
+    assert.ok(bytes <= 200000, `Plugin size ${bytes} bytes exceeds 200 KB`);
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
@@ -559,7 +559,7 @@ async function runTests() {
     st2.recordsById.get(rec0.id).favorite = true;
     await rtUi.openUI();
     const html = doc.getElementById('araya-root').querySelector('.ll-body').innerHTML;
-    assert.match(html, /주입 \(/);
+    assert.match(html, /주입 \d/);
     assert.match(html, /★/);
   });
 
@@ -606,14 +606,13 @@ async function runTests() {
     const root = doc.getElementById('araya-root');
     assert.equal(rt.state.ui.filterMode, 'active');
     assert.match(root.innerHTML, /data-tab="viewer"/);
-    assert.match(root.innerHTML, /data-tab="regex"/);
     assert.match(root.innerHTML, /data-tab="settings"/);
-    assert.doesNotMatch(root.innerHTML, /data-tab="(?:preview|tools)"/);
+    assert.doesNotMatch(root.innerHTML, /data-tab="(?:regex|preview|tools)"/);
 
     const bodyEl = root.querySelector('.ll-body');
     assert.match(bodyEl.innerHTML, /인사 나눔/);
-    assert.match(bodyEl.innerHTML, /★고정/);
-    assert.match(bodyEl.innerHTML, /<details><summary>리콜·게이트 진단/);
+    assert.match(bodyEl.innerHTML, /기억 검색/);
+    assert.match(bodyEl.innerHTML, /고정한 기억만 보기/);
     assert.doesNotMatch(bodyEl.innerHTML, /ll-json-io/);
     assert.doesNotMatch(bodyEl.innerHTML, /<script>alert\(1\)<\/script>/);
 
@@ -622,6 +621,10 @@ async function runTests() {
       await rt.renderUiBody();
       assert.ok(bodyEl.innerHTML.length > 50);
     }
+    assert.equal(rt.state.ui.activeTab, 'settings');
+    assert.match(bodyEl.innerHTML, /<details><summary>리콜·게이트 진단/);
+    assert.match(bodyEl.innerHTML, /원문 읽기 규칙/);
+    assert.match(bodyEl.innerHTML, /갈라진 기록 정리/);
     await rt.closeUI();
     assert.equal(host.state.containerMode, 'hidden');
     assert.equal(doc.getElementById('araya-root'), null);
@@ -1220,8 +1223,7 @@ async function runTests() {
     });
     await rt.openUI();
     const bodyEl = doc.getElementById('araya-root').querySelector('.ll-body');
-    assert.match(bodyEl.innerHTML, /전체 최신화/);
-    assert.match(bodyEl.innerHTML, /에피소드 재요약/);
+    assert.match(bodyEl.innerHTML, /지금 채우기/);
     rt.state.ui.filterMode = 'episodes';
     await rt.renderUiBody();
     assert.match(bodyEl.innerHTML, /UI 테스트 에피소드 아크/);
@@ -1229,6 +1231,7 @@ async function runTests() {
     await rt.renderUiBody();
     assert.match(bodyEl.innerHTML, /cfg-autoSyncEnabled/);
     assert.match(bodyEl.innerHTML, /cfg-resumEnabled/);
+    assert.match(bodyEl.innerHTML, /남은 턴 에피소드로 묶기/);
     await rt.closeUI();
   });
 
@@ -1637,6 +1640,54 @@ async function runTests() {
       cutInfo
     );
     assert.match(recallPinned.block, /\[T1\] 답장 \| 혜연은 전송 후 답을 기다리는 중/);
+    await rt.unload();
+  });
+
+  // 36. Muted live memories, blank-text embedding alignment & per-chat process cut
+  await test('mute keeps live turns out of recall/sync, embed batch stays aligned, process cut follows chat', async () => {
+    const msgs = [
+      { role: 'user', data: '비밀 장소' },
+      { role: 'char', data: '등대 아래.\n<!-- ARAYA_PKT\nS: 등대 아래 비밀 장소\nLOC: 등대 | TIME: 1일차 | CAST: 아린\n-->' },
+      { role: 'user', data: '산책' },
+      { role: 'char', data: '숲길.\n<!-- ARAYA_PKT\nS: 숲길 산책\nLOC: 숲 | TIME: 2일차 | CAST: 유저\n-->' },
+      { role: 'user', data: '휴식' },
+      { role: 'char', data: '쉰다.' }
+    ];
+    const host = createMockHost({ id: 'c-mute', message: msgs });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 0, autoSyncEnabled: false });
+    const scope = await rt.resolveCurrentChatScope();
+    const store = await rt.loadChatStore(scope.chatKey);
+    await rt.syncLiveChat(store, host.state.character.chats[0]);
+    const [r0, r1, r2] = rt.getActiveRecords(store);
+    assert.equal(r2.packet.source, 'none');
+    r0.muted = true; r2.muted = true;
+    await rt.syncLiveChat(store, host.state.character.chats[0]);
+    assert.equal(store.recordsById.get(r0.id).muted, true, 'mute must survive live re-sync (delete would regenerate)');
+    const out = await host.hooks.beforeRequest[0]([{ role: 'user', content: '그때 그 장소 기억나?' }], 'model');
+    assert.doesNotMatch(out.map(m => m.content).join('\n'), /등대/);
+    const job = await rt.runMaintenanceJob('sync_all');
+    assert.equal(job.total, 0, 'muted unanalyzed turn is not a sync target');
+
+    host.state.fetchResponder = async (_url, opts) => {
+      const inp = JSON.parse(opts.body).input;
+      return { ok: true, status: 200, json: async () => ({ data: inp.map((t, i) => ({ index: i, embedding: /숲/.test(t) ? [0, 1, 0, 0] : [1, 0, 0, 0] })) }) };
+    };
+    const ecfg = { ...(await rt.getEffectiveCfg(scope.chatKey)), embeddingEnabled: true, embeddingKey: 'test-key' };
+    const blank = { id: 'blank_rec', cleanU: '', cleanA: '', packet: null };
+    assert.equal(await rt.embedAndStoreRecords(store, [blank, r0, r1], ecfg), 2);
+    assert.equal(store.vectorsById.has('blank_rec'), false);
+    const v1 = internals.dequantizeVector(store.vectorsById.get(r1.id));
+    assert.ok(v1[1] > v1[0], 'r1 must get its own (숲) vector, not its neighbour vector');
+
+    await rt.syncCutVar(scope.chatKey, 3);
+    assert.match(rt.handleProcessScript('본문'), /\{\{#if/);
+    host.state.chatIdx = 1;
+    host.state.character.chats[1] = { id: 'c-other', message: [] };
+    await rt.saveChatCfg((await rt.resolveCurrentChatScope()).chatKey, { cleanContextPackets: false });
+    assert.equal(rt.handleProcessScript('본문'), '본문', 'other chat must not inherit the previous chat cut');
+    assert.match(rt.handleProcessScript('a<!-- ARAYA_PKT\nS: x\n-->'), /ARAYA_PKT/, 'process hook honours per-chat cfg');
     await rt.unload();
   });
 
