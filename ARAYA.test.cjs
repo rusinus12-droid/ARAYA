@@ -1456,6 +1456,75 @@ async function runTests() {
     await rtDedup.unload();
   });
 
+  // 33. Axis visible-turn dedup, superseded/resolved [E]/[W]/[P] suppression, synthetic user meta isolation & formatAxisItem
+  await test('axis summary dedups visible turns, superseded/resolved items, synthetic meta & duplicate prefix keys', async () => {
+    // 1) formatAxisItem collapses auto-sliced prefix keys while keeping distinct key | text intact
+    assert.equal(
+      internals.formatAxisItem({ key: '사용자는 혜연이 내민 친구 추가 화면을 보며', text: '사용자는 혜연이 내민 친구 추가 화면을 보며, 화면이 꺼지기 전에 수락 여부를 결정해야 함.' }),
+      '사용자는 혜연이 내민 친구 추가 화면을 보며, 화면이 꺼지기 전에 수락 여부를 결정해야 함.'
+    );
+    assert.equal(
+      internals.formatAxisItem({ key: '혜연', text: '연락처 교환 제안' }),
+      '혜연 | 연락처 교환 제안'
+    );
+    assert.equal(internals.isSyntheticUserMeta('[Hyeyeon turning-point evidence]\n{"latest":"distance"}'), true);
+    assert.equal(internals.isSyntheticUserMeta('[Hyeyeon KakaoTalk since the last scene]\n[{"from":"hyeyeon"}]'), true);
+    assert.equal(internals.isSyntheticUserMeta('일요일 저녁 6시 30분. 도착했다.'), false);
+
+    // 2) Visible turns excluded from [AXIS SUMMARY] too; cut turn recalled unless superseded or resolved; synthetic meta ignored
+    const turnBodies = [
+      ['카페에서 친구 추가 화면 이야기.', '혜연이 화면을 내밀었다.\n<!-- ARAYA_PKT\nS: 친구 추가 제안\nLOC: 카페 | TIME: 1일차 19:40 | CAST: 혜연, 유저\nE: 혜연 | 카페에서 친구 추가 화면 제시\nW: 휴대폰 | 친구 추가 화면 켜짐\nN: 약속 | 40분 정리 약속\nP: 친구 추가 결정 | 친구 추가 화면이 꺼지기 전에 수락 여부를 결정해야 함\nP: 열쇠 단서 | 창고 열쇠의 주인을 아직 찾아야 함\n-->'],
+      ['고백은 나중에 하자.', '혜연이 휴대폰을 끄고 자리를 떴다.\n<!-- ARAYA_PKT\nS: 제안 거절 및 귀가\nLOC: 거리 | TIME: 1일차 19:55 | CAST: 혜연, 유저\nE: 혜연 | 귀가 후 거리 두기\nW: 휴대폰 | 전원 꺼짐\nRESOLVED: 친구 추가 결정\n-->'],
+      ['다음 날 사무실에서 확인.', '혜연이 문서를 정리했다.\n<!-- ARAYA_PKT\nS: 사무실 업무\nLOC: 사무실 | TIME: 2일차 10:00 | CAST: 혜연\nE: 혜연 | 업무 복귀\n-->'],
+      ['저녁 약속을 잡았다.', '식당 앞에서 만났다.\n<!-- ARAYA_PKT\nS: 식당 만남\nLOC: 식당 | TIME: 3일차 18:30 | CAST: 혜연, 유저\n-->']
+    ];
+    const msgs = [];
+    for (let i = 0; i < turnBodies.length; i += 1) {
+      msgs.push({ chatId: `u${i + 1}`, role: 'user', data: turnBodies[i][0] }, { chatId: `a${i + 1}`, role: 'char', data: turnBodies[i][1] });
+    }
+    const host = createMockHost({ id: 'c-axis-dedup', message: msgs });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 2, totalBudgetChars: 4500 });
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, host.state.character.chats[0]);
+
+    // When all 4 turns are visible (no context cut), T1 & T2 are suppressed from both [AXIS SUMMARY] and [PAST EPISODES]
+    // Also verifies synthetic meta user messages appended after real user input are skipped by fallback detection.
+    const allVisible = [
+      ...msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data })),
+      { role: 'user', content: '창고 열쇠와 친구 추가 이야기를 꺼냈다.' },
+      { role: 'user', content: '[Hyeyeon turning-point evidence]\n{"quote":"친구 추가 화면을 보며"}' }
+    ];
+    const resolvedInput = rt.resolveUserInputAndContext(allVisible, host.state.character.chats[0], null, rt.state.cfg);
+    assert.equal(resolvedInput.currentInput, '창고 열쇠와 친구 추가 이야기를 꺼냈다.');
+    const recallAllVis = await rt.buildRecallContext(st, allVisible, rt.state.cfg, resolvedInput, null);
+    assert.match(recallAllVis.block, /\[ACTIVE SCENE\]/);
+    assert.doesNotMatch(recallAllVis.block, /\[AXIS SUMMARY\]/);
+    assert.doesNotMatch(recallAllVis.block, /\[PAST EPISODES\]/);
+
+    // When T1 and T2 are cut (not visible), T1's superseded E/W ('휴대폰', '혜연') & RESOLVED P ('친구 추가 결정') stay suppressed,
+    // while T1's unresolved N/P ('약속', '열쇠 단서') and T2's latest E/W ARE recalled!
+    const cutInfo = { removedSet: new Set(['u1', 'a1', 'u2', 'a2']), blockedSet: new Set() };
+    const recallCut = await rt.buildRecallContext(
+      st,
+      [
+        ...msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+        { role: 'user', content: '[Hyeyeon turning-point evidence]\n{"quote":"화면이 꺼지기 전에 수락"}' }
+      ],
+      rt.state.cfg,
+      { contextQuery: '혜연 휴대폰 친구 추가 결정 40분 정리 약속 창고 열쇠 주인' },
+      cutInfo
+    );
+    assert.doesNotMatch(recallCut.block, /\[T1\] 친구 추가 화면이 켜져/);
+    assert.doesNotMatch(recallCut.block, /\[T1\] 카페에서 친구 추가 화면 제시/);
+    assert.doesNotMatch(recallCut.block, /수락 여부를 결정해야 함/);
+    assert.match(recallCut.block, /\[T2\] 휴대폰 \| 전원 꺼짐/);
+    assert.match(recallCut.block, /\[T1\] 열쇠 단서 \| 창고 열쇠의 주인을 아직 찾아야 함/);
+    await rt.unload();
+  });
+
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);
   for (const r of results) console.log(`  - PASS: ${r}`);
 }

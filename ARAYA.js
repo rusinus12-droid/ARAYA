@@ -673,6 +673,14 @@ const hasValidPacket = pkt => Boolean(
 	)
 );
 const normalizeKey = s => String(s ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+const formatAxisItem = it => {
+	const k = String(it?.key || '').trim(), t = String(it?.text || '').trim();
+	if (!k) return t;
+	if (!t) return k;
+	const nk = normalizeKey(k), nt = normalizeKey(t);
+	if (nk === nt || (nk.length >= 6 && nt.startsWith(nk))) return t;
+	return `${k} | ${t}`;
+};
 const parseFlatPacket = (rawText, options = {}) => {
 	const allowBare = options.allowBare === true, sourceLabel = options.source || 'inline';
 	let body = stripReasoningBlocks(rawText);
@@ -725,7 +733,7 @@ const formatInlinePacketComment = pkt => {
 	if (p.s) lines.push(`S: ${p.s}`);
 	const meta = [`LOC: ${p.loc || '-'}`, `TIME: ${p.time || '-'}`, `CAST: ${(p.cast || []).join(', ') || '-'}`];
 	if (p.loc || p.time || p.cast?.length) lines.push(meta.join(' | '));
-	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${it.key} | ${it.text}`);
+	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${formatAxisItem(it)}`);
 	lines.push('-->');
 	return lines.join('\n');
 };
@@ -854,6 +862,7 @@ const textOverlapRatio = (a, b) => {
 	let hit = 0; for (const w of aW) if (bW.has(w)) hit += 1;
 	return hit / aW.size;
 };
+const isSyntheticUserMeta = raw => /^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(String(raw || '').trim());
 const hasChatProvenance = msg => Boolean(msg && typeof msg === 'object' && (
 	msg.memo || msg.chatId || msg.chat_id || msg.messageId || msg.message_id || msg.saying ||
 	(msg.generationInfo && typeof msg.generationInfo === 'object' && Object.keys(msg.generationInfo).length > 0)
@@ -974,7 +983,7 @@ const buildEmbeddingInput = record => {
 	if (p.s) lines.push(`S: ${p.s}`);
 	const tDisp = record.computedTime?.display || p.time || '';
 	if (p.loc || tDisp || p.cast?.length) lines.push(`LOC: ${p.loc || ''} | TIME: ${tDisp} | CAST: ${(p.cast || []).join(', ')}`);
-	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${it.key} | ${it.text}`);
+	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${formatAxisItem(it)}`);
 	const rawSnippet = `${record.cleanU ? 'U: ' + record.cleanU : ''}\n${record.cleanA ? 'A: ' + record.cleanA : ''}`.trim().slice(0, 1800);
 	return (lines.length ? lines.join('\n') + '\n---\n' : '') + rawSnippet;
 };
@@ -1025,7 +1034,7 @@ const buildEpisodeEmbeddingInput = ep => {
 	const lines = [];
 	if (ep?.timeRange || p.loc || p.cast?.length) lines.push(`LOC: ${p.loc || ''} | TIME: ${ep?.timeRange || ''} | CAST: ${(p.cast || []).join(', ')}`);
 	if (p.s) lines.push(`S: ${p.s}`);
-	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${it.key} | ${it.text}`);
+	for (const ax of ['E', 'W', 'N', 'P']) for (const it of (p.axes?.[ax] || [])) lines.push(`${ax}: ${formatAxisItem(it)}`);
 	if (p.resolved?.length) lines.push(`RESOLVED: ${p.resolved.join(', ')}`);
 	return lines.join('\n').slice(0, 2400);
 };
@@ -1776,6 +1785,7 @@ const resolveUserInputAndContext = (messages, chat, preppedChatMsgs, cfg) => {
 	let latestProvUser = null;
 	let latestWrapper = null;
 	let fallbackUserIdx = -1;
+	let fallbackSyntheticUserIdx = -1;
 	const scanLimit = terminalPrefillIdx >= 0 ? terminalPrefillIdx - 1 : list.length - 1;
 	for (let i = scanLimit; i >= 0; i -= 1) {
 		const m = list[i];
@@ -1786,12 +1796,17 @@ const resolveUserInputAndContext = (messages, chat, preppedChatMsgs, cfg) => {
 			if (w) latestWrapper = { idx: i, text: applySourceFilter(w, cfg) };
 		}
 		if (r === 'user') {
-			if (fallbackUserIdx < 0) fallbackUserIdx = i;
+			if (!isSyntheticUserMeta(raw)) {
+				if (fallbackUserIdx < 0) fallbackUserIdx = i;
+			} else if (fallbackSyntheticUserIdx < 0) {
+				fallbackSyntheticUserIdx = i;
+			}
 			if (!latestProvUser && hasChatProvenance(m)) {
 				latestProvUser = { idx: i, text: applySourceFilter(raw, cfg) };
 			}
 		}
 	}
+	if (fallbackUserIdx < 0) fallbackUserIdx = fallbackSyntheticUserIdx;
 	const anyProvenance = list.some(hasChatProvenance);
 	const lastChatUser = [...cleanList].reverse().find(x => x.role === 'user')?.text || '';
 	let currentInput = lastChatUser;
@@ -1859,12 +1874,22 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			.replace(/<img\b[^>]*>/gi, '')
 			.trim();
 	};
-	const querySource = visibleNonSystem.length ? visibleNonSystem : nonSystem;
+	const conversationalVisible = visibleNonSystem.filter(m => !(String(m?.role || '').toLowerCase() === 'user' && isSyntheticUserMeta(m?.content)));
+	const querySource = conversationalVisible.length ? conversationalVisible : (visibleNonSystem.length ? visibleNonSystem : nonSystem);
 	const queryText = resolvedQuery?.contextQuery || querySource.slice(-(clampInt(cfg.contextTurns, 1, 12, 4) * 2 + 1))
 		.map(cleanVisibleMsgText).filter(Boolean).join('\n').slice(-4000);
-	const visibleWindowText = visibleNonSystem.map(cleanVisibleMsgText).filter(Boolean).join('\n');
+	const visibleWindowText = (conversationalVisible.length ? conversationalVisible : visibleNonSystem).map(cleanVisibleMsgText).filter(Boolean).join('\n');
 	const excludedLiveIds = new Set(excludeRecent > 0 ? store.manifest.activeChain.slice(-excludeRecent) : []);
 	const candidates = active.filter(r => r.origin === 'inherited' || !excludedLiveIds.has(r.id));
+	const isRecVisibleInRequest = rec => {
+		if (!rec || rec.origin !== 'live' || rec.favorite) return false;
+		if (Array.isArray(rec.msgChatIds) && rec.msgChatIds.some(id => visibleChatIds.has(id))) return true;
+		const plainBody = `${rec.cleanU || ''}\n${rec.cleanA || ''}`.trim();
+		if (plainBody && textOverlapRatio(plainBody, visibleWindowText) >= 0.75) return true;
+		if (rec.cleanA && rec.cleanA.length >= 40 && textOverlapRatio(rec.cleanA, visibleWindowText) >= 0.78) return true;
+		return false;
+	};
+	const recallCandidates = candidates.filter(r => !isRecVisibleInRequest(r));
 	const activeEps = getActiveEpisodes(store);
 	let queryVec = null;
 	const curProfile = embeddingProfileKey(cfg);
@@ -1941,7 +1966,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			const hdr = `[${ep.favorite ? '★ ' : ''}${ep.origin === 'inherited' ? 'Past-' : ''}EP${ep.seq} · T${ep.startTurnIdx + 1}~T${ep.endTurnIdx + 1}${ep.timeRange ? ` · ${ep.timeRange}` : ''}]`;
 			const epBody = [hdr, p.s || ''];
 			for (const ax of ['E', 'W', 'N', 'P']) {
-				for (const it of (p.axes?.[ax] || []).slice(0, 2)) epBody.push(`- ${ax}: ${it.key} | ${it.text}`);
+				for (const it of (p.axes?.[ax] || []).slice(0, 2)) epBody.push(`- ${ax}: ${formatAxisItem(it)}`);
 			}
 			if (p.resolved?.length) epBody.push(`- RESOLVED: ${p.resolved.join(', ')}`);
 			const chunk = epBody.filter(Boolean).join('\n');
@@ -1957,7 +1982,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		if (arcLines.length) arcBlock = `[STORY ARCS]\n${arcLines.join('\n\n')}`;
 	}
 	const latestSt = store.manifest.storyClock?.st || null;
-	const totalCand = Math.max(1, candidates.length);
+	const totalCand = Math.max(1, recallCandidates.length);
 	const timeDecayOf = (rec, pos) => {
 		const orderScore = 1 / Math.sqrt(1 + Math.max(0, totalCand - 1 - pos) / 120);
 		const rSt = rec.computedTime?.st;
@@ -1969,18 +1994,56 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		}
 		return orderScore;
 	};
-	const axisDocs = [];
-	for (let pos = 0; pos < candidates.length; pos += 1) {
-		const rec = candidates[pos], p = rec.packet;
+	const activePosById = new Map(active.map((r, i) => [r.id, i]));
+	const latestActivePosByKey = { E: new Map(), W: new Map(), P: new Map() };
+	const resolvedEntries = [];
+	for (let aPos = 0; aPos < active.length; aPos += 1) {
+		const r = active[aPos], p = r.packet;
 		if (!hasValidPacket(p)) continue;
+		for (const ax of ['E', 'W', 'P']) {
+			for (const it of (p.axes?.[ax] || [])) {
+				const nk = normalizeKey(it.key);
+				if (nk) latestActivePosByKey[ax].set(nk, aPos);
+			}
+		}
+		for (const res of (p.resolved || [])) {
+			const norm = normalizeKey(res);
+			if (norm) resolvedEntries.push({ turnIdx: r.turnIdx, origin: r.origin, text: res, norm });
+		}
+	}
+	for (const ep of activeEps) {
+		for (const res of (ep.packet?.resolved || [])) {
+			const norm = normalizeKey(res);
+			if (norm) resolvedEntries.push({ turnIdx: ep.endTurnIdx, origin: ep.origin, text: res, norm });
+		}
+	}
+	const isPendingResolved = (rec, it) => {
+		const nk = normalizeKey(it.key), nt = normalizeKey(it.text);
+		return resolvedEntries.some(r => {
+			const notEarlier = (r.origin === 'live' && rec.origin === 'inherited') || (r.origin === rec.origin && r.turnIdx >= rec.turnIdx);
+			if (!notEarlier) return false;
+			return r.norm === nk || (r.norm.length >= 4 && nt.includes(r.norm)) || (nk.length >= 4 && r.norm.includes(nk)) || textOverlapRatio(r.text, it.text) >= 0.45;
+		});
+	};
+	const axisDocs = [];
+	for (let pos = 0; pos < recallCandidates.length; pos += 1) {
+		const rec = recallCandidates[pos], p = rec.packet;
+		if (!hasValidPacket(p)) continue;
+		const aPos = activePosById.get(rec.id) ?? -1;
 		for (const axis of ['E', 'W', 'N', 'P']) {
 			const items = p.axes?.[axis] || [];
 			for (let j = 0; j < items.length; j += 1) {
 				const it = items[j];
+				const nk = normalizeKey(it.key);
+				if (!rec.favorite) {
+					if ((axis === 'E' || axis === 'W' || axis === 'P') && nk && latestActivePosByKey[axis].get(nk) > aPos) continue;
+					if (axis === 'P' && isPendingResolved(rec, it)) continue;
+				}
+				const itemLine = formatAxisItem(it);
 				axisDocs.push({
 					id: `${rec.id}::${axis}::${j}`, recordId: rec.id, rec, turnIdx: rec.turnIdx, orderPos: pos,
-					favorite: Boolean(rec.favorite), axis, key: it.key, normKey: normalizeKey(it.key),
-					text: `${axis}: ${it.key} | ${it.text}`, rawLine: `${it.key} | ${it.text}`
+					favorite: Boolean(rec.favorite), axis, key: it.key, normKey: nk,
+					text: `${axis}: ${itemLine}`, rawLine: itemLine
 				});
 			}
 		}
@@ -2026,7 +2089,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const axisLines = [];
 	for (const axis of ['E', 'W', 'N', 'P']) if (selectedByAxis[axis].length) { axisLines.push(`[${axis}]`); axisLines.push(...selectedByAxis[axis]); }
 	const axisBlock = axisLines.length ? `[AXIS SUMMARY]\n${axisLines.join('\n')}` : '';
-	const rawDocs = candidates.map((rec, pos) => ({ id: rec.id, rec, pos, text: `${rec.cleanU}\n${rec.cleanA}`.trim() })).filter(d => d.text.length > 0);
+	const rawDocs = recallCandidates.map((rec, pos) => ({ id: rec.id, rec, pos, text: `${rec.cleanU}\n${rec.cleanA}`.trim() })).filter(d => d.text.length > 0);
 	const rawBm25 = bm25ScoreDocs(rawDocs, queryText);
 	const scoresById = {}, pinnedRaw = [], scoredRaw = [];
 	for (const d of rawDocs) {
@@ -2046,13 +2109,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	for (const hit of [...pinnedRaw, ...scoredRaw]) {
 		if (remainingBudget - rawUsed < 240) break;
 		const body = `${hit.rec.cleanU ? 'U: ' + hit.rec.cleanU : ''}\n${hit.rec.cleanA ? 'A: ' + hit.rec.cleanA : ''}`.trim();
-		if (!hit.rec.favorite) {
-			if (hit.rec.origin === 'live' && Array.isArray(hit.rec.msgChatIds) && hit.rec.msgChatIds.some(id => visibleChatIds.has(id))) continue;
-			const plainBody = `${hit.rec.cleanU || ''}\n${hit.rec.cleanA || ''}`.trim();
-			if (textOverlapRatio(plainBody, visibleWindowText) >= 0.75) continue;
-			if (hit.rec.cleanA && hit.rec.cleanA.length >= 40 && textOverlapRatio(hit.rec.cleanA, visibleWindowText) >= 0.78) continue;
-			if (axisRefText && body.length < 300 && textOverlapRatio(body, axisRefText) >= 0.8) continue;
-		}
+		if (!hit.rec.favorite && axisRefText && body.length < 300 && textOverlapRatio(body, axisRefText) >= 0.8) continue;
 		const cap = Math.min(maxExcerptChars, remainingBudget - rawUsed - 24);
 		const excerpt = body.length > cap ? `${body.slice(0, Math.max(120, cap - 3))}...` : body;
 		const tTag = hit.rec.computedTime?.display ? ` · ${hit.rec.computedTime.display}` : '';
@@ -2994,7 +3051,7 @@ const internals = {
 	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
 	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
 	computeStoryTimeline, computeEpisodeTimeRange, buildEpisodeResumMessages, buildEpisodeEmbeddingInput,
-	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt,
+	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt, isSyntheticUserMeta, formatAxisItem,
 	isOocMessage, parseFlatPacket, formatInlinePacketComment, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
 	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
 	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages
