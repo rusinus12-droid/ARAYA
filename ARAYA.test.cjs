@@ -126,7 +126,7 @@ async function runTests() {
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
-    assert.match(head, /^\/\/@version\s+0\.3\.3/m);
+    assert.match(head, /^\/\/@version\s+0\.3\.4/m);
     assert.match(head, /^\/\/@update-url\s+https:\/\/raw\.githubusercontent\.com\/rusinus12-droid\/ARAYA\/refs\/heads\/main\/ARAYA\.js$/m);
   });
 
@@ -1637,6 +1637,113 @@ async function runTests() {
       cutInfo
     );
     assert.match(recallPinned.block, /\[T1\] 답장 \| 혜연은 전송 후 답을 기다리는 중/);
+    await rt.unload();
+  });
+
+  // 35. In-flight reroll trimming in handleBeforeRequest & runAutoCatchup coalescing
+  await test('reroll isolation trims in-flight rejected reply in handleBeforeRequest and runAutoCatchup coalesces overlapping reroll commits', async () => {
+    // 1) Last-turn reroll when host still holds rejected reply a2 in chat.message while request ends at u2
+    const chat = {
+      id: 'c-reroll-trim',
+      message: [
+        { chatId: 'u1', role: 'user', data: '야식을 가져다주었다.' },
+        { chatId: 'a1', role: 'char', data: '빵을 건넸다.\n<!-- ARAYA_PKT\nS: 버스정류장에서 빵을 건넸다\nLOC: 버스정류장 | TIME: 2026-09-08 21:05 | CAST: 혜연, 유저\n-->' },
+        { chatId: 'u2', role: 'user', data: '"같이 여행 갈래요?"' },
+        { chatId: 'a2', role: 'char', data: '몇 박인지 먼저 답하세요.\n<!-- ARAYA_PKT\nS: 혜연이 몇 박인지 답하라고 요구한다\nLOC: 버스정류장 | TIME: 2026-09-08 21:13 | CAST: 혜연, 유저\n-->' }
+      ]
+    };
+    const host = createMockHost(chat);
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, chat);
+
+    const outMsgs = await rt.handleBeforeRequest([
+      { role: 'system', content: 'SYS' },
+      { role: 'user', content: '야식을 가져다주었다.', memo: 'u1' },
+      { role: 'assistant', content: '빵을 건넸다.', memo: 'a1' },
+      { role: 'user', content: '"같이 여행 갈래요?"', memo: 'u2' },
+      { role: 'user', content: '[Hyeyeon turning-point evidence]\n{"latest":"distance"}' }
+    ], 'model');
+
+    const memMsg = outMsgs.find(m => m.role === 'system' && m.content.includes('<ARAYA_MEMORY>'));
+    assert.ok(memMsg, 'Must inject <ARAYA_MEMORY>');
+    assert.match(memMsg.content, /2026-09-08 21:05/);
+    assert.match(memMsg.content, /빵을 건넸다/);
+    assert.doesNotMatch(memMsg.content, /2026-09-08 21:13/);
+    assert.doesNotMatch(memMsg.content, /몇 박인지/);
+
+    // Swiping back to a2 still reactivates its cached record with zero LLM calls
+    await rt.syncLiveChat(st, chat);
+    assert.equal(st.manifest.lastSceneHead.time, '2026-09-08 21:13');
+    assert.equal(host.state.llmCalls.length, 0);
+
+    // 2) Mid-chat reroll via exact memo ('u1') trims [u1, a1, u2, a2] -> [u1]
+    const midTrimmed = internals.trimChatForInFlightReroll(chat, [
+      { role: 'system', content: 'SYS' },
+      { role: 'user', content: '야식을 가져다주었다.', memo: 'u1' }
+    ]);
+    assert.equal(midTrimmed.message.length, 1);
+    assert.equal(midTrimmed.message[0].chatId, 'u1');
+
+    // 3) Fail-safe: when outgoing messages have no memo, chat is returned untouched (no fuzzy text guessing)
+    const noMemoChat = internals.trimChatForInFlightReroll(chat, [
+      { role: 'system', content: 'SYS' },
+      { role: 'user', content: '야식을 가져다주었다.' }
+    ]);
+    assert.equal(noMemoChat.message.length, 4);
+
+    // 4) runAutoCatchup coalesces overlapping handleAfterRequest + handleChatOutput on reroll commit
+    const catchupChat = {
+      id: 'c-catchup-coal',
+      message: [
+        { chatId: 'cu1', role: 'user', data: '질문한다.' },
+        { chatId: 'ca1', role: 'char', data: '이전 미요약 응답.' }
+      ]
+    };
+    const hostC = createMockHost(catchupChat);
+    let releaseFirstLlm = null;
+    const firstLlmStarted = new Promise(resolve => {
+      let callCount = 0;
+      hostC.state.llmResponder = async payload => {
+        callCount += 1;
+        if (callCount === 1) {
+          resolve();
+          await new Promise(r => { releaseFirstLlm = r; });
+          return { type: 'success', result: 'S: 이전 응답 요약\nLOC: 카페 | TIME: 낮 | CAST: 유저' };
+        }
+        return { type: 'success', result: 'S: 새 리롤 커밋 요약\nLOC: 공원 | TIME: 저녁 | CAST: 유저' };
+      };
+    });
+    const rtC = createPluginRuntime(hostC.api);
+    await rtC.start();
+    await rtC.saveCfg({ packetMode: 'llm', autoSyncEnabled: true, resumEnabled: false });
+
+    const firstCatchup = rtC.runAutoCatchup();
+    await firstLlmStarted;
+
+    // Host commits new rerolled reply while first catchup LLM call is still running
+    catchupChat.message[1].data = '새로 커밋된 리롤 응답.';
+    const freshScope = {
+      chatKey: (await rtC.resolveCurrentChatScope(true)).chatKey,
+      label: 'Arin #1',
+      chat: catchupChat,
+      char: hostC.state.character,
+      charIdx: 0,
+      chatIdx: 0
+    };
+    await rtC.runAutoCatchup(freshScope);
+    releaseFirstLlm();
+    await firstCatchup;
+    await new Promise(r => setTimeout(r, 40));
+
+    const stC = await rtC.loadChatStore(freshScope.chatKey);
+    const activeRecsC = rtC.getActiveRecords(stC);
+    assert.equal(hostC.state.llmCalls.length, 2, 'Queued catchup must analyze the newly committed reroll reply');
+    assert.equal(activeRecsC[activeRecsC.length - 1].rawA, '새로 커밋된 리롤 응답.');
+    assert.equal(activeRecsC[activeRecsC.length - 1].packet.loc, '공원');
+    await rtC.unload();
     await rt.unload();
   });
 

@@ -1,12 +1,12 @@
 //@name araya
-//@display-name ARAYA v0.3.3
+//@display-name ARAYA v0.3.4
 //@api 3.0
-//@version 0.3.3
+//@version 0.3.4
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
 (function (globalScope) {
 'use strict';
 const PLUGIN_NAME = 'ARAYA';
-const PLUGIN_VERSION = '0.3.3';
+const PLUGIN_VERSION = '0.3.4';
 const CHUNK_SIZE = 25;
 const MAX_DORMANT_RECORDS = 200;
 const CHAR_TTL_MS = 60000;
@@ -959,6 +959,24 @@ const isStaleTransientPending = (rec, it, latestTurnIdx = 0, latestSt = null, ac
 	if (turnAge >= 2 && recLoc && curLoc && recLoc !== curLoc && !curLoc.includes(recLoc) && !recLoc.includes(curLoc)) return true;
 	return false;
 };
+const trimChatForInFlightReroll = (chat, messages) => {
+	const chatMsgs = Array.isArray(chat?.message) ? chat.message : [];
+	if (chatMsgs.length < 2 || !Array.isArray(messages) || extractMessageRole(chatMsgs[chatMsgs.length - 1]) === 'user') return chat;
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const m = messages[i], r = String(m?.role || '').toLowerCase();
+		if (r === 'system' || (r === 'user' && isSyntheticUserMeta(m?.content))) continue;
+		if ((r === 'assistant' || r === 'model') && !hasChatProvenance(m)) continue;
+		const memo = r === 'user' && typeof m?.memo === 'string' ? m.memo.trim() : '';
+		if (!memo) return chat;
+		for (let k = chatMsgs.length - 2; k >= 0; k -= 1) {
+			if (extractMessageRole(chatMsgs[k]) === 'user' && String(chatMsgs[k]?.chatId || '').trim() === memo) {
+				return { ...chat, message: chatMsgs.slice(0, k + 1) };
+			}
+		}
+		return chat;
+	}
+	return chat;
+};
 const buildInlinePacketGuide = cfg => [
 	'[ARAYA_PACKET_GUIDE]',
 	`At the very end of your response, append a hidden memory packet in this exact flat format (${langInstruction(cfg.packetLang)}):`,
@@ -1067,6 +1085,7 @@ const vectorMemo = new Lru(4096);
 const cutWritten = new Map();
 const syncBackoff = new Map();
 const autoSyncInFlight = new Set();
+const pendingCatchup = new Map();
 let localStoragePromise = null;
 let cutMode = null; // 'var' | 'literal'
 let activeCut = -1;
@@ -2521,9 +2540,11 @@ const handleBeforeRequest = async (messages = [], requestType = '') => {
 			if (!cfg.enabled) return sanitizeOutgoingMessages(list).messages;
 			state.stats.handledModelRequests += 1;
 			const store = await loadChatStore(scope.chatKey);
-			const { preppedChatMsgs } = await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
-			const cutInfo = await evaluateContextCut(store, scope.chat, list, cfg);
-			const resolvedQuery = resolveUserInputAndContext(list, scope.chat, preppedChatMsgs, cfg);
+			const effectiveChat = trimChatForInFlightReroll(scope.chat, list);
+			const effectiveScope = effectiveChat === scope.chat ? scope : { ...scope, chat: effectiveChat };
+			const { preppedChatMsgs } = await syncLiveChat(store, effectiveChat, effectiveScope.label, cfg, effectiveScope);
+			const cutInfo = await evaluateContextCut(store, effectiveChat, list, cfg);
+			const resolvedQuery = resolveUserInputAndContext(list, effectiveChat, preppedChatMsgs, cfg);
 			const recall = await buildRecallContext(store, list, cfg, resolvedQuery, cutInfo);
 			const guide = (!resolvedQuery.isOoc && cfg.packetMode === 'inline') ? buildInlinePacketGuide(cfg) : '';
 			const injected = injectIntoMessages(list, recall.block, guide, cfg, resolvedQuery.targetUserMsgIdx, cutInfo);
@@ -2539,9 +2560,14 @@ const handleBeforeRequest = async (messages = [], requestType = '') => {
 	}
 };
 const runAutoCatchup = async (preloadedScope = null) => {
-	if (state.unloaded || state.inFlightSelfLlm || state.activeJob?.running) return;
+	if (state.unloaded || state.activeJob?.running) return;
 	const scope = preloadedScope || await resolveCurrentChatScope(false);
-	if (!scope?.chatKey || autoSyncInFlight.has(scope.chatKey)) return;
+	if (!scope?.chatKey) return;
+	if (autoSyncInFlight.has(scope.chatKey)) {
+		if (preloadedScope || !pendingCatchup.has(scope.chatKey)) pendingCatchup.set(scope.chatKey, preloadedScope || true);
+		return;
+	}
+	if (state.inFlightSelfLlm) return;
 	autoSyncInFlight.add(scope.chatKey);
 	try {
 		const cfg = await getEffectiveCfg(scope.chatKey);
@@ -2589,7 +2615,14 @@ const runAutoCatchup = async (preloadedScope = null) => {
 		}
 		await saveChatStore(store, scope.label);
 		computeSyncStatusSnapshot(store, cfg);
-	} finally { autoSyncInFlight.delete(scope.chatKey); }
+	} finally {
+		autoSyncInFlight.delete(scope.chatKey);
+		const queued = pendingCatchup.get(scope.chatKey);
+		if (queued !== undefined) {
+			pendingCatchup.delete(scope.chatKey);
+			if (!state.unloaded) Promise.resolve().then(() => runAutoCatchup(queued === true ? null : queued)).catch(() => {});
+		}
+	}
 };
 const handleAfterRequest = async (content = '', requestType = '') => {
 	if (state.unloaded) return content;
@@ -3069,7 +3102,7 @@ const internals = {
 	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
 	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
 	computeStoryTimeline, computeEpisodeTimeRange, buildEpisodeResumMessages, buildEpisodeEmbeddingInput,
-	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt, isSyntheticUserMeta, formatAxisItem, isStaleTransientPending,
+	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt, isSyntheticUserMeta, formatAxisItem, isStaleTransientPending, trimChatForInFlightReroll,
 	isOocMessage, parseFlatPacket, formatInlinePacketComment, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
 	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
 	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages
