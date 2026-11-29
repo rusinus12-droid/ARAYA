@@ -126,7 +126,7 @@ async function runTests() {
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
-    assert.match(head, /^\/\/@version\s+0\.3\.1/m);
+    assert.match(head, /^\/\/@version\s+0\.3\.2/m);
     assert.match(head, /^\/\/@update-url\s+https:\/\/raw\.githubusercontent\.com\/rusinus12-droid\/ARAYA\/refs\/heads\/main\/ARAYA\.js$/m);
   });
 
