@@ -26,12 +26,14 @@ const UI_PART_SETTING_ID = 'araya_setting';
 const UI_ROOT_ID = 'araya-root';
 const FENCED_PKT_REGEX = /```(?:[a-z0-9_-]+)?\s*\r?\n?\s*<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)\s*\r?\n?```/gi;
 const PKT_REGEX = /<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)/gi;
-const STALE_MEMORY_REGEX = /<ARAYA_MEMORY>[\s\S]*?(?:<\/ARAYA_MEMORY>|$)/gi;
-const STALE_GUIDE_REGEX = /\[ARAYA_PACKET_GUIDE\][\s\S]*?(?:\[\/ARAYA_PACKET_GUIDE\]|$)/gi;
+const STALE_MEMORY_REGEX = /<ARAYA_MEMORY>[\s\S]*?<\/ARAYA_MEMORY>/gi;
+const STALE_GUIDE_REGEX = /\[ARAYA_PACKET_GUIDE\][\s\S]*?\[\/ARAYA_PACKET_GUIDE\]/gi;
+const LEGACY_HAYAKU_FENCED_REGEX = /```(?:[a-z0-9_-]+)?\s*\r?\n?\s*(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)\s*\r?\n?```/gi;
+const LEGACY_HAYAKU_PKT_REGEX = /(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)/gi;
 const STARTUP_API = globalScope.Risuai || globalScope.risuai || globalScope.RisuAI || globalScope.risuApi || globalScope.risuAPI || null;
 const isCommonJs = typeof module !== 'undefined' && Boolean(module.exports);
 const DEFAULT_CFG = Object.freeze({
-	enabled: true, cleanContextPackets: true, packetMode: 'inline', packetLang: 'source',
+	enabled: true, cleanContextPackets: true, cleanLegacyHayakuPackets: false, packetMode: 'inline', packetLang: 'source',
 	llmMode: 'otherAx', llmCustomMode: '', llmStaticModel: '', llmAllowPlugins: false, llmTimeoutMs: 60000,
 	totalBudgetChars: 4500, maxItemsPerAxis: 3, contextTurns: 4, excludeRecentTurns: 4, maxExcerptChars: 900,
 	filterTags: 'status, img, image, thought, thinking, reasoning, ooc, details', sourceRules: null,
@@ -96,15 +98,26 @@ const stripReasoningBlocks = text => String(text ?? '')
 	.replace(/<(thoughts?|think|reasoning|analysis)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '').trim();
 const stripPacketComments = text => String(text ?? '')
 	.replace(FENCED_PKT_REGEX, '').replace(PKT_REGEX, '').replace(/\n{3,}/g, '\n\n').trim();
+const stripLegacyHayakuPackets = text => String(text ?? '')
+	.replace(LEGACY_HAYAKU_FENCED_REGEX, '').replace(LEGACY_HAYAKU_PKT_REGEX, '').replace(/\n{3,}/g, '\n\n').trim();
 const stripPlaceholders = text => String(text ?? '').split(PH_MEMORY).join('');
-const stripArayaContextArtifacts = text => {
+const stripArayaContextArtifacts = (text, opts = {}) => {
+	const { isSystem = false, stripAraya = true, stripLegacyHayaku = false } = opts;
 	let removedCount = 0;
 	const rep = (src, re) => src.replace(re, () => { removedCount += 1; return ''; });
 	let out = String(text ?? '');
-	out = rep(out, FENCED_PKT_REGEX);
-	out = rep(out, PKT_REGEX);
-	out = rep(out, STALE_MEMORY_REGEX);
-	out = rep(out, STALE_GUIDE_REGEX);
+	if (stripAraya) {
+		if (!isSystem) {
+			out = rep(out, FENCED_PKT_REGEX);
+			out = rep(out, PKT_REGEX);
+		}
+		out = rep(out, STALE_MEMORY_REGEX);
+		out = rep(out, STALE_GUIDE_REGEX);
+	}
+	if (stripLegacyHayaku && !isSystem) {
+		out = rep(out, LEGACY_HAYAKU_FENCED_REGEX);
+		out = rep(out, LEGACY_HAYAKU_PKT_REGEX);
+	}
 	return { text: out.replace(/\n{3,}/g, '\n\n').trim(), removedCount };
 };
 const escRegex = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1816,7 +1829,7 @@ const decodeCachedVector = (chatKey, recId, vEntry) => {
 	if (!dv) { dv = dequantizeVector(vEntry); if (dv) vectorMemo.set(mk, dv); }
 	return dv;
 };
-const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null) => {
+const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null, cutInfo = null) => {
 	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey);
 	const startedAt = Date.now();
 	const active = getActiveRecords(store);
@@ -1831,10 +1844,31 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const excludeRecent = clampInt(cfg.excludeRecentTurns, 0, 20, 4);
 	const maxExcerptChars = clampInt(cfg.maxExcerptChars, 240, 3000, 900);
 	const nonSystem = messages.filter(m => m && m.role !== 'system');
-	const queryText = resolvedQuery?.contextQuery || nonSystem.slice(-(clampInt(cfg.contextTurns, 1, 12, 4) * 2 + 1))
-		.map(m => stripPlaceholders(stripPacketComments(typeof m.content === 'string' ? m.content : ''))).filter(Boolean).join('\n').slice(-4000);
-	const visibleWindowText = nonSystem.slice(-Math.max(2, excludeRecent * 2))
-		.map(m => (typeof m.content === 'string' ? m.content : '')).join('\n');
+	const cutRemoved = cutInfo?.removedSet;
+	const cutBlocked = cutInfo?.blockedSet;
+	const visibleNonSystem = cutRemoved?.size
+		? nonSystem.filter(m => {
+				const memo = typeof m?.memo === 'string' ? m.memo.trim() : '';
+				return !(memo && cutRemoved.has(memo) && !cutBlocked?.has(memo));
+			})
+		: nonSystem;
+	const visibleChatIds = new Set();
+	for (const m of visibleNonSystem) {
+		for (const k of ['memo', 'chatId', 'chat_id', 'messageId', 'message_id']) {
+			if (typeof m?.[k] === 'string' && m[k].trim()) visibleChatIds.add(m[k].trim());
+		}
+	}
+	const cleanVisibleMsgText = m => {
+		const raw = typeof m?.content === 'string' ? m.content : extractMessageText(m);
+		return stripPlaceholders(stripLegacyHayakuPackets(stripPacketComments(raw)))
+			.replace(/<statusdata\b[^>]*>[\s\S]*?<\/statusdata>/gi, '')
+			.replace(/<img\b[^>]*>/gi, '')
+			.trim();
+	};
+	const querySource = visibleNonSystem.length ? visibleNonSystem : nonSystem;
+	const queryText = resolvedQuery?.contextQuery || querySource.slice(-(clampInt(cfg.contextTurns, 1, 12, 4) * 2 + 1))
+		.map(cleanVisibleMsgText).filter(Boolean).join('\n').slice(-4000);
+	const visibleWindowText = visibleNonSystem.map(cleanVisibleMsgText).filter(Boolean).join('\n');
 	const excludedLiveIds = new Set(excludeRecent > 0 ? store.manifest.activeChain.slice(-excludeRecent) : []);
 	const candidates = active.filter(r => r.origin === 'inherited' || !excludedLiveIds.has(r.id));
 	const activeEps = getActiveEpisodes(store);
@@ -2019,7 +2053,10 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		if (remainingBudget - rawUsed < 240) break;
 		const body = `${hit.rec.cleanU ? 'U: ' + hit.rec.cleanU : ''}\n${hit.rec.cleanA ? 'A: ' + hit.rec.cleanA : ''}`.trim();
 		if (!hit.rec.favorite) {
-			if (textOverlapRatio(body, visibleWindowText) >= 0.8) continue;
+			if (hit.rec.origin === 'live' && Array.isArray(hit.rec.msgChatIds) && hit.rec.msgChatIds.some(id => visibleChatIds.has(id))) continue;
+			const plainBody = `${hit.rec.cleanU || ''}\n${hit.rec.cleanA || ''}`.trim();
+			if (textOverlapRatio(plainBody, visibleWindowText) >= 0.75) continue;
+			if (hit.rec.cleanA && hit.rec.cleanA.length >= 40 && textOverlapRatio(hit.rec.cleanA, visibleWindowText) >= 0.78) continue;
 			if (axisRefText && body.length < 300 && textOverlapRatio(body, axisRefText) >= 0.8) continue;
 		}
 		const cap = Math.min(maxExcerptChars, remainingBudget - rawUsed - 24);
@@ -2305,11 +2342,16 @@ const recordIgnored = requestType => {
 	state.stats.ignoredRequests[k] = (state.stats.ignoredRequests[k] || 0) + 1;
 };
 const cleanMessageContent = (content, opts = {}) => {
-	const stripAll = opts.stripArtifacts !== false, stripPh = opts.stripPlaceholder === true;
+	const stripAraya = opts.stripArtifacts !== false, stripLegacy = opts.stripLegacyHayaku === true;
+	const stripPh = opts.stripPlaceholder === true, isSystem = opts.isSystem === true;
 	let removed = 0;
 	const cleanStr = s => {
 		let out = s;
-		if (stripAll) { const r = stripArayaContextArtifacts(out); out = r.text; removed += r.removedCount; }
+		if (stripAraya || stripLegacy) {
+			const r = stripArayaContextArtifacts(out, { isSystem, stripAraya, stripLegacyHayaku: stripLegacy });
+			out = r.text;
+			removed += r.removedCount;
+		}
 		if (stripPh) out = stripPlaceholders(out);
 		return out;
 	};
@@ -2345,7 +2387,7 @@ const sanitizeOutgoingMessages = (messages, opts = { stripArtifacts: true, strip
 	const out = [];
 	for (const m of messages) {
 		if (!m) { out.push(m); continue; }
-		const res = cleanMessageContent(m.content, opts);
+		const res = cleanMessageContent(m.content, { ...opts, isSystem: m.role === 'system' });
 		strippedCount += res.removed;
 		const isEmptyStr = typeof res.content === 'string' && !res.content.trim();
 		const isEmptyArr = Array.isArray(res.content) && res.content.length === 0;
@@ -2363,7 +2405,11 @@ const injectIntoMessages = (messages, memoryBlock, packetGuide, cfg = state.cfg,
 				return !(memo && cutRemoved.has(memo) && !cutBlocked?.has(memo));
 			})
 		: messages;
-	const sanitized = sanitizeOutgoingMessages(filteredMsgs, { stripArtifacts: cfg.cleanContextPackets !== false, stripPlaceholder: false });
+	const sanitized = sanitizeOutgoingMessages(filteredMsgs, {
+		stripArtifacts: cfg.cleanContextPackets !== false,
+		stripLegacyHayaku: cfg.cleanLegacyHayakuPackets === true,
+		stripPlaceholder: false
+	});
 	const cleanMsgs = sanitized.messages;
 	const hasPh = cleanMsgs.some(m => typeof m?.content === 'string' && m.content.includes(PH_MEMORY));
 	let replacedPh = false;
@@ -2415,7 +2461,7 @@ const handleBeforeRequest = async (messages = [], requestType = '') => {
 			const { preppedChatMsgs } = await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
 			const cutInfo = await evaluateContextCut(store, scope.chat, list, cfg);
 			const resolvedQuery = resolveUserInputAndContext(list, scope.chat, preppedChatMsgs, cfg);
-			const recall = await buildRecallContext(store, list, cfg, resolvedQuery);
+			const recall = await buildRecallContext(store, list, cfg, resolvedQuery, cutInfo);
 			const guide = (!resolvedQuery.isOoc && cfg.packetMode === 'inline') ? buildInlinePacketGuide(cfg) : '';
 			const injected = injectIntoMessages(list, recall.block, guide, cfg, resolvedQuery.targetUserMsgIdx, cutInfo);
 			state.stats.lastRecall = {
@@ -2505,6 +2551,7 @@ const CUT_COND = `{{or::{{equal::{{getvar::${CUT_VAR}}}::null}}::{{greater_equal
 const handleProcessScript = content => {
 	if (state.unloaded || !state.cfg.enabled || typeof content !== 'string') return content;
 	let out = state.cfg.cleanContextPackets !== false ? stripPacketComments(content) : content;
+	if (state.cfg.cleanLegacyHayakuPackets === true) out = stripLegacyHayakuPackets(out);
 	if (activeCut > 0) {
 		out = cutMode === 'var'
 			? `{{#if ${CUT_COND}}}\n${out}\n{{/if}}`
@@ -2637,7 +2684,7 @@ const renderUiBody = async () => {
 		const scHtml = Array.isArray(sc) ? `<div class="ak">${sc.length ? sc.map(it => `<div class="ar" style="margin:3px 0">${ab(it.name)}${it.hint ? ab(it.hint) : ''}<span>${it.messages}건(${it.count}회)</span>${it.action ? ab(actOpts.find(x => x[0] === it.action)?.[1] || it.action, 'hit') : b('sr-quick', '+제외', '', ` data-name="${escHtml(it.name)}"`)}<code style="opacity:.8">${escHtml(it.example)}</code></div>`).join('') : '<span>발견된 태그·표식이 없습니다.</span>'}</div>` : '';
 		const srHelp = `<details><summary>규칙 사용 방법</summary><div class="ak">태그 이름(예: original), 여는 태그 또는 XML 예시를 입력하세요. 표준 태그는 닫는 태그를 자동 탐색합니다. [START]…[END]처럼 태그가 아닌 표식은 ‘시작·끝 표식’을 켜고 시작·끝 표식을 입력하세요. 적용 순서는 ‘이 안만 분석 → 내용 전체 제외 → 태그만 제거’이며 불완전·중복 선택 시 전체 본문을 유지합니다.</div></details>`;
 		const srHtml = `<div class="ak"><b>원문 분석 규칙 (LIBRA)</b> <small style="opacity:.75">${escHtml(state.ui.srStatus || '기존 기억은 유지되며 필요한 턴만 재분석하세요.')}</small></div>${srRowsHtml}<div class="ar">${b('sr-add', '+ 규칙 추가')}${b('sr-apply', '규칙 적용', 'pri')}${b('sr-preview', '현재 채팅 미리보기')}${b('sr-scan', '채팅에서 태그 찾기')}${b('sr-reset', '기본값 복원')}</div>${pvHtml}${scHtml}${srHelp}`;
-		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab('범위')}${b('set-scope', '전역', !isChatScope ? 'pri' : '', ' data-val="global"')}${b('set-scope', `현재 채팅 (${ovCount})`, isChatScope ? 'pri' : '', ' data-val="chat"')}${isChatScope && ovCount ? b('clear-chat-cfg', '채팅 설정 초기화', 'warn') : ''}</div><div class="ar">${chk('cfg-enabled', c.enabled, '활성화')}${chk('cfg-cleanContextPackets', c.cleanContextPackets !== false, '패킷 정리')}</div><div class="ar"><label>방식 <select id="cfg-packetMode">${opts([['inline', 'inline (본 응답)'], ['llm', 'llm (runLLMModel)']], c.packetMode)}</select></label><label>언어 <select id="cfg-packetLang">${opts(['source', 'ko', 'en', 'ja', 'zh'].map(x => [x, x]), c.packetLang)}</select></label></div><div class="ar"><label>LLM mode <select id="cfg-llmMode">${opts(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x]), c.llmMode)}</select></label>${c.llmMode === 'custom' ? `<input id="cfg-llmCustomMode" placeholder="custom mode" value="${escHtml(c.llmCustomMode)}" style="width:120px">` : ''}<label>기준일 <input id="cfg-storyAnchorDate" placeholder="YYYY-MM-DD" value="${escHtml(c.storyAnchorDate)}" style="width:120px"></label></div><details><summary>고급 LLM (staticModel / allowPlugins)</summary><div class="ar" style="margin-top:6px"><input id="cfg-llmStaticModel" placeholder="staticModel" value="${escHtml(c.llmStaticModel)}" style="width:170px">${chk('cfg-llmAllowPlugins', c.llmAllowPlugins, 'allowPlugins')}</div></details><hr><div class="ar">${chk('cfg-autoSyncEnabled', c.autoSyncEnabled, '자동 최신화')}${num('cfg-autoSyncMaxTurns', c.autoSyncMaxTurns, '턴당 상한', 50)}${chk('cfg-resumEnabled', c.resumEnabled, '에피소드 재요약')}${num('cfg-resumIntervalTurns', c.resumIntervalTurns, '묶음 턴', 55)}${num('cfg-resumMaxRecall', c.resumMaxRecall, '최대 주입', 50)}<label>입력 <select id="cfg-resumInputMode">${opts([['packet', '패킷 우선'], ['raw', '원문 직접']], c.resumInputMode)}</select></label></div><hr><div class="ar">${num('cfg-totalBudgetChars', c.totalBudgetChars, '예산(자)', 80)}${num('cfg-maxItemsPerAxis', c.maxItemsPerAxis, '축 상한')}${num('cfg-contextTurns', c.contextTurns, '문맥 턴')}${num('cfg-excludeRecentTurns', c.excludeRecentTurns, '제외 턴')}</div><hr>${srHtml}<hr><div class="ar">${chk('cfg-contextCutterEnabled', c.contextCutterEnabled, 'process 컷')}${num('cfg-contextCutterMaxTokens', c.contextCutterMaxTokens, '임계 토큰', 80)}${num('cfg-contextCutterTrimPercent', c.contextCutterTrimPercent, '비율%', 55)}${num('cfg-contextCutterPreserveMessages', c.contextCutterPreserveMessages, '보호 수', 55)}${chk('cfg-contextCutterOnlyMemorized', c.contextCutterOnlyMemorized, '기억된 턴만')}</div><hr><div class="ar">${chk('cfg-embeddingEnabled', c.embeddingEnabled, '임베딩')}<label>제공자 <select id="cfg-embeddingProvider">${opts([['openai', 'OpenAI'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Ctx']], c.embeddingProvider)}</select></label>${b('test-embed', '연결 테스트')}</div><div class="ar"><input id="cfg-embeddingUrl" placeholder="Embedding URL" value="${escHtml(c.embeddingUrl)}" style="flex:2;min-width:220px"><input id="cfg-embeddingModel" placeholder="Model" value="${escHtml(c.embeddingModel)}" style="flex:1;min-width:130px">${num('cfg-embeddingDims', c.embeddingDims, 'Dims', 70)}</div><div class="ar"><input id="cfg-embeddingKey" type="password" placeholder="API Key" value="${escHtml(c.embeddingKey)}" style="flex:1">${b('save-cfg', '저장', 'pri')}</div></div>`;
+		bodyEl.innerHTML = `<div class="ac"><div class="ar">${ab('범위')}${b('set-scope', '전역', !isChatScope ? 'pri' : '', ' data-val="global"')}${b('set-scope', `현재 채팅 (${ovCount})`, isChatScope ? 'pri' : '', ' data-val="chat"')}${isChatScope && ovCount ? b('clear-chat-cfg', '채팅 설정 초기화', 'warn') : ''}</div><div class="ar">${chk('cfg-enabled', c.enabled, '활성화')}${chk('cfg-cleanContextPackets', c.cleanContextPackets !== false, '패킷 정리')}</div><div class="ar"><label>방식 <select id="cfg-packetMode">${opts([['inline', 'inline (본 응답)'], ['llm', 'llm (runLLMModel)']], c.packetMode)}</select></label><label>언어 <select id="cfg-packetLang">${opts(['source', 'ko', 'en', 'ja', 'zh'].map(x => [x, x]), c.packetLang)}</select></label></div><div class="ar"><label>LLM mode <select id="cfg-llmMode">${opts(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x]), c.llmMode)}</select></label>${c.llmMode === 'custom' ? `<input id="cfg-llmCustomMode" placeholder="custom mode" value="${escHtml(c.llmCustomMode)}" style="width:120px">` : ''}<label>기준일 <input id="cfg-storyAnchorDate" placeholder="YYYY-MM-DD" value="${escHtml(c.storyAnchorDate)}" style="width:120px"></label></div><details><summary>고급 LLM (staticModel / allowPlugins)</summary><div class="ar" style="margin-top:6px"><input id="cfg-llmStaticModel" placeholder="staticModel" value="${escHtml(c.llmStaticModel)}" style="width:170px">${chk('cfg-llmAllowPlugins', c.llmAllowPlugins, 'allowPlugins')}</div></details><details><summary>레거시 옵션</summary><div class="ar" style="margin-top:6px">${chk('cfg-cleanLegacyHayakuPackets', Boolean(c.cleanLegacyHayakuPackets), 'HAYAKU 패킷 컨텍스트 정리')}</div></details><hr><div class="ar">${chk('cfg-autoSyncEnabled', c.autoSyncEnabled, '자동 최신화')}${num('cfg-autoSyncMaxTurns', c.autoSyncMaxTurns, '턴당 상한', 50)}${chk('cfg-resumEnabled', c.resumEnabled, '에피소드 재요약')}${num('cfg-resumIntervalTurns', c.resumIntervalTurns, '묶음 턴', 55)}${num('cfg-resumMaxRecall', c.resumMaxRecall, '최대 주입', 50)}<label>입력 <select id="cfg-resumInputMode">${opts([['packet', '패킷 우선'], ['raw', '원문 직접']], c.resumInputMode)}</select></label></div><hr><div class="ar">${num('cfg-totalBudgetChars', c.totalBudgetChars, '예산(자)', 80)}${num('cfg-maxItemsPerAxis', c.maxItemsPerAxis, '축 상한')}${num('cfg-contextTurns', c.contextTurns, '문맥 턴')}${num('cfg-excludeRecentTurns', c.excludeRecentTurns, '제외 턴')}</div><hr>${srHtml}<hr><div class="ar">${chk('cfg-contextCutterEnabled', c.contextCutterEnabled, 'process 컷')}${num('cfg-contextCutterMaxTokens', c.contextCutterMaxTokens, '임계 토큰', 80)}${num('cfg-contextCutterTrimPercent', c.contextCutterTrimPercent, '비율%', 55)}${num('cfg-contextCutterPreserveMessages', c.contextCutterPreserveMessages, '보호 수', 55)}${chk('cfg-contextCutterOnlyMemorized', c.contextCutterOnlyMemorized, '기억된 턴만')}</div><hr><div class="ar">${chk('cfg-embeddingEnabled', c.embeddingEnabled, '임베딩')}<label>제공자 <select id="cfg-embeddingProvider">${opts([['openai', 'OpenAI'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Ctx']], c.embeddingProvider)}</select></label>${b('test-embed', '연결 테스트')}</div><div class="ar"><input id="cfg-embeddingUrl" placeholder="Embedding URL" value="${escHtml(c.embeddingUrl)}" style="flex:2;min-width:220px"><input id="cfg-embeddingModel" placeholder="Model" value="${escHtml(c.embeddingModel)}" style="flex:1;min-width:130px">${num('cfg-embeddingDims', c.embeddingDims, 'Dims', 70)}</div><div class="ar"><input id="cfg-embeddingKey" type="password" placeholder="API Key" value="${escHtml(c.embeddingKey)}" style="flex:1">${b('save-cfg', '저장', 'pri')}</div></div>`;
 	}
 };
 const draftToSourceRules = rows => {
@@ -2787,8 +2834,10 @@ const handleUiClick = async e => {
 			try { sr = draftToSourceRules(state.ui.srDraft.rows); }
 			catch (err) { showToast(`원문 규칙 오류: ${err.message}`, 'err'); return; }
 		}
+		const curCfg = state.ui.scope === 'chat' ? await getEffectiveCfg(scope.chatKey) : state.cfg;
 		const patch = {
 			enabled: qChk('cfg-enabled'), cleanContextPackets: qChk('cfg-cleanContextPackets'),
+			cleanLegacyHayakuPackets: $('cfg-cleanLegacyHayakuPackets') ? qChk('cfg-cleanLegacyHayakuPackets') : Boolean(curCfg.cleanLegacyHayakuPackets),
 			packetMode: qVal('cfg-packetMode'),
 			packetLang: qVal('cfg-packetLang'), llmMode: qVal('cfg-llmMode'),
 			llmCustomMode: qVal('cfg-llmCustomMode') ?? state.cfg.llmCustomMode,
@@ -2950,7 +2999,7 @@ return {
 }
 const internals = {
 	PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION, CHUNK_SIZE, DEFAULT_CFG, PH_MEMORY,
-	Lru, withTimeout, fnv1a64, estimateTokens, applySourceFilter, stripPacketComments, stripArayaContextArtifacts,
+	Lru, withTimeout, fnv1a64, estimateTokens, applySourceFilter, stripPacketComments, stripLegacyHayakuPackets, stripArayaContextArtifacts,
 	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
 	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
 	computeStoryTimeline, computeEpisodeTimeRange, buildEpisodeResumMessages, buildEpisodeEmbeddingInput,

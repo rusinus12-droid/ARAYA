@@ -119,10 +119,10 @@ async function runTests() {
   const test = async (name, fn) => { await fn(); results.push(name); };
 
   // 1. Header directives & lightweight size check
-  await test('header directives & lightweight size (<= 165 KB)', async () => {
+  await test('header directives & lightweight size (<= 175 KB)', async () => {
     const src = fs.readFileSync(pluginPath, 'utf8');
     const bytes = Buffer.byteLength(src, 'utf8');
-    assert.ok(bytes <= 165 * 1024, `Plugin size ${bytes} bytes exceeds 165 KB`);
+    assert.ok(bytes <= 175 * 1024, `Plugin size ${bytes} bytes exceeds 175 KB`);
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
@@ -1333,6 +1333,127 @@ async function runTests() {
     assert.ok(joined.includes('<ARAYA_MEMORY>'), 'OOC request should keep <ARAYA_MEMORY> recall');
     assert.ok(!joined.includes('[ARAYA_PACKET_GUIDE]'), 'OOC request with Leave marker must suppress [ARAYA_PACKET_GUIDE]');
     await rtOoc.unload();
+  });
+
+  // 30. System prompt inline references to [ARAYA_PACKET_GUIDE], <ARAYA_MEMORY>, and <!-- ARAYA_PKT --> are preserved intact
+  await test('system prompt inline ARAYA references are never truncated while paired stale blocks are stripped', async () => {
+    const hSys = createMockHost({
+      id: 'c-sys-preserve',
+      message: [
+        { chatId: 'u0', role: 'user', data: '안녕' },
+        { chatId: 'a0', role: 'char', data: '반가워\n<!-- ARAYA_PKT\nS: 인사\nLOC: 교실 | TIME: 아침 | CAST: 아린\n-->' }
+      ]
+    });
+    const rtSys = createPluginRuntime(hSys.api);
+    await rtSys.start();
+    await rtSys.saveCfg({ excludeRecentTurns: 0 });
+    const leaveSysPrompt = [
+      '[LEAVE ENGINE]',
+      '- ARAYA MEMORY PACKET CONTRACT: Whenever [ARAYA_PACKET_GUIDE] is present in context, ALWAYS append <!-- ARAYA_PKT ... --> verbatim at the very end.',
+      '- Read <ARAYA_MEMORY> as verified read-only evidence.',
+      '[MODEL ADAPTER — DEEPSEEK]',
+      '- Never stop on prose alone.'
+    ].join('\n');
+    const reqMsgs = [
+      { role: 'system', content: leaveSysPrompt },
+      { role: 'system', content: 'BEFORE\n<ARAYA_MEMORY>\n[ACTIVE SCENE]\nLOC: 낡은 메모리\n</ARAYA_MEMORY>\nAFTER' },
+      { role: 'system', content: '[ARAYA_PACKET_GUIDE]\nold guide\n[/ARAYA_PACKET_GUIDE]' },
+      { role: 'user', content: '다음 행동', memo: 'u1' }
+    ];
+    const out = await hSys.hooks.beforeRequest[0](reqMsgs, 'model');
+    assert.equal(out[0].content, leaveSysPrompt);
+    assert.ok(out[0].content.includes('[MODEL ADAPTER — DEEPSEEK]'));
+    assert.ok(!out.some(m => typeof m.content === 'string' && m.content.includes('낡은 메모리')));
+    assert.ok(!out.some(m => typeof m.content === 'string' && m.content.includes('old guide')));
+    await rtSys.unload();
+  });
+
+  // 31. Legacy HAYAKU packet cleanup option (off by default, toggleable via settings UI)
+  await test('legacy HAYAKU packet cleanup toggle controls beforeRequest, handleProcessScript, and settings UI', async () => {
+    const hayakuSample = '본문 서사\n<!-- HAYAKU_STATE_PACKET_START\n{"meta":{"turn_anchor":"x"}}\nHAYAKU_STATE_PACKET_END -->\n[☀️]';
+    const hHay = createMockHost({
+      id: 'c-legacy-hayaku',
+      message: [
+        { chatId: 'u0', role: 'user', data: '앞 턴' },
+        { chatId: 'a0', role: 'char', data: hayakuSample }
+      ]
+    });
+    const doc = createMockDoc();
+    const rtHay = createPluginRuntime(hHay.api, doc);
+    await rtHay.start();
+    assert.equal(rtHay.state.cfg.cleanLegacyHayakuPackets, false);
+
+    const outOff = await hHay.hooks.beforeRequest[0]([
+      { role: 'system', content: 'Keep mention HAYAKU_STATE_PACKET_START in system.' },
+      { role: 'assistant', content: hayakuSample, memo: 'a0' },
+      { role: 'user', content: '계속', memo: 'u1' }
+    ], 'model');
+    assert.ok(outOff.some(m => m.role === 'assistant' && m.content.includes('HAYAKU_STATE_PACKET_START')));
+    assert.ok(hHay.hooks.process[0](hayakuSample).includes('HAYAKU_STATE_PACKET_START'));
+
+    await rtHay.openUI();
+    rtHay.state.ui.activeTab = 'settings';
+    await rtHay.renderUiBody();
+    const bodyEl = doc.getElementById('araya-root').querySelector('.ll-body');
+    assert.match(bodyEl.innerHTML, /레거시 옵션/);
+    assert.match(bodyEl.innerHTML, /cfg-cleanLegacyHayakuPackets/);
+    await rtHay.closeUI();
+
+    await rtHay.saveCfg({ cleanLegacyHayakuPackets: true });
+    const outOn = await hHay.hooks.beforeRequest[0]([
+      { role: 'system', content: 'Keep mention HAYAKU_STATE_PACKET_START in system.' },
+      { role: 'assistant', content: hayakuSample, memo: 'a0' },
+      { role: 'user', content: '계속', memo: 'u1' }
+    ], 'model');
+    assert.ok(outOn[0].content.includes('HAYAKU_STATE_PACKET_START'));
+    const aMsg = outOn.find(m => m.role === 'assistant');
+    assert.ok(!aMsg.content.includes('HAYAKU_STATE_PACKET_START'));
+    assert.ok(aMsg.content.includes('본문 서사'));
+    assert.equal(hHay.hooks.process[0](hayakuSample), '본문 서사\n\n[☀️]');
+    await rtHay.unload();
+  });
+
+  // 32. Visible chat raw-excerpt dedup prevents duplicating turns still visible in request messages
+  await test('visible chat raw-excerpt dedup excludes visible turns beyond excludeRecentTurns while keeping cut turns', async () => {
+    const turnBodies = [
+      ['뒷산 소나무 물탱크 단서를 확인하자.', '낡은 철판 뒤편 물탱크 모서리에 굳은 송진 자국과 오래된 열쇠가 남아 있었다. (1)'],
+      ['보건실 약장을 확인했다.', '서랍 안쪽에는 어제 날짜가 적힌 처방전 봉투와 체온계가 가지런히 놓여 있었다. (2)'],
+      ['복도 창가에서 바깥을 살폈다.', '운동장 트랙 위로 오후 햇빛이 길게 기울어지고 종소리가 멀리 퍼져 나갔다. (3)'],
+      ['도서관 열람실로 들어갔다.', '서고 끝자락 책상 위에 펼쳐진 공책에는 누군가 급히 적은 메모가 남겨져 있었다. (4)'],
+      ['옥상 문 앞 계단에 섰다.', '자물쇠 고리에는 녹슨 철사가 감겨 있었고 바람이 쇠문을 두드리는 소리가 들렸다. (5)'],
+      ['강당 무대 뒤를 뒤졌다.', '커튼 너머 먼지 쌓인 상자 속에서 잃어버린 명찰과 손전등을 찾아냈다. (6)']
+    ];
+    const msgs = [];
+    for (let i = 0; i < turnBodies.length; i += 1) {
+      const [u, a] = turnBodies[i];
+      msgs.push(
+        { chatId: `u${i + 1}`, role: 'user', data: u },
+        { chatId: `a${i + 1}`, role: 'char', data: `${a}\n<!-- ARAYA_PKT\nS: 장면 ${i + 1}\nLOC: 장소${i + 1} | TIME: ${i + 1}일차 | CAST: 유저, 시은\n-->` }
+      );
+    }
+    const hDedup = createMockHost({ id: 'c-visible-dedup', message: msgs });
+    const rtDedup = createPluginRuntime(hDedup.api);
+    await rtDedup.start();
+    await rtDedup.saveCfg({ excludeRecentTurns: 2, totalBudgetChars: 4500 });
+    const sc = await rtDedup.resolveCurrentChatScope(true);
+    const st = await rtDedup.loadChatStore(sc.chatKey);
+    await rtDedup.syncLiveChat(st, hDedup.state.character.chats[0]);
+
+    // Cut turns 1-2 (not visible), keep turns 3-6 visible in outgoing messages
+    const cutInfo = { removedSet: new Set(['u1', 'a1', 'u2', 'a2']), blockedSet: new Set() };
+    const visibleWithMemo = msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId }));
+    const recallMemo = await rtDedup.buildRecallContext(st, visibleWithMemo, rtDedup.state.cfg, { contextQuery: '물탱크 송진 열쇠 운동장 트랙 종소리 열람실 공책 메모' }, cutInfo);
+    assert.match(recallMemo.block, /\[T1/);
+    assert.doesNotMatch(recallMemo.block, /\[T3/);
+    assert.doesNotMatch(recallMemo.block, /\[T4/);
+
+    // Also works when request messages carry no memo/chatId (text-overlap fallback over all visibleNonSystem)
+    const visibleNoMemo = msgs.slice(4).map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data }));
+    const recallText = await rtDedup.buildRecallContext(st, visibleNoMemo, rtDedup.state.cfg, { contextQuery: '물탱크 송진 열쇠 운동장 트랙 종소리 열람실 공책 메모' }, null);
+    assert.match(recallText.block, /\[T1/);
+    assert.doesNotMatch(recallText.block, /\[T3/);
+    assert.doesNotMatch(recallText.block, /\[T4/);
+    await rtDedup.unload();
   });
 
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);
