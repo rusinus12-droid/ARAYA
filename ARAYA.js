@@ -1,13 +1,13 @@
 //@name araya
-//@display-name ARAYA v0.3.5
+//@display-name ARAYA v0.3.6
 //@api 3.0
-//@version 0.3.5
+//@version 0.3.6
 //@allowed-ipc serial_gradation_agents_for_rp
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
 (function (globalScope) {
 'use strict';
 const PLUGIN_NAME = 'ARAYA';
-const PLUGIN_VERSION = '0.3.5';
+const PLUGIN_VERSION = '0.3.6';
 const CHUNK_SIZE = 25;
 const MAX_DORMANT_RECORDS = 200;
 const CHAR_TTL_MS = 60000;

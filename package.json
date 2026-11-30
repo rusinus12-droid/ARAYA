@@ -1,6 +1,6 @@
 {
   "name": "araya",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "private": true,
   "description": "Standalone zero-server RisuAI @api 3.0 memory plugin",
   "main": "ARAYA.js",
