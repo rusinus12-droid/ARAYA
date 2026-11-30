@@ -1323,7 +1323,7 @@ const emptyChatStore = chatKey => ({
 		activeChain: [], inheritedIds: [], chunkIds: [], recordToChunk: {},
 		totalRecords: 0, dormantCount: 0, lastSceneHead: null, nextEpisodeSeq: 1,
 		chatRegex: [], regexOff: [], storyClock: null, storyClockSeed: null,
-		cutter: { cutIndex: -1, removedIds: [], omittedCount: 0 }
+		cutter: { cutIndex: -1, removedIds: [], omittedCount: 0 }, branchProbe: 'pending'
 	},
 	recordsById: new Map(), vectorsById: new Map(),
 	episodesById: new Map(), episodeVectorsById: new Map(),
@@ -1338,7 +1338,7 @@ const loadChatStore = async chatKey => {
 		try {
 			const manifest = await st.getItem(manifestKey(chatKey));
 			if (manifest && Array.isArray(manifest.chunkIds)) {
-				store.manifest = { ...store.manifest, ...manifest };
+				store.manifest = { ...store.manifest, ...manifest, branchProbe: manifest.branchProbe || 'done' };
 				for (const cid of manifest.chunkIds) {
 					const ch = await st.getItem(chunkKey(chatKey, cid));
 					if (ch && Array.isArray(ch.records)) for (const rec of ch.records) if (rec?.id) store.recordsById.set(rec.id, rec);
@@ -1362,6 +1362,51 @@ const loadChatStore = async chatKey => {
 	}
 	state.chatsCache.set(chatKey, store);
 	return store;
+};
+// Branch/copy of a chat = same message prefix under a new chat id (new chatKey). Turn ids are content-chained,
+// so the source store already holds the shared prefix: adopt its records, vectors, episodes and per-chat settings.
+const inheritBranchMemory = async (store, turns) => {
+	const st = storage(), m = store.manifest, ids = turns.map(t => t.chainHash), cl = o => JSON.parse(JSON.stringify(o));
+	m.branchProbe = 'done'; store.manifestDirty = true;
+	const reg = st ? (await st.getItem(CHATS_KEY).catch(() => null)) || {} : {};
+	let best = null, bestLen = 0;
+	for (const key of Object.keys(reg)) {
+		if (key === store.chatKey) continue;
+		const known = (state.chatsCache.get(key)?.manifest || await st.getItem(manifestKey(key)).catch(() => null))?.recordToChunk;
+		if (!known) continue;
+		let n = 0;
+		while (n < ids.length && known[ids[n]] !== undefined) n += 1;
+		const at = reg[key]?.updatedAt || 0;
+		if (n > bestLen || (n === bestLen && best && at > best.at)) { best = { key, at }; bestLen = n; }
+	}
+	if (!best) return 0;
+	const src = await loadChatStore(best.key), sm = src.manifest;
+	const copy = id => {
+		const r = src.recordsById.get(id), v = src.vectorsById.get(id);
+		if (!r) return false;
+		store.recordsById.set(id, cl(r));
+		if (v) store.vectorsById.set(id, v);
+		markRecordDirty(store, id, Boolean(v));
+		return true;
+	};
+	m.inheritedIds = [...new Set([...m.inheritedIds, ...(sm.inheritedIds || []).filter(copy)])];
+	const prefix = new Set(ids.slice(0, bestLen).filter(copy));
+	for (const ep of src.episodesById.values()) {
+		if (ep.origin !== 'inherited' && !(ep.turnIds?.length && ep.turnIds.every(id => prefix.has(id)))) continue;
+		store.episodesById.set(ep.id, cl(ep)); store.episodesDirty = true;
+		const v = src.episodeVectorsById.get(ep.id);
+		if (v) { store.episodeVectorsById.set(ep.id, v); store.epVecDirty = true; }
+	}
+	Object.assign(m, {
+		nextEpisodeSeq: Math.max(m.nextEpisodeSeq || 1, sm.nextEpisodeSeq || 1),
+		storyClockSeed: m.storyClockSeed || sm.storyClockSeed || null,
+		chatRegex: m.chatRegex?.length ? m.chatRegex : cl(sm.chatRegex || []),
+		regexOff: m.regexOff?.length ? m.regexOff : [...(sm.regexOff || [])],
+		branchedFrom: { chatKey: best.key, turns: prefix.size, at: Date.now() }
+	});
+	const ov = await loadChatOverride(best.key);
+	if (Object.keys(ov).length && !Object.keys(await loadChatOverride(store.chatKey)).length) await saveChatCfg(store.chatKey, cl(ov));
+	return prefix.size;
 };
 const assignChunkForRecord = (store, recordId) => {
 	const m = store.manifest;
@@ -1467,6 +1512,12 @@ const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeOb
 	const prepped = rawItems.length ? await prepareMessagesWithCbsRegex(scope, store, cfg, rawItems) : [];
 	const cleanByIdx = new Map(prepped.map(p => [p.index, p.clean]));
 	const liveTurns = chat ? extractLiveTurns(chat, cfg, (_txt, idx) => cleanByIdx.get(idx) ?? _txt) : [];
+	if (store.manifest.branchProbe === 'pending' && liveTurns.length) {
+		const first = !store.branchProbeP;
+		store.branchProbeP ||= inheritBranchMemory(store, liveTurns).catch(() => 0);
+		const n = await store.branchProbeP;
+		if (first && n) showToast(`ARAYA: 분기 원본의 기억 ${n}턴을 이어받았습니다.`);
+	}
 	const newActiveChain = [];
 	const byTurnIdx = new Map();
 	for (const rec of store.recordsById.values()) {

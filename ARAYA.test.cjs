@@ -2071,6 +2071,84 @@ async function runTests() {
     await strippedRt.unload();
   });
 
+  await test('branched chat inherits shared-prefix memory, vectors, episodes and chat settings from its source', async () => {
+    const pkt = (s, loc) => `\n<!-- ARAYA_PKT\nS: ${s}\nLOC: ${loc} | TIME: 낮 | CAST: 아린, 유저\n-->`;
+    const msgs = [
+      { role: 'char', data: '아린이 인사한다.', chatId: 'g0' },
+      { role: 'user', data: '도서관에 가자.', chatId: 'u1' },
+      { role: 'char', data: '아린이 도서관으로 안내했다.' + pkt('도서관 도착', '도서관'), chatId: 'a1' },
+      { role: 'user', data: '서고를 뒤져보자.', chatId: 'u2' },
+      { role: 'char', data: '아린이 낡은 지도를 찾았다.' + pkt('낡은 지도 발견', '서고'), chatId: 'a2' },
+      { role: 'user', data: '지도를 펼친다.', chatId: 'u3' },
+      { role: 'char', data: '지도에 비밀 통로가 표시돼 있었다.' + pkt('비밀 통로 확인', '서고'), chatId: 'a3' }
+    ];
+    const host = createMockHost({ id: 'c-src', message: msgs.map(m => ({ ...m })) });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveChatCfg((await rt.resolveCurrentChatScope(true)).chatKey, { maxItemsPerAxis: 7 });
+    const srcScope = await rt.resolveCurrentChatScope(true);
+    const src = await rt.loadChatStore(srcScope.chatKey);
+    await rt.syncLiveChat(src, srcScope.chat, srcScope.label);
+    const chain = src.manifest.activeChain.slice();
+    assert.equal(chain.length, 3);
+    // Decorate the source: favorite + vector on turn 1, an episode inside the prefix and one past it.
+    const r1 = src.recordsById.get(chain[1]);
+    r1.favorite = true;
+    src.vectorsById.set(chain[1], { profile: 'p', q8: 'AAAA' });
+    src.dirtyChunks.add(src.manifest.recordToChunk[chain[1]]);
+    src.dirtyVecChunks.add(src.manifest.recordToChunk[chain[1]]);
+    src.episodesById.set('ep_in', { id: 'ep_in', seq: 1, origin: 'live', turnIds: [chain[0], chain[1]], startTurnIdx: 0, endTurnIdx: 1, summary: '지도 발견' });
+    src.episodesById.set('ep_out', { id: 'ep_out', seq: 2, origin: 'live', turnIds: [chain[1], chain[2]], startTurnIdx: 1, endTurnIdx: 2, summary: '통로 확인' });
+    src.episodeVectorsById.set('ep_in', { profile: 'p', q8: 'BBBB' });
+    src.manifest.nextEpisodeSeq = 3;
+    Object.assign(src, { episodesDirty: true, epVecDirty: true, manifestDirty: true });
+    await rt.syncLiveChat(src, srcScope.chat, srcScope.label);
+    rt.state.chatsCache.clear();
+    rt.state.chatOverrides.clear();
+
+    // Branch at message #5 (2nd reply) and continue with a new user line, under a new chat id.
+    host.state.character.chats.unshift({ id: 'c-branch', message: [...msgs.slice(0, 5).map(m => ({ ...m })), { role: 'user', data: '다른 길로 간다.', chatId: 'u9' }] });
+    host.state.chatIdx = 0;
+    const brScope = await rt.resolveCurrentChatScope(true);
+    assert.notEqual(brScope.chatKey, srcScope.chatKey);
+    const br = await rt.loadChatStore(brScope.chatKey);
+    await rt.syncLiveChat(br, brScope.chat, brScope.label);
+    assert.equal(br.manifest.branchedFrom.chatKey, srcScope.chatKey);
+    assert.equal(br.manifest.branchedFrom.turns, 2);
+    assert.deepEqual(br.manifest.activeChain, chain.slice(0, 2));
+    assert.equal(br.recordsById.get(chain[1]).favorite, true);
+    assert.equal(br.vectorsById.get(chain[1]).q8, 'AAAA');
+    assert.ok(br.episodesById.has('ep_in') && !br.episodesById.has('ep_out'));
+    assert.equal(br.episodeVectorsById.get('ep_in').q8, 'BBBB');
+    assert.ok(!br.recordsById.has(chain[2]), 'turns past the branch point must not leak in');
+    assert.equal(br.manifest.nextEpisodeSeq, 3);
+    assert.equal((await rt.getEffectiveCfg(brScope.chatKey)).maxItemsPerAxis, 7);
+
+    // Persisted: a cold reload of the branch keeps the inherited memory and never re-probes.
+    rt.state.chatsCache.clear();
+    const brReload = await rt.loadChatStore(brScope.chatKey);
+    assert.equal(brReload.manifest.branchProbe, 'done');
+    assert.equal(brReload.episodesById.has('ep_in'), true);
+    assert.equal(brReload.vectorsById.get(chain[1]).q8, 'AAAA');
+
+    // A fresh chat that only shares the greeting turn must not inherit anything.
+    host.state.character.chats.unshift({ id: 'c-new', message: [{ ...msgs[0] }, { role: 'user', data: '바다로 가자.', chatId: 'n1' }, { role: 'char', data: '아린이 해변을 가리켰다.', chatId: 'n2' }] });
+    host.state.chatIdx = 0;
+    const nwScope = await rt.resolveCurrentChatScope(true);
+    const nw = await rt.loadChatStore(nwScope.chatKey);
+    await rt.syncLiveChat(nw, nwScope.chat, nwScope.label);
+    assert.equal(nw.manifest.branchedFrom, undefined);
+    assert.equal(nw.manifest.branchProbe, 'done');
+    assert.equal(nw.episodesById.size, 0);
+    assert.equal((await rt.getEffectiveCfg(nwScope.chatKey)).maxItemsPerAxis, rt.state.cfg.maxItemsPerAxis);
+
+    // Pre-existing stores (no branchProbe field) are never treated as fresh branches.
+    const legacyKey = 'legacy_key01';
+    await host.api.pluginStorage.setItem(`araya:v1:c:${legacyKey}:manifest`, { chunkIds: [], activeChain: [], inheritedIds: [], recordToChunk: {} });
+    assert.equal((await rt.loadChatStore(legacyKey)).manifest.branchProbe, 'done');
+    await rt.unload();
+  });
+
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);
   for (const r of results) console.log(`  - PASS: ${r}`);
 }
