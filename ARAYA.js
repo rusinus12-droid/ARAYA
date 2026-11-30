@@ -4,6 +4,9 @@
 //@version 0.3.6
 //@allowed-ipc serial_gradation_agents_for_rp
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// License: https://polyformproject.org/licenses/noncommercial/1.0.0
+// Required Notice: Copyright (c) 2026 rusinus12
 (function (globalScope) {
 'use strict';
 const PLUGIN_NAME = 'ARAYA';

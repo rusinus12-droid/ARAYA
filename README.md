@@ -18,3 +18,9 @@
 npm run check
 npm test
 ```
+
+## 라이선스
+
+이 프로젝트는 [PolyForm Noncommercial License 1.0.0](./LICENSE) (`PolyForm-Noncommercial-1.0.0`) 하에 배포됩니다. 비상업적 용도의 사용·수정·배포가 허용되며, 상업적 이용은 별도 허가가 필요합니다. 자세한 전문은 [LICENSE](./LICENSE) 또는 <https://polyformproject.org/licenses/noncommercial/1.0.0>에서 확인할 수 있습니다.
+
+- `Required Notice: Copyright (c) 2026 rusinus12`

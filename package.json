@@ -2,6 +2,7 @@
   "name": "araya",
   "version": "0.3.6",
   "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
   "description": "Standalone zero-server RisuAI @api 3.0 memory plugin",
   "main": "ARAYA.js",
   "scripts": {
