@@ -1031,11 +1031,11 @@ const trimChatForInFlightReroll = (chat, messages) => {
 	return chat;
 };
 const packetSpecLines = (inline = false) => [
-	'S: 1-2 sentence concise summary of this turn',
+	'S: 1-2 sentence concise summary of this turn (state explicit Actor -> Action -> Target with proper nouns; never drop who did what to whom)',
 	`LOC: current location | TIME: in-story time or change as written${inline ? ' (e.g. 밤, 14:30, 다음날 아침, 2026-03-15, 유지)' : ''} | CAST: characters present`,
 	`E: character_name | state, relationship, or inventory change (use Subject.Aspect key when updating a specific trait/item${inline ? '; 0-3 lines' : ''})`,
 	`W: place_or_element | world or scene fact${inline ? ' (0-2 lines)' : ''}`,
-	`N: topic | completed event, reveal, or secret in past tense (anchor relative times to story date; put open promises in P${inline ? '; 0-2 lines' : ''})`,
+	`N: topic | completed event, reveal, or secret in past tense with explicit Actor -> Action -> Target (who did what to whom; anchor relative times to story date; put open promises in P${inline ? '; 0-2 lines' : ''})`,
 	`P: goal_or_hook | durable unresolved promise, deadline, or quest ONLY (${inline ? '0-2 lines; ' : ''}omit 1-turn waiting/reply/movement beats; state date/time if time-bound)`,
 	'RESOLVED: comma-separated prior P hooks/tasks completed in this turn (omit if none)'
 ];
@@ -1084,11 +1084,11 @@ const buildEpisodeResumMessages = (turnRecs, prevEpisodes = [], cfg = DEFAULT_CF
 		'You are a macro narrative archivist consolidating a multi-turn episode into ONE concise episode memory.',
 		`Merge routine actions into overarching plot arcs. ${langInstruction(cfg.packetLang)}`,
 		'Output ONLY the flat packet lines below (no preamble, no markdown code fence):',
-		'S: 3-5 sentences summarizing major plot events & outcomes in past tense using explicit proper nouns (NO pronouns)',
+		'S: 3-5 sentences summarizing major plot events & outcomes in past tense using explicit proper nouns (NO pronouns) and explicit Actor -> Action -> Target direction (always state WHO did WHAT to WHOM; never compress conflicts, exclusions, or accusations into ambiguous nominalizations that omit the perpetrator or target)',
 		'LOC: key locations visited | CAST: key characters involved',
 		'E: character_name | consolidated state, relationship, or inventory change across this episode',
 		'W: place_or_element | established or updated world fact',
-		'N: topic | key plot reveal, oath, or turning point',
+		'N: topic | key plot reveal, oath, or turning point with explicit Actor -> Action -> Target (who did what to whom)',
 		'P: goal_or_hook | ONLY hooks still unresolved at the END of this episode (omit fulfilled/expired ones)',
 		'RESOLVED: comma-separated list of prior hooks/quests completed in this episode (omit if none)'
 	].join('\n');
@@ -1809,6 +1809,25 @@ const embedText = async (text, timeoutOverrideMs = null, cfg = state.cfg) => {
 	queryEmbCache.set(ck, vecs[0]);
 	return vecs[0];
 };
+const embedQueryVecs = async (texts, timeoutOverrideMs = null, cfg = state.cfg) => {
+	const out = texts.map(() => null);
+	if (!cfg?.embeddingEnabled) return out;
+	const prof = embeddingProfileKey(cfg), missIdx = [], missTxt = [], missCk = [];
+	for (let i = 0; i < texts.length; i += 1) {
+		const clean = trim(texts[i]).slice(0, 6000);
+		if (!clean) continue;
+		const ck = `${prof}\u0000${fnv1a64(clean)}`;
+		const cached = queryEmbCache.get(ck);
+		if (cached) out[i] = cached;
+		else { missIdx.push(i); missTxt.push(clean); missCk.push(ck); }
+	}
+	if (!missTxt.length) return out;
+	const vecs = await embedBatch(missTxt, 'query', cfg, timeoutOverrideMs);
+	for (let k = 0; k < missIdx.length; k += 1) {
+		if (vecs[k]?.length) { queryEmbCache.set(missCk[k], vecs[k]); out[missIdx[k]] = vecs[k]; }
+	}
+	return out;
+};
 const embedAndStore = async (store, items, cfg, isEp = false, timeoutMs = 30000) => {
 	if (!cfg?.embeddingEnabled || !items.length) return 0;
 	const profile = embeddingProfileKey(cfg);
@@ -1886,6 +1905,19 @@ const unembedded = (items, vecMap, prof) => items.filter(x => !x.muted && vecMap
 const rankMap = m => new Map([...m.entries()].sort((a, b) => b[1] - a[1]).map(([id], i) => [id, i + 1]));
 // Reciprocal-rank fusion scaled to 0..1 (rank 1 in both lists = 1) so time-decay/axis/favorite bonuses stay tie-breakers.
 const rrfScore = (semRank, lexRank = 0) => (1 / (60 + semRank) + (lexRank ? 1 / (60 + lexRank) : 0)) * 30.5;
+const blendLexScores = (focusMap, ctxMap, focusWeight = 2.4) => {
+	if (!focusMap?.size) return ctxMap;
+	let fMax = 0, cMax = 0;
+	for (const v of focusMap.values()) if (v > fMax) fMax = v;
+	for (const v of ctxMap.values()) if (v > cMax) cMax = v;
+	const fDen = Math.max(fMax, 3.0), cDen = Math.max(cMax, 1.0), out = new Map();
+	const keys = new Set([...focusMap.keys(), ...ctxMap.keys()]);
+	for (const id of keys) {
+		const sc = ((focusMap.get(id) || 0) / fDen) * focusWeight + ((ctxMap.get(id) || 0) / cDen);
+		if (sc > 0) out.set(id, sc);
+	}
+	return out;
+};
 const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null, cutInfo = null) => {
 	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey), startedAt = Date.now(), active = getActiveRecords(store);
 	if (!active.length) return { block: '', openHooks: [], stats: { mode: 'empty', latencyMs: 0, totalChars: 0, budgetChars: cfg.totalBudgetChars, activeTurns: 0, axisCount: 0, rawCount: 0, scoresById: {} } };
@@ -1898,6 +1930,8 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const convVis = vis.filter(m => !(lc(m?.role) === 'user' && isSyntheticUserMeta(m?.content)));
 	const qSrc = convVis.length ? convVis : (vis.length ? vis : nonSys);
 	const queryText = resolvedQuery?.contextQuery || qSrc.slice(-(clampInt(cfg.contextTurns, 1, 12, 4) * 2 + 1)).map(cleanVis).filter(Boolean).join('\n').slice(-4000);
+	const focusText = trim(resolvedQuery ? (resolvedQuery.currentInput || '') : (qSrc.length ? cleanVis(qSrc[qSrc.length - 1]) : '')).slice(-800);
+	const useFocus = Boolean(focusText && focusText !== queryText);
 	const visWin = (convVis.length ? convVis : vis).map(cleanVis).filter(Boolean).join('\n');
 	const exclSet = new Set(excludeRecent > 0 ? store.manifest.activeChain.slice(-excludeRecent) : []);
 	const cand = active.filter(r => !r.muted && (r.origin === 'inherited' || !exclSet.has(r.id)));
@@ -1908,27 +1942,33 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 		return !(pb && textOverlapRatio(pb, visWin) >= 0.75) && !(r.cleanA && r.cleanA.length >= 40 && textOverlapRatio(r.cleanA, visWin) >= 0.78);
 	});
 	const activeEps = getActiveEpisodes(store).filter(e => !e.muted), curProf = embeddingProfileKey(cfg);
-	let queryVec = null;
+	let queryVec = null, focusVec = null;
 	if (cfg.embeddingEnabled && curProf && queryText.trim()) {
 		// Runs inside beforeRequest (25s cap): bound each embedding call; runAutoCatchup does the full backfill.
 		const ms = Math.min(clampInt(cfg.embeddingTimeoutMs, 500, 60000, 3000), RECALL_EMB_TIMEOUT_MS);
 		const lazy = async (items, vm, cap, isEp) => { const miss = unembedded(items, vm, curProf).slice(0, cap); if (miss.length) { await embedAndStore(store, miss, cfg, isEp, ms); await saveChatStore(store); } };
 		await lazy(cand, store.vectorsById, 16, false);
 		await lazy(activeEps, store.episodeVectorsById, 8, true);
-		try { queryVec = await embedText(queryText, ms, cfg); } catch (_) { queryVec = null; }
+		const qList = (useFocus && focusText.length >= 6) ? [queryText, focusText] : [queryText];
+		try { const vecs = await embedQueryVecs(qList, ms, cfg); queryVec = vecs[0] || null; focusVec = vecs[1] || null; } catch (_) { queryVec = null; focusVec = null; }
 	}
 	const scoreSim = (items, vm) => {
 		const out = new Map();
-		if (!queryVec || !curProf) return out;
+		if ((!queryVec && !focusVec) || !curProf) return out;
 		for (const it of items) {
 			const ve = vm.get(it.id);
 			if (ve?.profileKey !== curProf) continue;
 			const dv = decodeCachedVector(store.chatKey, it.id, ve);
-			if (dv?.length === queryVec.length) { const s = cosineSimilarity(queryVec, dv); if (s > 0.15) out.set(it.id, s); }
+			if (!dv) continue;
+			const cSim = (queryVec && dv.length === queryVec.length) ? cosineSimilarity(queryVec, dv) : 0;
+			const fSim = (focusVec && dv.length === focusVec.length) ? cosineSimilarity(focusVec, dv) : 0;
+			const s = Math.max(cSim, fSim > 0.25 ? fSim * 1.15 : fSim);
+			if (s > 0.15) out.set(it.id, s);
 		}
 		return out;
 	};
 	const turnSim = scoreSim(cand, store.vectorsById), epSim = scoreSim(activeEps, store.episodeVectorsById);
+	const hasEpSem = Boolean((queryVec || focusVec) && epSim.size > 0), hasTurnSem = Boolean((queryVec || focusVec) && turnSim.size > 0);
 	let headBlock = '', activeLoc = '';
 	const headBudget = Math.floor(totalBudget * (activeEps.length ? 0.16 : 0.20));
 	for (let i = active.length - 1; i >= 0; i -= 1) {
@@ -1945,16 +1985,17 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const latestSt = store.manifest.storyClock?.st || null;
 	const { activePosById, latestTurnIdx, latestActivePosByKey, latestBySubject, findResolver, openHooks } = buildMemoryLifecycle(active, activeEps, latestSt, activeLoc);
 	const rulesBlock = totalBudget <= 1400
-		? '[MEMORY RULES]\nPast blocks are point-in-time snapshots (relative times anchor to each item, not NOW). Prefer [ACTIVE SCENE] & recent chat; past promises outside [OPEN HOOKS] are done/expired.'
-		: '[MEMORY RULES]\n- [STORY ARCS], [AXIS SUMMARY], [PAST EPISODES] are past snapshots; relative times inside ("10분 후", "내일") anchor to each item\'s timestamp, NOT NOW.\n- Treat [ACTIVE SCENE] & recent chat as current truth; past promises/states outside [OPEN HOOKS] are resolved, expired, or superseded.';
+		? '[MEMORY RULES]\nPast blocks are point-in-time snapshots (anchor relative times & elapsed gap to each stamp vs NOW; never inflate a few-days-old event into distant past). Prefer [ACTIVE SCENE] & recent chat; past promises outside [OPEN HOOKS] are done/expired.'
+		: '[MEMORY RULES]\n- [STORY ARCS], [AXIS SUMMARY], [PAST EPISODES] are past snapshots; relative times inside ("10분 후", "내일") anchor to each item\'s timestamp, NOT NOW. Honor each item\'s day/date stamp & elapsed gap vs [ACTIVE SCENE] NOW (e.g. 1일차 vs 4일차 = 3일 전) — NEVER exaggerate a few-days-old event into distant past ("지난 학기", "몇 달 전", "작년"), and never confuse an older backstory remark mentioned inside a turn with when the event itself occurred.\n- Treat [ACTIVE SCENE] & recent chat as current truth; past promises/states outside [OPEN HOOKS] are resolved, expired, or superseded.';
 	const rulesCost = rulesBlock.length + 2;
 	let arcBlock = '', arcCount = 0;
 	if (activeEps.length) {
 		const arcBudget = Math.floor(Math.max(0, totalBudget - rulesCost) * 0.24), epDocs = activeEps.map((ep, pos) => ({ id: ep.id, ep, pos, text: buildEpisodeEmbeddingInput(ep) }));
-		const epBm = bm25ScoreDocs(epDocs, queryText), epBmR = rankMap(epBm), epSemR = rankMap(epSim), totEp = Math.max(1, epDocs.length);
+		const epBm = blendLexScores(useFocus ? bm25ScoreDocs(epDocs, focusText) : null, bm25ScoreDocs(epDocs, queryText));
+		const epBmR = rankMap(epBm), epSemR = rankMap(epSim), totEp = Math.max(1, epDocs.length);
 		const scoredEps = epDocs.map(d => {
 			const b = epBm.get(d.id) || 0, s = epSim.get(d.id) || 0;
-			let sc = (queryVec && s > 0) ? rrfScore(epSemR.get(d.id) || 999, b > 0 ? (epBmR.get(d.id) || 999) : 0) : b;
+			let sc = (hasEpSem && (s > 0 || b > 0)) ? rrfScore(s > 0 ? (epSemR.get(d.id) || 999) : 999, b > 0 ? (epBmR.get(d.id) || 999) : 0) : b;
 			return { ...d, score: sc + 0.08 / Math.sqrt(1 + Math.max(0, totEp - 1 - d.pos) / 10) + (d.ep.favorite ? 0.5 : 0) };
 		});
 		const maxRec = clampInt(cfg.resumMaxRecall, 1, 6, 2), picked = new Map();
@@ -2017,12 +2058,13 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 			axisDocs.push({ id: `${rec.id}::${axis}::${j}`, recordId: rec.id, rec, aPos, turnIdx: rec.turnIdx, orderPos: pos, favorite: Boolean(rec.favorite), axis, key: it.key, normKey: nk, text: `${axis}: ${rawLine}`, rawLine });
 		});
 	}
-	const axisBm = bm25ScoreDocs(axisDocs, queryText), bmR = rankMap(axisBm), semR = rankMap(turnSim), hitTurns = new Set();
+	const axisBm = blendLexScores(useFocus ? bm25ScoreDocs(axisDocs, focusText) : null, bm25ScoreDocs(axisDocs, queryText));
+	const bmR = rankMap(axisBm), semR = rankMap(turnSim), hitTurns = new Set();
 	const sel = { E: [], W: [], N: [], P: [] }, axisBudget = Math.floor(Math.max(0, totalBudget - rulesCost - headBlock.length - arcBlock.length) * (activeEps.length ? 0.45 : 0.48));
 	let axisUsed = 0;
 	const scoredAxis = axisDocs.map(d => {
 		const b = axisBm.get(d.id) || 0, s = turnSim.get(d.recordId) || 0;
-		let sc = (queryVec && s > 0) ? rrfScore(semR.get(d.recordId) || 9999, b > 0 ? (bmR.get(d.id) || 9999) : 0) : b;
+		let sc = (hasTurnSem && (s > 0 || b > 0)) ? rrfScore(s > 0 ? (semR.get(d.recordId) || 9999) : 9999, b > 0 ? (bmR.get(d.id) || 9999) : 0) : b;
 		if (sc > 0 || d.favorite) sc += 0.08 * timeDecay(d.rec, d.orderPos) + (d.axis === 'P' ? 0.12 : 0) + (d.favorite ? 0.25 : 0);
 		return { ...d, score: sc };
 	});
@@ -2051,10 +2093,11 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const axisBlock = axisLines.length ? `[AXIS SUMMARY]\n${axisLines.join('\n')}` : '';
 	const openHooksBlock = sel.P.length ? `[OPEN HOOKS]\n${sel.P.join('\n')}` : '';
 	const rawDocs = recallCand.map((rec, pos) => ({ id: rec.id, rec, pos, text: `${rec.cleanU}\n${rec.cleanA}`.trim() })).filter(d => d.text.length);
-	const rawBm = bm25ScoreDocs(rawDocs, queryText), scoresById = {}, pinnedRaw = [], scoredRaw = [];
+	const rawBm = blendLexScores(useFocus ? bm25ScoreDocs(rawDocs, focusText) : null, bm25ScoreDocs(rawDocs, queryText));
+	const rawBmR = rankMap(rawBm), scoresById = {}, pinnedRaw = [], scoredRaw = [];
 	for (const d of rawDocs) {
 		const sem = turnSim.get(d.id) || 0, lex = rawBm.get(d.id) || 0, lb = hitTurns.has(d.id) ? 0.12 : 0;
-		const base = (queryVec && sem > 0) ? sem + lb : (lex > 0 ? lex + lb * 2 : 0);
+		const base = (hasTurnSem && (sem > 0 || lex > 0)) ? rrfScore(sem > 0 ? (semR.get(d.id) || 9999) : 9999, lex > 0 ? (rawBmR.get(d.id) || 9999) : 0) + lb : (lex > 0 ? lex + lb * 2 : 0);
 		const sc = (base > 0 ? base + 0.08 * timeDecay(d.rec, d.pos) : 0) + (d.rec.favorite ? 1 : 0);
 		scoresById[d.id] = { score: Number(sc.toFixed(3)), selected: false, pinned: Boolean(d.rec.favorite) };
 		if (d.rec.favorite) pinnedRaw.push({ ...d, score: sc });

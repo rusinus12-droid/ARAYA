@@ -2118,6 +2118,92 @@ async function runTests() {
     await rt.unload();
   });
 
+  // 39. Focus-query channel recall beats 4000-char current-scene drowning & Actor->Action->Target prompts
+  await test('focus-query recall rescues past-event cues from 4000-char context drowning & enforces Actor->Action->Target prompts', async () => {
+    const mkWarehouse = tag => (
+      `${tag} 창고 구석 눅눅한 매트리스 위에 온열매트 전원을 올리자 희미한 진동이 손끝에 전해졌다. ` +
+      `사장님이 남긴 빛바랜 장부 옆으로는 녹슨 배수구 철망과 기름때 묻은 공구 상자, 그리고 찌그러진 양철 주전자가 나란히 놓여 있었다. ` +
+      `봄이는 젖은 소매를 걷어붙이고 ${tag} 궤짝 자물쇠와 벽면 환풍구 틈새를 차례로 살피며 어두운 실내 공기를 들이마셨다. `
+    ).repeat(3);
+    const turnBodies = [
+      [
+        '조별과제 발표 자료 확인하자.',
+        '봄이가 무임승차한 승현 외 조원들의 이름을 조별과제 최종 명단에서 삭제하고 푸딩만 남겼다.\n<!-- ARAYA_PKT\nS: 봄이가 조별과제 명단에서 무임승차한 승현 외 조원들 이름을 삭제하고 푸딩만 남김\nLOC: 강의동 | TIME: 1일차 14:00 | CAST: 봄이, 푸딩, 승현\nE: 승현 | 조별과제 명단에서 봄이에 의해 제외됨\nN: 조별과제 누락 | 봄이가 무임승차한 승현 외 조원들의 이름을 명단에서 삭제함\n-->'
+      ],
+      [
+        '중간 점검.',
+        `${mkWarehouse('둘째 칸')} 첫 번째 선반 아래에서 손전등 건전지를 갈아 끼웠다.\n<!-- ARAYA_PKT\nS: 창고에서 손전등 확인\nLOC: 창고 | TIME: 5일차 19:00 | CAST: 봄이, 사장님\nE: 봄이 | 손전등 점검\n-->`
+      ],
+      [
+        '계속 기다린다.',
+        `${mkWarehouse('안쪽 구획')} 붉은 잉크로 표시된 출고 기록과 열쇠 꾸러미를 따로 챙겼다.\n<!-- ARAYA_PKT\nS: 창고 매트리스와 출고 기록 점검\nLOC: 창고 | TIME: 5일차 20:00 | CAST: 봄이, 사장님\nE: 사장님 | 출고 기록 정리\nW: 창고 | 출고 기록과 열쇠 꾸러미 확인됨\n-->`
+      ],
+      [
+        '출고 기록 확인 완료.',
+        '빗줄기가 지붕 양철판을 두드리는 사이 봄이는 창문 커튼 틈으로 바깥 골목 가로등 불빛을 살피며 조용히 숨을 골랐다. ' +
+        '차가운 밤바람이 문틈으로 스며들자 담요를 어깨에 두르고 젖은 운동화 끈을 다시 묶은 채 다음 연락을 기다렸다.\n<!-- ARAYA_PKT\nS: 골목 경계 및 대기\nLOC: 창고 | TIME: 5일차 21:00 | CAST: 봄이\n-->'
+      ],
+      [
+        '오늘 일정은?',
+        '봄이는 메모지 모서리에 새벽 이동 경로를 적어 주머니에 접어 넣고 손목시계 야광 바늘이 열 시를 가리키는 것을 보았다.\n<!-- ARAYA_PKT\nS: 새벽 이동 경로 메모\nLOC: 창고 | TIME: 5일차 22:00 | CAST: 봄이\n-->'
+      ],
+      [
+        '밖으로 나갔다.',
+        '봄이는 열쇠 꾸러미와 출고 기록 수첩을 챙겨 문밖 골목으로 발을 내디디며 젖은 아스팔트 위 그림자를 밟고 걸었다.\n<!-- ARAYA_PKT\nS: 창고에서 골목으로 이동\nLOC: 골목 | TIME: 5일차 23:00 | CAST: 봄이\n-->'
+      ]
+    ];
+    const msgs = [];
+    for (let i = 0; i < turnBodies.length; i += 1) {
+      msgs.push({ chatId: `fu${i + 1}`, role: 'user', data: turnBodies[i][0] }, { chatId: `fa${i + 1}`, role: 'char', data: turnBodies[i][1] });
+    }
+    const host = createMockHost({ id: 'c-focus-drown', message: msgs });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 2, totalBudgetChars: 4500, maxItemsPerAxis: 2 });
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, host.state.character.chats[0]);
+
+    const cutInfo = { removedSet: new Set(['fu1', 'fa1', 'fu2', 'fa2', 'fu3', 'fa3']), blockedSet: new Set() };
+    const visWithMemo = [
+      ...msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'fu_new', role: 'user', content: '그 다음 조에는 이전에 봄이 조별 과제에서 이름을 일부러 누락 시킨 그 남자가 있었다.' }
+    ];
+    const resolved = rt.resolveUserInputAndContext(visWithMemo, host.state.character.chats[0], null, rt.state.cfg);
+    assert.equal(resolved.currentInput, '그 다음 조에는 이전에 봄이 조별 과제에서 이름을 일부러 누락 시킨 그 남자가 있었다.');
+    const recallFocus = await rt.buildRecallContext(st, visWithMemo, rt.state.cfg, resolved, cutInfo);
+    const axisStart = recallFocus.block.indexOf('\n[AXIS SUMMARY]\n');
+    const pastStart = recallFocus.block.indexOf('\n[PAST EPISODES]\n');
+    const activeStart = recallFocus.block.indexOf('\n[ACTIVE SCENE]\n');
+    assert.ok(axisStart !== -1 && pastStart !== -1 && activeStart !== -1);
+    const axisSec = recallFocus.block.slice(axisStart, pastStart);
+    const pastSec = recallFocus.block.slice(pastStart, activeStart);
+    assert.match(axisSec, /조별과제/);
+    assert.match(recallFocus.block, /NEVER exaggerate a few-days-old event into distant past/);
+    assert.match(pastSec, /\[T1 ·/);
+    assert.match(pastSec, /승현 외 조원들의 이름을 조별과제 최종 명단에서 삭제/);
+    assert.ok(pastSec.indexOf('[T1 ·') !== -1 && (pastSec.indexOf('[T3 ·') === -1 || pastSec.indexOf('[T1 ·') < pastSec.indexOf('[T3 ·')));
+
+    // Trivial user turn ("응.") relies on scene contextQuery instead of boosting random noise via soft-floor normalization
+    const visTrivial = [
+      ...msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'fu_triv', role: 'user', content: '응.' }
+    ];
+    const resolvedTriv = rt.resolveUserInputAndContext(visTrivial, host.state.character.chats[0], null, rt.state.cfg);
+    const recallTriv = await rt.buildRecallContext(st, visTrivial, rt.state.cfg, resolvedTriv, cutInfo);
+    assert.match(recallTriv.block, /\[T3 ·/);
+
+    // Archival prompts enforce explicit Actor -> Action -> Target direction
+    const llmMsgs = internals.buildLlmPacketMessages({ cleanU: 'u', cleanA: 'a' }, '', rt.state.cfg);
+    assert.match(llmMsgs[0].content, /Actor -> Action -> Target/);
+    assert.match(llmMsgs[0].content, /who did what to whom/i);
+    const epMsgs = internals.buildEpisodeResumMessages(rt.getActiveRecords(st).slice(0, 2), [], rt.state.cfg);
+    assert.match(epMsgs[0].content, /Actor -> Action -> Target/);
+    assert.match(epMsgs[0].content, /WHO did WHAT to WHOM/i);
+
+    await rt.unload();
+  });
+
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);
   for (const r of results) console.log(`  - PASS: ${r}`);
 }
