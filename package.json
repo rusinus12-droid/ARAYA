@@ -1,12 +1,17 @@
 {
   "name": "araya",
-  "version": "0.3.7",
+  "version": "0.4.0",
   "private": true,
   "license": "PolyForm-Noncommercial-1.0.0",
   "description": "Standalone zero-server RisuAI @api 3.0 memory plugin",
   "main": "ARAYA.js",
   "scripts": {
-    "check": "node --check ARAYA.js",
-    "test": "node ARAYA.test.cjs"
+    "build": "node build_araya.js",
+    "build:release": "node build_araya.js --release",
+    "check": "node --check ARAYA.v04.readable.js && node --check ARAYA.js",
+    "test": "node ARAYA.test.cjs && node test_araya.js"
+  },
+  "devDependencies": {
+    "terser": "^5.51.4"
   }
 }

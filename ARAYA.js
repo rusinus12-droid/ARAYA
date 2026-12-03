@@ -1,3146 +1,528 @@
 //@name araya
-//@display-name ARAYA v0.3.7
+//@display-name ARAYA v0.4.0
 //@api 3.0
-//@version 0.3.7
+//@version 0.4.0
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // License: https://polyformproject.org/licenses/noncommercial/1.0.0
 // Required Notice: Copyright (c) 2026 rusinus12
-(function (globalScope) {
-'use strict';
-const PLUGIN_NAME = 'ARAYA';
-const PLUGIN_VERSION = '0.3.7';
-const CHUNK_SIZE = 25;
-const MAX_DORMANT_RECORDS = 200;
-const CHAR_TTL_MS = 60000;
-const BEFORE_REQ_TIMEOUT_MS = 25000;
-const RECALL_EMB_TIMEOUT_MS = 6000;
-const DAY_MIN = 1440;
-const DEFAULT_YEAR = 2000;
-const STORAGE_PREFIX = 'araya:v1:';
-const CFG_KEY = `${STORAGE_PREFIX}cfg`;
-const CHATS_KEY = `${STORAGE_PREFIX}chats`;
-const PH_MEMORY = '[ARAYA.memory]';
-const CUT_VAR = 'araya_cut';
-const VOYAGE_EMBED_URL = 'https://api.voyageai.com/v1/embeddings';
-const VOYAGE_CONTEXT_URL = 'https://api.voyageai.com/v1/contextualizedembeddings';
-const UI_PART_BUTTON_ID = 'araya_btn';
-const UI_PART_SETTING_ID = 'araya_setting';
-const UI_ROOT_ID = 'araya-root';
-const AXES = ['E', 'W', 'N', 'P'];
-const FENCED_PKT_REGEX = /```(?:[a-z0-9_-]+)?\s*\r?\n?\s*<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)\s*\r?\n?```/gi;
-const PKT_REGEX = /<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)/gi;
-const STALE_MEMORY_REGEX = /<ARAYA_MEMORY>[\s\S]*?<\/ARAYA_MEMORY>/gi;
-const STALE_GUIDE_REGEX = /\[ARAYA_PACKET_GUIDE\][\s\S]*?\[\/ARAYA_PACKET_GUIDE\]/gi;
-const LEGACY_HAYAKU_FENCED_REGEX = /```(?:[a-z0-9_-]+)?\s*\r?\n?\s*(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)\s*\r?\n?```/gi;
-const LEGACY_HAYAKU_PKT_REGEX = /(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)/gi;
-const STARTUP_API = globalScope.Risuai || globalScope.risuai || globalScope.RisuAI || globalScope.risuApi || globalScope.risuAPI || null;
-const isCommonJs = typeof module !== 'undefined' && Boolean(module.exports);
-const DEFAULT_CFG = Object.freeze({
-	enabled: true, cleanContextPackets: true, cleanLegacyHayakuPackets: false, packetMode: 'llm', packetLang: 'source',
-	llmMode: 'otherAx', llmCustomMode: '', llmStaticModel: '', llmAllowPlugins: false, llmTimeoutMs: 60000,
-	totalBudgetChars: 4500, maxItemsPerAxis: 3, contextTurns: 4, excludeRecentTurns: 4, maxExcerptChars: 900,
-	filterTags: 'status, img, image, thought, thinking, reasoning, ooc, details', sourceRules: null,
-	useCharRegex: true, useModuleRegex: true, storyAnchorDate: '',
-	contextCutterEnabled: true, contextCutterMaxTokens: 40000, contextCutterTrimPercent: 30, contextCutterPreserveMessages: 6, contextCutterOnlyMemorized: true,
-	autoSyncEnabled: true, autoSyncMaxTurns: 3, resumEnabled: true, resumIntervalTurns: 16, resumMaxRecall: 2, resumInputMode: 'packet',
-	embeddingEnabled: false, embeddingProvider: 'openai', embeddingUrl: 'https://api.openai.com/v1/embeddings', embeddingKey: '', embeddingModel: 'text-embedding-3-small', embeddingDims: 0, embeddingTimeoutMs: 3000
-});
-const clampInt = (v, min, max, fallback) => {
-	const n = Number(v);
-	return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
-};
-const isArr = Array.isArray;
-const asArr = x => isArr(x) ? x : [];
-const isFn = f => typeof f === 'function';
-const isStr = v => typeof v === 'string';
-const str = v => String(v ?? '');
-const trim = v => str(v).trim();
-const lc = v => str(v).toLowerCase();
-const errMsg = e => String(e?.message || e);
-const chatMsgsOf = c => asArr(c?.message);
-const msgIdOf = (m, i) => m?.chatId ? String(m.chatId) : `__idx_${i}`;
-const msgMemo = m => isStr(m?.memo) ? m.memo.trim() : '';
-const isMissingRec = r => !r.muted && (r.packet?.source === 'none' || Boolean(r.packet?.partial));
-const cmpEpisode = (a, b) => (a.origin === 'inherited' ? 0 : 1) - (b.origin === 'inherited' ? 0 : 1) || (a.startTurnIdx - b.startTurnIdx) || (a.seq - b.seq);
-const splitList = (s, re = /[,、]/) => s.split(re).map(x => x.trim()).filter(Boolean);
-const sceneMetaLine = (p, t, d = '') => `LOC: ${p.loc || d} | TIME: ${t || d} | CAST: ${(p.cast || []).join(', ') || d}`;
-const pushAxisLines = (lines, p, pfx = '', lim = 99) => { for (const ax of AXES) for (const it of (p?.axes?.[ax] || []).slice(0, lim)) lines.push(`${pfx}${ax}: ${formatAxisItem(it)}`); };
-const TAG_NAME_RE = /^[a-z][a-z0-9:_-]{0,63}$/i;
-const HTML_TAG_RE_SRC = '<!--[\\s\\S]*?(?:-->|$)|<(\\/?)([a-z][a-z0-9:_-]*)(?=[\\s/>])(?:"[^"]*"|\'[^\']*\'|[^\'">])*?>';
-class Lru {
-	constructor(max = 64) { this.max = max; this.map = new Map(); }
-	get(k) {
-		if (!this.map.has(k)) return undefined;
-		const v = this.map.get(k);
-		this.map.delete(k);
-		this.map.set(k, v);
-		return v;
-	}
-	set(k, v) {
-		this.map.delete(k);
-		this.map.set(k, v);
-		if (this.map.size > this.max) {
-			const first = this.map.keys().next().value;
-			if (first !== undefined) this.map.delete(first);
-		}
-	}
-	clear() { this.map.clear(); }
+!function(e){"use strict"
+;const t="ARAYA",n="0.4.0",a="araya-float-pill",s=1440,r="araya:v1:",o=`${r}cfg`,i=`${r}chats`,l="[ARAYA.memory]",c="araya_cut",d="araya_btn",u="araya_setting",h="araya-root",f=["E","W","N","P"],m=/```(?:[a-z0-9_-]+)?\s*\r?\n?\s*<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)\s*\r?\n?```/gi,p=/<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)/gi,g=/<ARAYA_MEMORY(?:\s[^>]*)?>[\s\S]*?<\/ARAYA_MEMORY>/gi,y=/\[ARAYA_PACKET_GUIDE\][\s\S]*?\[\/ARAYA_PACKET_GUIDE\]/gi,x=/```(?:[a-z0-9_-]+)?\s*\r?\n?\s*(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)\s*\r?\n?```/gi,b=/(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)/gi,$=e.Risuai||e.risuai||e.RisuAI||e.risuApi||e.risuAPI||null,w="undefined"!=typeof module&&Boolean(module.exports),v=Object.freeze({
+enabled:!0,cleanContextPackets:!0,cleanLegacyHayakuPackets:!1,packetMode:"llm",packetLang:"source",llmMode:"otherAx",llmCustomMode:"",llmStaticModel:"",llmAllowPlugins:!1,llmTimeoutMs:6e4,totalBudgetChars:4500,maxItemsPerAxis:3,contextTurns:4,excludeRecentTurns:4,maxExcerptChars:900,
+filterTags:"status, img, image, thought, thinking, reasoning, ooc, details",sourceRules:null,useCharRegex:!0,useModuleRegex:!0,storyAnchorDate:"",storyCalendar:"",contextCutterEnabled:!0,contextCutterMaxTokens:4e4,contextCutterTrimPercent:30,contextCutterPreserveMessages:6,
+contextCutterOnlyMemorized:!0,contextCutterCacheTtlSec:300,splitMemoryInjection:!0,autoSyncEnabled:!0,autoSyncMaxTurns:3,resumEnabled:!0,resumIntervalTurns:16,resumMaxRecall:2,resumInputMode:"packet",embeddingEnabled:!1,embeddingProvider:"openai",embeddingUrl:"https://api.openai.com/v1/embeddings",
+embeddingKey:"",embeddingModel:"text-embedding-3-small",embeddingDims:0,embeddingTimeoutMs:3e3}),k=(e,t,n,a)=>{const s=Number(e);return Number.isFinite(s)?Math.max(t,Math.min(n,Math.round(s))):a
+},I=Array.isArray,C=e=>I(e)?e:[],S=e=>"function"==typeof e,A=e=>"string"==typeof e,E=e=>String(e??""),M=e=>E(e).trim(),T=e=>E(e).toLowerCase(),O=e=>String(e?.message||e),R=e=>C(e?.message),B=(e,t)=>e?.chatId?String(e.chatId):`__idx_${t}`,P=e=>A(e?.memo)?e.memo.trim():"",N=e=>!e.muted&&!e.locked&&("none"===e.packet?.source||Boolean(e.packet?.partial)),L=(e,t)=>("inherited"===e.origin?0:1)-("inherited"===t.origin?0:1)||e.startTurnIdx-t.startTurnIdx||e.seq-t.seq,D=(e,t=/[,、]/)=>e.split(t).map(e=>e.trim()).filter(Boolean),_=(e,t,n="")=>`LOC: ${e.loc||n} | TIME: ${t||n} | CAST: ${(e.cast||[]).join(", ")||n}`,j=(e,t,n="",a=99)=>{
+for(const s of f)for(const r of(t?.axes?.[s]||[]).slice(0,a))e.push(`${n}${s}: ${Ve(r)}`)},U=/^[a-z][a-z0-9:_-]{0,63}$/i,K="\x3c!--[\\s\\S]*?(?:--\x3e|$)|<(\\/?)([a-z][a-z0-9:_-]*)(?=[\\s/>])(?:\"[^\"]*\"|'[^']*'|[^'\">])*?>";class z{constructor(e=64){this.max=e,this.map=new Map}get(e){
+if(!this.map.has(e))return;const t=this.map.get(e);return this.map.delete(e),this.map.set(e,t),t}set(e,t){if(this.map.delete(e),this.map.set(e,t),this.map.size>this.max){const e=this.map.keys().next().value;void 0!==e&&this.map.delete(e)}}clear(){this.map.clear()}}const q=(e,t,n="작업")=>{let a=null
+;return Promise.race([e,new Promise((e,s)=>{a=setTimeout(()=>s(new Error(`${n} 시간 초과 (${t}ms)`)),t)})]).finally(()=>{null!==a&&clearTimeout(a)})},V=e=>{let t=2166136261,n=2654435769;const a=String(e??"");for(let e=0;e<a.length;e+=1){const s=a.charCodeAt(e);t^=s,t=Math.imul(t,16777619),n^=s+e&65535,
+n=Math.imul(n,2246822507)}return(t>>>0).toString(16).padStart(8,"0")+(n>>>0).toString(16).padStart(8,"0")},Y=e=>{const t=String(e||"");if(!t)return 0;let n=0;for(let e=0;e<t.length;e+=1){const a=t.charCodeAt(e);n+=a>=44032&&a<=55215?.8:a>=19968&&a<=40959||a>=12352&&a<=12543?.9:.25}
+return Math.ceil(n)},H=e=>String(e??"").replace(/<(thoughts?|think|reasoning|analysis)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi,"").trim(),F=(e,t,n)=>String(e??"").replace(t,"").replace(n,"").replace(/\n{3,}/g,"\n\n").trim(),W=e=>F(e,m,p),J=e=>F(e,x,b),Q=e=>String(e??"").split(l).join(""),G=(e,t={})=>{
+const{isSystem:n=!1,stripAraya:a=!0,stripLegacyHayaku:s=!1}=t;let r=0,o=String(e??"");const i=[...a?[...n?[]:[m,p],g,y]:[],...s&&!n?[x,b]:[]];for(const e of i)o=o.replace(e,()=>(r+=1,""));return{text:o.replace(/\n{3,}/g,"\n\n").trim(),removedCount:r}
+},X=e=>String(e).replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),Z=/^(?:@(?:기억|memory|araya)|\/(?:기억|memory))(?=$|[\s:：-])/i,ee=e=>{const t=M(e),n=Z.exec(t);return n?{raw:t,query:M(t.slice(n[0].length).replace(/^[:：-]\s*/,""))||"지금까지 주요 사건, 인물 상태, 미해결 목표를 정리해줘."}:null},te=e=>{const t=M(e)
+;return!!t&&(!(!Z.test(t)&&!/^(?:\(ooc\b|\[ooc\b|ooc\s*:)/i.test(t))||!t.replace(/<ooc(?:\s[^>]*)?>[\s\S]*?<\/ooc\s*>/gi,"").trim().length&&/<ooc/i.test(t))},ne={"html-comment":{open:"\x3c!--",close:"--\x3e",label:"HTML 주석",re:/<!--([\s\S]*?)-->/g},lbdata:{open:"[LBDATA START]",close:"[LBDATA END]",
+label:"LBDATA 제어 블록",re:/\[LBDATA START\]([\s\S]*?)\[LBDATA END\]/gi},inlay:{open:"{{inlay::",close:"}}",label:"삽화 호출",re:/\{\{inlay::([^{}\r\n]+)\}\}/gi}},ae={img:"이미지","lb-xnai":"LightBoard 삽화","lb-lazy":"LightBoard 지연 표식","lb-stage":"LightBoard 무대 표식","lb-stage-marker":"LightBoard 무대 표식",
+thoughts:"생각 블록"},se=e=>{const t=M(e);if(U.test(t))return t.toLowerCase();const n=/^<([a-z][a-z0-9:_-]{0,63})(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*?>/i.exec(t);if(n){const e=t.slice(n[0].length);if(!e.trim()||new RegExp(`</${X(n[1])}\\s*>$`,"i").test(e))return n[1].toLowerCase()}
+throw new Error("태그 이름 또는 짝이 맞는 XML 예시를 입력하세요. 태그가 아닌 표식은 ‘시작·끝 표식’을 켜 주세요.")},re=(e,t)=>{const n=A(e)?e.split(/\r?\n/):e??[];if(!I(n)||n.length>128)throw new Error("SOURCE_RULES_INVALID: 규칙은 각 최대 128개입니다.");const a=[];for(const e of n){if(A(e)){const t=e.trim().toLowerCase();if(!t)continue
+;if(!U.test(t))throw new Error("SOURCE_IGNORE_TAGS_INVALID: 꺾쇠 없이 태그 이름만 입력하세요.");a.push(t);continue}if(!e||!A(e.open)||!A(e.close))throw new Error("SOURCE_DELIMITER_INVALID");const{open:n,close:s}=e
+;if(!n.trim()||""!==s&&!s.trim()||n.length>256||s.length>256||n===s||"sourceTags"===t&&!s.trim())throw new Error("SOURCE_DELIMITER_INVALID: 여는 표식과 서로 다른 닫는 표식을 입력하세요. 단일 표식은 원문 선택에 사용할 수 없습니다.");const r=/^<([a-z][a-z0-9:_-]*)>$/i.exec(n)
+;r&&s.toLowerCase()===`</${r[1].toLowerCase()}>`?a.push(r[1].toLowerCase()):a.push({open:n,close:s})}return[...new Map(a.map(e=>[JSON.stringify(e),e])).values()]},oe=e=>{
+if(!e||"object"!=typeof e||I(e)||null!=e.version&&1!==e.version||null!=e.controls&&!I(e.controls))throw new Error("SOURCE_RULES_INVALID");const t=A(e.ignoredTags)?e.ignoredTags.split(/\r?\n/):e.ignoredTags??[];if(!I(t))throw new Error("SOURCE_RULES_INVALID")
+;const n=t.map(String).map(e=>e.trim()).filter(e=>e.startsWith("@")).map(e=>e.slice(1)),a={version:1,ignoredTags:re(t.filter(e=>!A(e)||!e.trim().startsWith("@")),"ignoredTags"),unwrapTags:re(e.unwrapTags??[],"unwrapTags"),sourceTags:re(e.sourceTags??[],"sourceTags"),
+controls:[...new Set([...e.controls??[],...n])].sort()};if(a.controls.some(e=>!ne[e]))throw new Error("SOURCE_RULES_CONTROL_INVALID");const s=[...a.ignoredTags,...a.unwrapTags,...a.sourceTags]
+;if(new Set(s.map(e=>JSON.stringify(e))).size!==s.length)throw new Error("SOURCE_RULES_CONFLICT: 같은 태그를 여러 규칙에 지정할 수 없습니다.");const r=new Set;for(const e of s){const t=A(e)?{open:`<${e}>`,close:`</${e}>`}:e;for(const e of[t.open,t.close].filter(Boolean)){
+if(r.has(e))throw new Error("SOURCE_RULES_CONFLICT: 같은 여는/닫는 표식을 여러 규칙에 사용할 수 없습니다.");r.add(e)}if("object"==typeof e)for(const t of a.controls){const n=ne[t];if(e.open===n.open&&e.close===n.close)throw new Error("SOURCE_RULES_CONFLICT: 같은 기본 규칙이 이미 등록되어 있습니다.")}}return a},ie=(e,t,n,a,s)=>{
+if(n.close){const s=e.pop();if(!s||s[a]!==n[a])return e.length=0,!0;e.length||t.push({start:s.start,end:n.end,innerStart:s.end,innerEnd:n.start})}else s?e.length||t.push({start:n.start,end:n.end,innerStart:n.end,innerEnd:n.end}):e.push(n);return!1},le=(e,t)=>{const n=((e,t)=>{
+const n=new Set(t),a=[],s=[],r=[];let o,i=!1;const l=new RegExp(K,"gi");for(;o=l.exec(e);){const t=o[2]?.toLowerCase();if(!t||!n.has(t))continue;const c={start:o.index,end:l.lastIndex,name:t,close:Boolean(o[1]),self:/\/\s*>$/.test(o[0])};r.push(c),
+ie(a,s,c,"name",c.self||"img"===t&&!/<\/img\s*>/i.test(e.slice(c.end)))&&(i=!0)}return{ranges:s,tokens:r,invalid:i||a.length>0}})(e,t.filter(A)),a=((e,t)=>{const n=t.filter(e=>e&&"object"==typeof e),a=[],s=[],r=[];let o=0,i=!1;const l=n.flatMap((e,t)=>[{text:e.open,id:t,close:!1},...e.close?[{
+text:e.close,id:t,close:!0}]:[]]);for(;o<e.length&&l.length;){let t=null;for(const n of l){const a=e.indexOf(n.text,o);a<0||(!t||a<t.start||a===t.start&&n.text.length>t.text.length)&&(t={...n,start:a,end:a+n.text.length})}if(!t)break;o=t.end,r.push(t),ie(a,s,t,"id",!n[t.id].close)&&(i=!0)}return{
+ranges:s,tokens:r,invalid:i||a.length>0}})(e,t);return{ranges:[...n.ranges,...a.ranges].sort((e,t)=>e.start-t.start),tokens:[...n.tokens,...a.tokens],invalid:n.invalid||a.invalid}},ce=(e,t)=>{const n=[...t].sort((e,t)=>e.start-t.start||t.end-e.end),a=[];let s=0
+;for(const t of n)t.start>s&&a.push(e.slice(s,t.start)),s=Math.max(s,t.end);return a.push(e.slice(s)),a.join("")},de=(e,t)=>{const n=oe(t||{version:1,
+ignoredTags:["analysis","chainofthought","details","image","img","lb-lazy","lb-stage","lb-stage-marker","lb-xnai","ooc","reasoning","sot-memo","status","statusdata","think","thinking","thought","thoughts"],unwrapTags:[],sourceTags:[],controls:["html-comment","lbdata"]});let a=String(e??"")
+;const s=[];if(n.sourceTags.length){const t=le(a,n.sourceTags);if(t.tokens.length){const n=t.ranges[0];if(t.invalid||1!==t.ranges.length||2!==t.tokens.length||!a.slice(n?.innerStart,n?.innerEnd).trim())return{text:String(e??""),warnings:["원문 영역이 비어 있거나 불완전·중복되어 전체 본문을 사용합니다."]}
+;a=a.slice(n.innerStart,n.innerEnd)}}const r=(e,t)=>{let n=!1;const s=[];for(const r of e){const e=le(a,[r]);e.invalid?n=!0:s.push(...e[t])}return[s,n]},[o,i]=r(n.ignoredTags,"ranges");i&&s.push("닫히지 않거나 짝이 맞지 않는 제외 태그는 보존합니다."),o.length&&(a=ce(a,o.filter(e=>{const t=a.slice(e.start,e.innerStart)
+;return!(/^<lb-xnai\b/i.test(t)&&a.slice(e.innerStart,e.innerEnd).replace(ne.inlay.re,"").trim())})));const[l,c]=r(n.unwrapTags,"tokens");c&&s.push("닫히지 않거나 짝이 맞지 않는 제거 표식은 보존합니다."),l.length&&(a=ce(a,l));for(const e of n.controls)ne[e]&&(a=a.replace(ne[e].re,""));return{text:a,warnings:s}},ue=e=>{
+if(e?.sourceRules&&"object"==typeof e.sourceRules)try{return oe(e.sourceRules)}catch(e){}const t={version:1,
+ignoredTags:["analysis","chainofthought","details","image","img","lb-lazy","lb-stage","lb-stage-marker","lb-xnai","ooc","reasoning","sot-memo","status","statusdata","think","thinking","thought","thoughts"],unwrapTags:[],sourceTags:[],controls:["html-comment","lbdata"]
+},n=String(e?.filterTags??"").split(",").map(e=>e.trim().toLowerCase()).filter(e=>U.test(e));return oe({...t,ignoredTags:[...t.ignoredTags,...n]})},he=(e,t)=>{const n=oe(t||{version:1,
+ignoredTags:["analysis","chainofthought","details","image","img","lb-lazy","lb-stage","lb-stage-marker","lb-xnai","ooc","reasoning","sot-memo","status","statusdata","think","thinking","thought","thoughts"],unwrapTags:[],sourceTags:[],controls:["html-comment","lbdata"]
+}),a=new Map,s=e=>String(e||"").replace(/\s+/g," ").trim().slice(0,80),r=(e,t,n)=>{const s=a.get(e)||{name:e,kind:t,count:0,messages:0,example:""};s.count+=1,!s.example&&n&&(s.example=n),a.set(e,s)};for(const t of C(e).slice(0,40)){const e=W(String(t||"")),n=new Set,o=new RegExp(K,"gi");let i
+;for(;i=o.exec(e);){if(i[1]||!i[2])continue;const t=i[2].toLowerCase(),a=new RegExp(`</${X(t)}\\s*>`,"i").exec(e.slice(o.lastIndex));r(t,"tag",s(/\/\s*>$/.test(i[0])||!a?"":e.slice(o.lastIndex,o.lastIndex+a.index))||s(i[0])),n.add(t)}
+for(const[t,a]of Object.entries(ne))for(const o of e.matchAll(a.re))r(`@${t}`,"control",s(o[1])||s(o[0])),n.add(`@${t}`);for(const e of n)a.get(e).messages+=1}const o=(e,t)=>{if("control"===t)return n.controls.includes(e.slice(1))?"ignoredTags":""
+;for(const t of["sourceTags","ignoredTags","unwrapTags"])if(n[t].includes(e))return t;return""};return[...a.values()].map(e=>({...e,action:o(e.name,e.kind),hint:ae[e.name]||ne[e.name.slice(1)]?.label||""})).sort((e,t)=>t.messages-e.messages||t.count-e.count)},fe=(e,t=v)=>{
+const n=String(e??"").replace(m,"").replace(p,"");return de(n,ue(t)).text.replace(/\r\n/g,"\n").replace(/[ \t]+\n/g,"\n").replace(/\n{3,}/g,"\n\n").trim()},me=(e,t={},n=0)=>{const a=String(e??"");if(!a||n>16||!a.includes("{{"))return a;const s=t.chatVars||(t.chatVars={}),r=t.globalVars||{},o=e=>{
+const a=M(e),o=a.split("::"),i=T(M(o[0]))
+;return"user"===i?String(t.personaName||"User"):"char"===i?String(t.charName||"Character"):"chat_index"===i?String(t.chatIndex??0):"getvar"===i||"var"===i?String(s[o[1]]??"null"):"getglobalvar"===i?String(r[o[1]]??"null"):"setvar"===i?(s[o[1]]=String(o[2]??""),
+""):"equal"===i?String(me(o[1]||"",t,n+1)===me(o[2]||"",t,n+1)):"greater_equal"===i?String(Number(me(o[1]||"0",t,n+1))>=Number(me(o[2]||"0",t,n+1))):"or"===i?String(o.slice(1).some(e=>{const a=me(e,t,n+1);return"true"===a||"1"===a})):`{{${a}}}`};let i="";for(let e=0;e<a.length;){
+const s=a.slice(e).match(/^\{\{#(if|when)(?:::|\s+)/i);if(s){let r=1,o=e+2;for(;o<a.length&&r>0;)if("{"===a[o]&&"{"===a[o+1])r+=1,o+=2;else if("}"===a[o]&&"}"===a[o+1]){if(r-=1,0===r)break;o+=2}else o+=1;const l=`{{/${s[1].toLowerCase()}}}`,c=0===r?a.toLowerCase().indexOf(l,o+2):-1;if(0===r&&c>=0){
+const r=a.slice(e+s[0].length,o),d=a.slice(o+2,c),u=me(r,t,n+1).trim().toLowerCase();u&&"false"!==u&&"0"!==u&&"null"!==u&&(i+=me(d,t,n+1).replace(/^\r?\n|\r?\n$/g,"")),e=c+l.length;continue}}i+=a[e],e+=1}for(let e=0;e<4&&i.includes("{{");e+=1){const e=i.replace(/\{\{([^{}]+)\}\}/g,(e,t)=>o(t))
+;if(e===i)break;i=e}return i},pe=e=>e&&"object"==typeof e?{comment:String(e.comment??""),in:String(e.in??""),out:String(e.out??""),type:String(e.type??""),ableFlag:Boolean(e.ableFlag),flag:A(e.flag)?e.flag:""
+}:null,ge=e=>I(e)?e.map(pe).filter(e=>e&&"editprocess"===e.type&&e.in):[],ye=(e,t)=>`${e}:${V(`${t.in}\0${t.out}\0${t.ableFlag?t.flag||"":"g"}`).slice(0,8)}`,xe=(e,t,n,a)=>{let s=E(t).replace(/\r\n/g,"\n");if(!I(n)||!n.length)return s
+;const r=e=>e.includes("<move_top>")?0:e.includes("<move_bottom>")?2:1,o=e=>Number(/<order\s+(-?\d+)>/i.exec(e)?.[1]||0),i=[];for(let t=0;t<n.length;t+=1){const a=n[t];if(!a||a.type!==e||!a.in||E(a.out).startsWith("@@"))continue;const s=a.ableFlag?String(a.flag||"g"):"g";i.push({s:a,flagText:s,
+bucket:r(s),order:o(s),idx:t})}i.sort((e,t)=>e.bucket-t.bucket||t.order-e.order||e.idx-t.idx);for(const{s:e,flagText:t}of i)try{const n=e.ableFlag&&t.includes("<cbs>")&&S(a)?String(a(e.in)):e.in;if(!n)continue;let r=""
+;for(const[e,n]of[["<ignore_case>","i"],["<multiline>","m"],["<dotall>","s"],["<global>","g"]])t.includes(e)&&(r+=n);let o=Array.from(new Set((t.replace(/<[^>]+>/g,"").replace(/[^dgimsuvy]/g,"")+r).split(""))).join("");o.includes("g")||t.includes("<no_g>")||(o+="g");const i=new RegExp(n,o)
+;if(!i.test(s))continue;i.lastIndex=0;let l=E(e.out).replace(/\\n/g,"\n");t.includes("<no_end_nl>")&&l.endsWith("\n")&&(l=l.slice(0,-1)),s=s.replace(i,(...e)=>{
+const t=e[0],n=e.length>=4&&"object"==typeof e[e.length-1]&&null!==e[e.length-1]&&A(e[e.length-2]),s=n?e[e.length-1]:null,r=n?e[e.length-2]:e[e.length-1],o=n?e[e.length-3]:e[e.length-2],i=n?e.slice(1,-3):e.slice(1,-2),c=l.replace(/\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g,(e,n,a)=>{if("$$"===e)return"$"
+;if("$&"===e)return t;if("$`"===e)return A(r)?r.slice(0,o):"";if("$'"===e)return A(r)?r.slice(o+t.length):"";if(void 0!==n)return void 0!==s?.[n]?String(s[n]):"";const l=parseInt(a,10);return 0===l?t:l>=1&&l<=i.length&&void 0!==i[l-1]?String(i[l-1]):""});return c.includes("{{")&&S(a)?String(a(c)):c
+})}catch(e){}return s
+},be=/\d{4}[-.\/]\d{1,2}[-.\/]\d{1,2}[^\S\n]*(?:\([^)\n]{1,18}\))?[·|,\s]*(?:오전|오후|아침|점심|저녁|밤|새벽|AM|PM)?[^\S\n]*\d{1,2}:\d{2}(?:[^\S\n]*(?:AM|PM))?|\b\d{1,2}\/\d{1,2}\|[^|\n]{1,12}\|[^\S\n]*(?:AM|PM)?[^\S\n]*\d{1,2}:\d{2}|(?:(?:기원전|BCE?|음력|[가-힣A-Za-z]{1,8}(?:력|기원|연호|년호))\s*)?(?:\d{1,4}\s*년[^\S\n]*)?(?:\d{1,2}\s*월|[가-힣]{1,5}월)[^\S\n]*(?:\d{1,2}\s*일|초[가-힣]{1,2}|보름)[^\S\n]*(?:\([^)\n]{1,18}\))?(?:[·|,\s]*(?:오전|오후|아침|점심|저녁|밤|새벽)?[^\S\n]*\d{1,2}(?::\d{2}|시(?:[^\S\n]*\d{1,2}분)?)?)?/i,$e=e=>{
+const t=String(e??""),n=new RegExp(be.source,be.flags+"g");for(const e of t.matchAll(n)){const n=t.lastIndexOf("\n",e.index-1)+1,a=t.slice(n,e.index),s=t.slice(e.index+e[0].length);if(/^\p{L}/u.test(s)||/["“”'‘’]/.test(a))continue;const r=a.split(/[\[|【<]/)[0]
+;if(!/\p{L}/u.test(r)||/^[^\p{L}]*[\p{L} ]{1,12}[:：]\s*$/u.test(r))return e[0].replace(/\|/g," ").replace(/\s+/g," ").trim()}return""
+},we=[[/한밤중|자정|midnight/i,0,119,"자정 무렵"],[/새벽|동틀|dawn/i,0,359,"새벽"],[/아침|morning/i,360,599,"아침"],[/오전|forenoon/i,360,719,"오전"],[/점심|정오|한낮|noon|midday/i,660,839,"점심"],[/오후|afternoon/i,720,1079,"오후"],[/저녁|황혼|노을|dusk|sunset|evening/i,1020,1259,"저녁"],[/심야|늦은\s*밤|late\s*night/i,1320,1439,"심야"],[/밤|night/i,1140,1439,"밤"],[/낮|daytime/i,600,1019,"낮"]],ve={
+한:1,하루:1,두:2,이틀:2,세:3,사흘:3,네:4,나흘:4,다섯:5,닷새:5,여섯:6,엿새:6,일곱:7,이레:7,여덟:8,여드레:8,아홉:9,열:10,열흘:10,몇:3,며칠:3,수:3},ke=["일","월","화","수","목","금","토"],Ie={초하루:1,초이틀:2,초사흘:3,초나흘:4,초닷새:5,초엿새:6,초이레:7,초여드레:8,초아흐레:9,초열흘:10,보름:15
+},Ce=/^(?:정|동짓달|섣달|세|개|매|반|내|전|익|당|작|연|생|대|만|초|한|두|세|네|몇|수|이|그|저)월$/,Se=(e,t)=>(e%t+t)%t,Ae=e=>E(e).split(/[,/]+/).map(M).filter(Boolean),Ee=e=>{const t=I(e.months)&&e.months.length?e.months.map((t,n)=>"object"==typeof t?{name:M(t.name)||`${n+1}월`,days:Math.max(1,+t.days||30)}:{
+name:e.monthNames?.[n]||`${n+1}월`,days:Math.max(1,+t||30)}):Array.from({length:k(e.monthCount,1,60,12)},(t,n)=>({name:e.monthNames?.[n]||`${n+1}월`,days:k(e.daysPerMonth,1,200,30)})),n=I(e.weekdays)?e.weekdays.map(M).filter(Boolean):A(e.weekdays)?Ae(e.weekdays):ke,a=e.epoch||{};return{
+name:M(e.name)||"작중력",era:void 0!==e.era?M(e.era):M(e.name)||"작중력",yearDir:e.yearDir<0||e.reverse?-1:1,months:t,yearDays:t.reduce((e,t)=>e+t.days,0),weekdays:n,epoch:{y:Number.isFinite(+a.y)?+a.y:1,m:k(a.m,1,t.length,1),d:k(a.d,1,200,1),wd:Math.max(0,+a.wd||0)},...e.inferred?{inferred:!0}:{}}
+},Me=e=>{if(!e)return null;if("object"==typeof e&&e.months)return Ee(e);const t=M(e);if(!t||/^(gregorian|그레고리력?|서력|양력|default)$/i.test(t))return null;if(/^(음력|lunar)$/i.test(t))return Ee({name:"음력",era:"음력",months:[30,29,30,29,30,29,30,29,30,29,30,29]});if(/^(기원전|bc|bce)$/i.test(t))return Ee({
+name:"기원전",era:"기원전",yearDir:-1,months:[31,28,31,30,31,30,31,31,30,31,30,31]});if(/^(360|fantasy|판타지)$/i.test(t))return Ee({name:"판타지력",era:""});if("{"===t[0])try{const e=JSON.parse(t);if(e&&(e.months||e.weekdays||e.name))return Ee(e)}catch(e){}const n={name:"",yearDir:1,months:Array(12).fill(30),
+weekdays:ke,epoch:{y:1,m:1,d:1,wd:0}};for(const e of t.split("|").map(M).filter(Boolean)){let t,a
+;/^(?:역행|reverse|bc|bce)$/i.test(e)?n.yearDir=-1:/^(?:연호없음|무연호)$/i.test(e)?n.era="":(t=e.match(/^(?:월|months?)\s*[:=]\s*(.+)$/i))?n.months=(a=M(t[1]).match(/^(\d{1,3})\s*[x×*]\s*(\d{1,2})$/i))?Array(k(a[2],1,60,12)).fill(k(a[1],1,200,30)):Ae(t[1]).map(e=>(a=e.match(/^(.+?)\s*[:=]\s*(\d{1,3})$/))?{
+name:M(a[1]),days:k(a[2],1,200,30)}:/^\d+$/.test(e)?+e:{name:e,days:30}):(t=e.match(/^(?:요일|주기|weekdays?|cycles?)\s*[:=]\s*(.+)$/i))?n.weekdays=/^(?:없음|none)$/i.test(M(t[1]))?[]:t[1]:(t=e.match(/^(?:기준|epoch)\s*[:=]\s*(-?\d+)[-.](\d+)[-.](\d+)(?:=(\d+))?$/i))?n.epoch={y:+t[1],m:+t[2],d:+t[3],
+wd:+(t[4]||0)}:n.name||(n.name=e)}return Ee(n)},Te=(e,t,n)=>e.months.slice(0,t-1).reduce((e,t)=>e+t.days,n-1),Oe=(e,t)=>{const n=e.epoch,a=t+Te(e,n.m,n.d),s=Math.floor(a/e.yearDays);let r=Se(a,e.yearDays),o=1;for(let t=0;t<e.months.length;t++){if(r<e.months[t].days){o=t+1;break}r-=e.months[t].days}
+return{y:e.yearDir<0?n.y-s:n.y+s,m:o,d:r+1,mName:e.months[o-1]?.name||`${o}월`}},Re=(e,t,n=null)=>{const a=Oe(e,t),r=e.yearDir<0&&a.y<=0,o=n?.noYear?`${a.mName} ${a.d}일`:`${r?"기원후 ":e.era?`${e.era} `:""}${r?1-a.y:a.y}년 ${a.mName} ${a.d}일`,i=n?.withWeekday?Pe({ax:"cal",s:t*s},e,n.wdAnchor):""
+;return i?`${o} (${i})`:o
+},Be=e=>`${e.name}${e.yearDir<0?"·역행":""}|${e.months.some((e,t)=>e.name!==`${t+1}월`)?e.months.map(e=>`${e.name}(${e.days})`).join(","):`${e.months.length}개월(${e.months[0].days===e.months[1]?.days?e.months[0].days:e.months.map(e=>e.days).join("/")})`}|요일:${e.weekdays?.length?e.weekdays.join(","):"없음"}`,Pe=(e,t=null,n=null)=>{
+if(!e)return"";const a=Math.floor(e.s/s);return n?.names?.length?n.names[Se(a-n.dayIdx+n.wdIdx,n.names.length)]:t?t.weekdays?.length?t.weekdays[Se(a+(t.epoch?.wd||0),t.weekdays.length)]:"":"abs"===e.ax?ke[new Date(a*s*6e4).getUTCDay()]:""},Ne=e=>(e%s+s)%s,Le=(e,t=null,n=null)=>{if(!e)return"불명"
+;const a=e=>String(e).padStart(2,"0"),r=e=>`${a(Math.floor(Ne(e)/60))}:${a(Ne(e)%60)}`,o=n=>"rel"===e.ax?`${Math.floor(n/s)+1}일차`:"cal"===e.ax&&t?Re(t,Math.floor(n/s),{noYear:Boolean(e.ny)}):(()=>{const t=new Date(6e4*n),s=`${a(t.getUTCMonth()+1)}-${a(t.getUTCDate())}`
+;return e.ny?s:`${t.getUTCFullYear()}-${s}`})();let i=o(e.s);if("minute"===e.p)i=e.s===e.e?`${i} ${r(e.s)}`:`${i} ${r(e.s)} → ${r(e.e)}`;else if("hour"===e.p)i=`${i} ${Math.floor(Ne(e.s)/60)}시경`;else if("part"===e.p){const t=we.find(([,t,n])=>t===Ne(e.s)&&n===Ne(e.e))
+;i=`${i} ${t?t[3]:`${r(e.s)}~${r(e.e)}`}`}else"day"===e.p&&e.e-e.s>=2*s&&(i=`${i} ~ ${o(e.e)}`);if(n?.withWeekday){const a=Pe(e,t,n.wdAnchor);a&&(i+=` (${a})`)}return i},De=(e,t=null,n=null)=>{const a=M(e);if(!a||/^(불명|미상|알\s*수\s*없음|모름|없음|unknown|n\/?a|\?+|-+)$/i.test(a))return null
+;if(/^(유지|same|계속)$/i.test(a)&&t)return{st:{...t},isRelative:!0,isSame:!0};const r=((e,t=null)=>{
+const n=M(e),a=n.match(/^(기원전|BCE?|음력|[가-힣A-Za-z]{1,8}(?:력|기원|연호|년호))(?=\s)/i),s=n.match(/(?:^|[\s년])([가-힣]{1,5}월)(?=\s*(?:\d{1,2}\s*일|초|보름))/),r=s&&!Ce.test(s[1])?s[1]:"",o=n.match(/(?:(\d{1,2})\s*월|[가-힣]{1,5}월)\s*(\d{1,2})\s*일?/),i=+(o?.[1]||0),l=+(o?.[2]||0)
+;if(!n||!a&&!r&&i<=12&&l<=31)return null;if(a&&/^음력$/i.test(a[1]))return"음력"===t?.name?t:Me("음력");if(a&&/^(기원전|BCE?)$/i.test(a[1]))return"기원전"===t?.name?t:Me("기원전");const c=a?M(a[1]):t?.era||t?.name||"작중력";if(!t)return Ee({name:c,era:c,months:r?[{name:r,days:Math.max(30,l)
+}]:Array(Math.max(12,i)).fill(Math.max(30,l)),inferred:!0});if(!t.inferred)return t;const d=t.months.map(e=>({...e}));let u=Boolean(a&&!t.era);for(r&&!d.some(e=>e.name===r)&&(d.push({name:r,days:Math.max(30,l)}),u=!0);i>d.length;)d.push({name:`${d.length+1}월`,days:30}),u=!0
+;const h=i>0?i-1:d.findIndex(e=>e.name===r);return h>=0&&l>d[h].days&&(d[h].days=l,u=!0),u?Ee({...t,era:t.era||c,months:d,inferred:!0}):t})(a,n),o=r||n,i=((e,t=null)=>{const n=M(e);if(!n)return null;if(t?.weekdays?.length){
+const e=[...t.weekdays.entries()].filter(([,e])=>e).sort((e,t)=>t[1].length-e[1].length).find(([,e])=>new RegExp(`(?:^|[\\s·|((\\[/,])${e.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}(?:$|[\\s·|)\\]/,])`).test(n));if(e)return{idx:e[0],names:t.weekdays}}let a
+;if(a=n.match(/([일월화수목금토])요일|([日月火水木金土])曜日|\(\s*([일월화수목금토日月火水木金土])\s*(?:요일|曜日)?(?:\s*[·|,/\s]\s*\d+\s*(?:일\s*차|日\s*目))?\s*\)/)){const e=a[1]||a[2]||a[3],t="일월화수목금토".indexOf(e);return{idx:t>=0?t:"日月火水木金土".indexOf(e),names:ke}}
+return(a=n.match(/\b(sun|mon|tue|wed|thu|fri|sat)(?:day|sday|nesday|rsday|urday)?\b/i))?{idx:["sun","mon","tue","wed","thu","fri","sat"].indexOf(T(a[1])),names:ke}:null})(a,o);let l,c=!1,d=null,u=0,h=0;if((l=a.match(/(\d{1,2}):(\d{2})/))?(d=+l[1],u=+l[2],
+h=1):(l=a.match(/(\d{1,2})\s*시(?!간)(?:\s*(\d{1,2})\s*분|\s*(반))?/))?(d=+l[1],u=l[2]?+l[2]:l[3]?30:0,h=l[2]||l[3]?1:0):(l=a.match(/\b(\d{1,2})\s*(am|pm)\b/i))&&(d=+l[1]),null!==d){const e=/오후|저녁|밤|\bpm\b/i.test(a),t=/오전|새벽|아침|\bam\b/i.test(a);12===d&&/밤|자정|midnight/i.test(a)?d=0:e&&d<12&&(d+=12),
+(t&&12===d||24===d)&&(d=0),(d>23||u>59)&&(d=null)}const f=null===d?we.find(([e])=>e.test(a)):null;let m,p=o?"cal":"abs",g=null,y=!1
+;const x=o?"cal"===t?.ax?Oe(o,Math.floor(t.s/s)).y:o.epoch.y:"abs"===t?.ax?new Date(6e4*t.s).getUTCFullYear():2e3,b=(e,t,n)=>o?t>=1&&t<=o.months.length&&n>=1&&n<=o.months[t-1].days?((e,t,n,a)=>(e.yearDir<0?e.epoch.y-t:t-e.epoch.y)*e.yearDays+Te(e,n,a)-Te(e,e.epoch.m,e.epoch.d))(o,e,t,n)*s:null:((e,t,n,a=0,s=0)=>{
+if(t<1||t>12||n<1||n>31)return null;const r=new Date(Date.UTC(2e3,0,1));return r.setUTCFullYear(e,t-1,n),r.setUTCHours(a,s,0,0),r.getUTCMonth()!==t-1||r.getUTCDate()!==n?null:Math.floor(r.getTime()/6e4)})(e,t,n),$=o?.months.map((e,t)=>({n:e.name,i:t+1
+})).sort((e,t)=>t.n.length-e.n.length).find(e=>a.includes(e.n)),w=Object.keys(Ie).find(e=>a.includes(e)),v=a.match(/(-?\d{1,4})\s*년/);if(m=a.match(/(-?\d{1,4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?/))g=b(+m[1],+m[2],+m[3]);else if($){
+const e=a.slice(a.indexOf($.n)+$.n.length).match(/^\s*(\d{1,2})\s*일?/),n=e?+e[1]:w?Ie[w]:null;null!==n&&(c=!v&&(t?.ax!==p||Boolean(t.ny)),g=b(v?+v[1]:x,$.i,n))
+}else(m=a.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일?/))||(m=a.match(/(?:^|[^\d:])(\d{1,2})[-/](\d{1,2})(?![\d:])/))?(c=!v&&(t?.ax!==p||Boolean(t.ny)),g=b(v?+v[1]:x,+m[1],+m[2]),
+!v&&null!==g&&t?.ax===p&&g<t.s-Math.floor(.5*(o?.yearDays||365))*s&&(g=b(x+(o?.yearDir||1),+m[1],+m[2]))):o&&w&&(m=a.match(/(\d{1,2})\s*월/))&&(c=!v&&("cal"!==t?.ax||Boolean(t.ny)),g=b(v?+v[1]:x,+m[1],Ie[w]));null===g&&(m=a.match(/(\d+)\s*일\s*차|(?:day|D)\s*\+?\s*(\d+)/i))&&(p="rel",
+g=(Math.max(1,+(m[1]??m[2]))-1)*s);const k=e=>c?{...e,ny:!0}:e;if(null===g&&t){const e=t.e-Ne(t.e),n=((e,t=365)=>{if(/다음\s*날|이튿날|익일|next\s*day|following\s*day|tomorrow|내일/i.test(e))return s;if(/전날|전일|어제|previous\s*day|yesterday/i.test(e))return-s
+;if(/같은\s*날|당일|그날|same\s*day|유지|same/i.test(e))return 0;const n=e.match(/(하루|이틀|사흘|나흘|닷새|엿새|이레|여드레|열흘|며칠)\s*(후|뒤|만에|지나|째|가\s*지나)/);if(n)return(ve[n[1]]??1)*s
+;const a=e.match(/(\d+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇|수)\s*(분|시간|일|주일?|달|개월|년|minutes?|hours?|days?|weeks?|months?|years?)\s*(후|뒤|만에|지나|later|after)/i);if(a){
+const e=/^\d+$/.test(a[1])?+a[1]:ve[a[1]]??1,n=T(a[2]),r=[["분",1],["minute",1],["시간",60],["hour",60],["일",s],["day",s],["주",7*s],["week",7*s],["달",30*s],["개월",30*s],["month",30*s]].find(([e])=>n.startsWith(e));return e*(r?r[1]:t*s)}
+return/직후|잠시\s*(후|뒤)|얼마\s*(후|뒤)|곧이어|shortly|moments?\s*later/i.test(e)?30:null})(a,o?.yearDays||365);if((null!==n||null!==d||f)&&(y=!0,c=Boolean(t.ny)),null!==n&&(Math.abs(n)>=s||!n)){if(p=t.ax,g=e+Math.round(n/s)*s,null===d&&!f)return{st:k({ax:p,s:g,e:g+(Math.abs(n)>=30*s?7*s:s)-1,p:"day"}),
+isRelative:y,cal:r,wdHit:i}}else{if(null!==n)return{st:k({ax:t.ax,s:t.e+n,e:t.e+n+59,p:"hour"}),isRelative:y,cal:r,wdHit:i};(null!==d||f)&&(p=t.ax,g=e+(null!==d?60*d+u:f[1])<t.s-60?e+s:e)}}else null!==g||t||null===d&&!f||(p="rel",g=0,y=!0);return null===g?null:{st:k(null!==d?{ax:p,s:g+60*d+u,
+e:g+60*d+u+(h?0:59),p:h?"minute":"hour"}:f?{ax:p,s:g+f[1],e:g+f[2],p:"part"}:{ax:p,s:g,e:g+s-1,p:"day"}),isRelative:y,cal:r,wdHit:i}},_e=(e,t="",n=null,a="")=>{let r=Me(a)||(n?.calendar?Me(n.calendar):null),o=n?.wdAnchor?{...n.wdAnchor}:null,i=n?.st?{...n.st}:null;if(i&&r&&"abs"===i.ax&&(i=null),
+!i&&M(t)){const e=M(t),n=r||/^\d{4}-\d{2}-\d{2}$/.test(e)?De(e,null,r):null;n?.st&&(i=n.st,n.cal&&!a&&(r=n.cal))}let l=i&&"rel"!==i.ax&&!i.ny?i:null;const c=[];for(const t of e){!a&&M(t.packet?.cal)&&(r=Me(t.packet.cal)||r);const e=M(t.packet?.time)||$e(t.rawA||"");let n=!1,d=e?De(e,i,r):null
+;d?.cal&&!a&&(r=d.cal),d?.st&&(i&&i.ax===d.st.ax&&!i.ny&&"rel"!==i.ax&&!d.st.ny&&d.st.s<i.s-60?(n=!0,d=null):(i=d.st,l||"rel"===i.ax||i.ny||(l=i),d.wdHit&&!o&&(o={dayIdx:Math.floor(i.s/s),wdIdx:d.wdHit.idx,names:d.wdHit.names,ax:i.ax}))),c.push({rec:t,st:i?{...i}:null,inherited:!d&&Boolean(i),
+dateConflict:n,display:i?Le(i,r):e||"불명"})}if(l){const e=l.ax,t=c.findIndex(t=>t.st?.ax===e&&!t.st.ny);if(t>0){const n=l.s-Ne(l.s),a=c[t-1],i=("rel"===a?.st?.ax?Math.floor(a.st.s/s):0)+("rel"===a?.st?.ax&&Ne(l.s)<Ne(a.st.s)-60?1:0);"rel"===o?.ax&&(o.dayIdx=Math.floor(n/s)+(o.dayIdx-i),o.ax=e)
+;for(let a=0;a<t;a++){const t=c[a];if("rel"===t.st?.ax){const a=n+(Math.floor(t.st.s/s)-i)*s;t.st={ax:e,s:a+Ne(t.st.s),e:a+Ne(t.st.e),p:t.st.p},t.display=Le(t.st,r)}}}}for(const e of c)e.rec.computedTime={display:e.display,st:e.st,weekday:Pe(e.st,r,o),inherited:e.inherited,
+dateConflict:e.dateConflict};const d=c[c.length-1];return d?{display:d.display,st:d.st,weekday:Pe(d.st,r,o),calendar:r,wdAnchor:o,anchorDate:t||""}:null},je=(e,t,n=0,a=0,r="live")=>{const o="inherited"===r?null:Math.max(0,a-(n??0));if(t&&e&&t.ax===e.ax){
+const n=Math.floor(t.s/s)-Math.floor(e.s/s),a=Math.max(0,t.s-e.e);if(1===n)return a>=60&&a<2160?`어제(${Math.round(a/60)}시간 전)`:"어제";if(n>=2)return`${n}일 전`;if(0===n)return a>=60?`같은 날 ${Math.round(a/60)}시간 전`:a>=5?`같은 날 ${a}분 전`:o>0?`${o}턴 전`:""}return o>0?`${o}턴 전`:"inherited"===r?"이전 채팅":""
+},Ue=(e,t=null,n=0)=>{const a=M(e?.computedTime?.display||e?.packet?.time),s=je(e?.computedTime?.st,t,e?.turnIdx,n,e?.origin);return["inherited"===e?.origin?"Past":`T${(e?.turnIdx??0)+1}`,a&&"불명"!==a?a:"",s].filter(Boolean).join(" · ")},Ke=(e="none")=>({source:e,partial:!1,s:"",loc:"",time:"",
+cal:"",cast:[],axes:{E:[],W:[],N:[],P:[]},resolved:[]}),ze=e=>Boolean(e&&"none"!==e.source&&(e.s||e.loc||e.time||e.cal||e.cast&&e.cast.length||e.resolved?.length||e.axes&&f.some(t=>e.axes[t]?.length))),qe=e=>String(e??"").normalize("NFKC").toLowerCase().replace(/\s+/g," ").trim(),Ve=e=>{
+const t=M(e?.key),n=M(e?.text);if(!t)return n;if(!n)return t;const a=qe(t),s=qe(n);return a===s||a.length>=6&&s.startsWith(a)?n:`${t} | ${n}`},Ye=(e,t={})=>{const n=!0===t.allowBare,a=t.source||"inline";let s=H(e);const r=/```(?:[a-z0-9_-]+)?\s*\r?\n([\s\S]*?)```/i.exec(s)
+;r&&(n||/ARAYA_PKT/i.test(r[1]))&&(s=r[1]);const o=/<!--\s*ARAYA_PKT\b/i.exec(s);let i="",l=!1;if(o){const e=s.slice(o.index+o[0].length),t=e.indexOf("--\x3e");t>=0?i=e.slice(0,t):(i=e,l=!0)}else{if(!n)return Ke("none");i=s}const c=Ke(a);c.partial=l;const d={E:"E",ENTITY:"E",CHARACTER:"E",W:"W",
+WORLD:"W",LOCATION:"W",N:"N",NARRATIVE:"N",EVENT:"N",P:"P",PLANNER:"P",HOOK:"P",GOAL:"P"};for(const e of i.split(/\r?\n/)){const t=e.trim().replace(/^[-*•]\s+/,"").replace(/\*\*([^*]+)\*\*/g,"$1").trim(),n=/^([A-Z_]+)\s*:\s*(.+)$/i.exec(t);if(!n)continue;const a=n[1].toUpperCase(),s=n[2].trim()
+;if(s)if("S"===a||"SUMMARY"===a)c.s=c.s?`${c.s} ${s}`:s;else if("LOC"===a)for(const e of s.split("|").map(e=>e.trim()).filter(Boolean)){const t=/^(LOC|TIME|CAL|CAST)\s*[:=]\s*(.+)$/i.exec(e);if(t){const e=t[1].toUpperCase()
+;"LOC"===e?c.loc=t[2].trim():"TIME"===e?c.time=t[2].trim():"CAL"===e?c.cal=t[2].trim():"CAST"===e&&(c.cast=D(t[2]))}else c.loc||(c.loc=e)}else if("TIME"===a)c.time=s;else if("CAL"===a)c.cal=s;else if("CAST"===a)c.cast=D(s);else if("RESOLVED"===a)c.resolved.push(...D(s,/[,;|、]/));else if(d[a]){
+const e=s.indexOf("|");let t="",n=s;if(e>0)t=s.slice(0,e).trim(),n=s.slice(e+1).trim();else{const e=s.indexOf(":");e>0&&e<36&&(t=s.slice(0,e).trim(),n=s.slice(e+1).trim())}n&&c.axes[d[a]].push({key:t||n.slice(0,24),text:n})}}return ze(c)?c:Ke("none")},He=e=>{const t=[]
+;return e?.s&&t.push(`S: ${e.s}`),(e?.loc||e?.time||e?.cast?.length)&&t.push(_(e,e.time,"-")),e?.cal&&t.push(`CAL: ${e.cal}`),j(t,e),e?.resolved?.length&&t.push(`RESOLVED: ${e.resolved.join(", ")}`),t
+},Fe=e=>He(e||{}).join("\n"),We=e=>["\x3c!-- ARAYA_PKT",...He(e||{}),"--\x3e"].join("\n"),Je="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",Qe=(()=>{const e=new Int16Array(128).fill(-1);for(let t=0;t<64;t+=1)e[Je.charCodeAt(t)]=t;return e})(),Ge=e=>{let t=""
+;for(let n=0;n<e.length;n+=3){const a=e[n]<<16|(e[n+1]||0)<<8|(e[n+2]||0);t+=Je[a>>18&63]+Je[a>>12&63]+(n+1<e.length?Je[a>>6&63]:"=")+(n+2<e.length?Je[63&a]:"=")}return t},Xe=e=>{if(!(I(e)||e instanceof Float32Array))return null;const t=e.length;if(!t)return null;let n=0;for(let a=0;a<t;a+=1){
+const t=Math.abs(Number(e[a])||0);t>n&&(n=t)}const a=n>0?n/127:1,s=new Uint8Array(t);for(let n=0;n<t;n+=1){const t=Math.round((Number(e[n])||0)/a)+128;s[n]=t<1?1:t>255?255:t}return{dim:t,scale:a,q8:Ge(s)}},Ze=e=>{if(!e||!e.q8||!e.dim)return null;const t=(e=>{
+const t=String(e??"").replace(/[^A-Za-z0-9+/=]/g,""),n=t.length;if(!n||n%4!=0)return new Uint8Array(0);const a=("="===t[n-1]?1:0)+("="===t[n-2]?1:0),s=new Uint8Array(n/4*3-a);let r=0;const o=e=>"="===t[e]?0:Qe[t.charCodeAt(e)];for(let e=0;e<n;e+=4){const n=o(e)<<18|o(e+1)<<12|o(e+2)<<6|o(e+3)
+;s[r++]=n>>16&255,"="!==t[e+2]&&(s[r++]=n>>8&255),"="!==t[e+3]&&(s[r++]=255&n)}return s})(e.q8);if(t.length!==e.dim)return null;const n=new Float32Array(e.dim),a=Number(e.scale)||1;for(let s=0;s<e.dim;s+=1)n[s]=(t[s]-128)*a;return n},et=(e,t)=>{if(!e||!t||e.length!==t.length||!e.length)return 0
+;let n=0,a=0,s=0;for(let r=0;r<e.length;r+=1)n+=e[r]*t[r],a+=e[r]*e[r],s+=t[r]*t[r];return a>0&&s>0?n/(Math.sqrt(a)*Math.sqrt(s)):0},tt=e=>{const t=e.embeddingProvider||"openai";let n=M(e.embeddingUrl);const a={
+voyage:["https://api.voyageai.com/v1/embeddings","/embeddings",/\/contextualizedembeddings$/i],"voyage-context":["https://api.voyageai.com/v1/contextualizedembeddings","/contextualizedembeddings",/\/embeddings$/i]}[t];return a?n&&n!==v.embeddingUrl?(n=n.replace(/\/+$/,""),
+a[2].test(n)?n.replace(a[2],a[1]):/\/v\d+$/i.test(n)?`${n}${a[1]}`:n):a[0]:n},nt=e=>{const t=M(e.embeddingModel);return!t||"openai"!==e.embeddingProvider&&t===v.embeddingModel?"voyage"===e.embeddingProvider?"voyage-3.5":"voyage-context"===e.embeddingProvider?"voyage-context-4":t:t
+},at=e=>e&&e.embeddingEnabled?V(`${e.embeddingProvider||"openai"}|${tt(e)}|${nt(e)}|${Number(e.embeddingDims)||0}`):"",st=e=>{const t=[];for(const n of String(e||"").normalize("NFKC").toLocaleLowerCase("und").match(/[\p{L}\p{N}_]+/gu)||[]){t.push(`w:${n}`);const e=Array.from(n)
+;for(let n=1;n<e.length;n+=1)t.push(`g:${e[n-1]}${e[n]}`)}return t},rt=(e,t)=>{if(!e.length||!M(t))return new Map;const n=[...new Set(st(t))];if(!n.length)return new Map;const a=e.map(e=>{const t=new Map;let n=0;const a=I(e.fields)&&e.fields.length?e.fields:[[1,e.text]];for(const[e,s]of a){
+if(!e||!s)continue;const a=st(s);n+=a.length*e;for(const n of a)t.set(n,(t.get(n)||0)+e)}return{id:e.id,tf:t,len:n}}),s=new Map;for(const e of a)for(const t of e.tf.keys())s.set(t,(s.get(t)||0)+1);const r=a.reduce((e,t)=>e+t.len,0)/Math.max(1,a.length),o=new Map;for(const e of a){let t=0
+;const i=.25+e.len/Math.max(1,r)*.75;for(const r of n){const n=e.tf.get(r)||0;if(!n)continue;const o=s.get(r)||0;t+=Math.log(1+(a.length-o+.5)/(o+.5))*(2.2*n/(n+1.2*i))}t>0&&o.set(e.id,t)}return o},ot=(e,t,n="w:")=>{const a=new Set(st(e).filter(e=>e.startsWith(n)));if(!a.size)return 0
+;const s=new Set(st(t).filter(e=>e.startsWith(n)));let r=0;for(const e of a)s.has(e)&&(r+=1);return r/a.size
+},it=e=>/^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(M(e)),lt=e=>Boolean(e&&"object"==typeof e&&(e.memo||e.chatId||e.chat_id||e.messageId||e.message_id||e.saying||e.generationInfo&&"object"==typeof e.generationInfo&&Object.keys(e.generationInfo).length>0)),ct=["Current\\s+Input","Latest\\s+User\\s+Input\\s+to\\s+Continue\\s+From","Physis","Writing\\s+Cue","current_message"],dt=e=>{
+const t=W(String(e||""));for(const e of ct){const n=t.match(new RegExp(`<\\s*${e}\\b[^>]*>([\\s\\S]*?)<\\s*\\/\\s*${e}\\s*>`,"i"));if(n?.[1]){const e=n[1].replace(/^```[a-z0-9_-]*\s*|\s*```$/gi,"").trim();if(e&&!/\{\{[\s\S]{0,120}?\}\}/.test(e))return e}}
+const n=/^#\s*Current\s+Input\b([\s\S]*)$/im.exec(t);if(n?.[1]){const e=/```[a-z0-9_-]*\s*([\s\S]*?)\s*```/.exec(n[1]),t=(e?.[1]||n[1]).trim();if(t&&!/\{\{[\s\S]{0,120}?\}\}/.test(t))return t}return""},ut=e=>{const t=C(e);if(t.some(lt))return!1;const n=t.map(e=>A(e?.content)?e.content:"").join("\n")
+;return!!n.trim()&&/(?:<\/?\s*lb-process\b|\blb-xnai-editing\b|<lb-npclist>|\[LBDATA START\][\s\S]*?(?:lb-rerolling|lb-pending|lb-xnai)|\b(?:positive|negative)\s+prompt\b|stable\s*diffusion|comfyui|translate\s+(?:the\s+following|to\b)|번역\s*(?:요청|전용))/i.test(n)
+},ht=e=>e?A(e)?e:A(e.data)?e.data:A(e.content)?e.content:"":"",ft=e=>{const t=T(e?.role);return"user"===t?"user":"char"===t||"assistant"===t||"model"===t?"assistant":t||"assistant"},mt=(e,t=v,n=null)=>{const a=R(e),s=[];let r=[],o=[],i=[],l="genesis";const c=()=>{if(!r.length&&!o.length)return
+;const e=r.map(e=>e.text).join("\n").trim(),n=o.map(e=>e.text).join("\n").trim(),a=i.slice(),c=r.map(e=>e.clean).join("\n").trim(),d=o.map(e=>e.clean).join("\n").trim();if(r=[],o=[],i=[],!n&&!e||te(e)||te(n))return;const u=fe(c||e,t),h=fe(d||n,t);if(!u&&!h)return
+;const f=V(`${u}\0${h}`),m=V(`${l}${f}`);l=m,s.push({turnIdx:s.length,msgChatIds:a,rawU:e,rawA:n,cleanU:u,cleanA:h,contentHash:f,chainHash:m,inlinePacket:Ye(n,{source:"inline",allowBare:!1})})};for(let e=0;e<a.length;e+=1){const t=ft(a[e]),s=ht(a[e]),l=B(a[e],e),d=n?n(s,e,t):s
+;if("user"===t)o.length&&c(),r.push({text:s,clean:d}),i.push(l);else{if(!r.length&&0===e)continue;o.push({text:s,clean:d}),i.push(l)}}return o.length&&c(),s},pt=e=>({ko:"Write all packet values in Korean (한국어).",en:"Write all packet values in English.",
+ja:"Write all packet values in Japanese (日本語).",zh:"Write all packet values in Chinese (中文)."
+}[e]||"Write packet values in the same language as the conversation."),gt=/답을 기다|전송 후.*기다|기다리는 중|신호가 바뀌|건너려 함|따라 나와|동행해야|메뉴를 골라|화면 꺼지기 전|수락 여부|선택해야|고르[고며]|waiting for (?:a )?reply|waiting for the (?:signal|light)|about to cross|follow (?:her|him) down|before the screen turns off/i,yt=/시험|합격|마감|기한|돌려주|비밀|빚|약속|계약|목표|계획|열쇠|단서|주인|범인|조사|추적|exam|deadline|promise|secret|return|plan|quest|clue|mystery/i,xt={
+...ve,삼:3,십:10},bt=e=>{const t=M(e);if(!t)return null;const n=e=>/^\d+$/.test(e)?+e:xt[e]??5;for(const[e,a,s]of[[/(\d+|한|두|세|삼|네|다섯|십|몇)\s*분(?:\s*(?:동안|후|뒤|이내|안에|만|거리))?|\b(\d+)\s*min(?:ute)?s?\b/i,"min",1],[/(\d+|한|두|세|네|다섯|몇)\s*시간(?:\s*(?:동안|후|뒤|이내|안에|만))?|\b(\d+)\s*hours?\b/i,"hour",60]]){
+const r=t.match(e);if(r)return{kind:a,min:Math.max(1,n(r[1]||r[2]))*s}}return/잠시\s*(?:후|뒤|만)|곧(?:\s|$)|이따가|조금\s*(?:후|뒤)|안\s*(?:올라오면|내려오면|돌아오면|오면)|before\s+long|in\s+a\s+(?:moment|bit|minute)|shortly/i.test(t)?{kind:"moment",min:30
+}:/오늘\s*(?:밤|저녁|중|안|까지|이내)|이따\s*밤|tonight|later\s+today|by\s+tonight/i.test(t)?{kind:"today",min:s}:null},$t=(e,t,n=0,a=null,r="")=>{const o=`${t?.key||""} ${t?.text||""}`.trim();if(!o)return!1
+;const i=bt(o),l="inherited"===e?.origin?99:Math.max(0,n-(e?.turnIdx??0)),c=e?.computedTime?.st,d=Boolean(a&&c&&a.ax===c.ax),u=d?Math.max(0,a.s-c.e):-1,h=qe(e?.packet?.loc),f=qe(r),m=Boolean(h&&f&&h!==f&&!f.includes(h)&&!h.includes(f))
+;return i?!!(d&&("hour"!==i.kind||i.min<=360)&&Math.floor(a.s/s)>Math.floor(c.s/s))||("min"===i.kind||"moment"===i.kind?u>=Math.max(60,3*i.min)||!d&&l>=4||l>=2&&m:"hour"===i.kind?u>=Math.max(180,2*i.min)||!d&&l>=6:"today"===i.kind&&!d&&l>=8):gt.test(o)&&!yt.test(o)&&(l>=3||d&&u>=360||l>=2&&m)
+},wt=/^(?:남궁|황보|제갈|사공|선우|서문|독고|동방)/,vt=/\s*\((?:그|그녀|남|여|he|she|him|her|彼|彼女)\)\s*$/i,kt=/^(?:남자\s*손님|남자손님|여자\s*손님|여자손님|손님|남성\s*손님|여성\s*손님|남자|여자|청년|학생|고객|그|그녀|(?:male|female)\s+(?:customer|guest|client)|customer|guest|client|man|woman|男性客|女性客|お客さん|客)$/i,It=/^(?:none|없음|—|-|사람들|행인들|손님들|남자들|여자들|학생들|시민들|점원들|직장인들|crowd|people|passersby|customers|students)$/i,Ct=/관계|relationship|약속|재회|기한|시까지|시\s*이후|만나기로|기다리|promise|appointment|meet|deadline|約束|再会/i,St=/(?:여자\s*|남자\s*)?(?:점원|알바(?:생)?|직원|점주|선배|후배|동료|교수|기사|간호사|의사|경비|관리인)|낯선\s*(?:남자|여자|사람)|새로운\s*인물|\b(?:clerk|barista|waiter|waitress|cashier|staff|stranger)\b/i,At=e=>M(E(e).replace(/[“”"'`‘’]/g,"")).replace(vt,"").replace(/^(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?|prof\.?|sir|lady|lord|saint)\s+/i,"").replace(/\s+(?:씨|님|군|양|선배|선생|교수|박사)$|-(?:san|sama|kun|chan)$/i,"").trim(),Et=(e=[],t="",n="")=>{
+let a="",s="",r="",o="",i=!1;for(const t of C(e)){if("system"!==T(t?.role)||!A(t.content))continue;const e=t.content;if(!a){
+const t=/\[(?:CHARACTER LORE\s*[—\-:]\s*|Character:\s*)([^\]\r\n]+)\]/i.exec(e)||/\[Character Description\]\s*(?:#+\s*)?([^\r\n]+?)(?:\s+profile)?\s*(?:\r?\n|$)/i.exec(e),n=M(t?.[1]);if(n&&"character"!==T(n)&&!n.includes("{{")){a=n,r=e,i=!0;const t=/(?:^|\n)\s*-\s*Name\s*:\s*([^\r\n]+)/i.exec(e)
+;t&&Mt(t[1])&&(s=M(t[1]))}}if(!o){const t=/\[(?:USER PERSONA\s*[—\-:]\s*|User Persona:\s*|User:\s*)([^\]\r\n]+)\]/i.exec(e),n=M(t?.[1]);n&&"user"!==T(n)&&!n.includes("{{")&&(o=n)}}return{charName:a||M(t),charBilingual:s,charLoreBody:r,personaName:o||M(n),explicitChar:i}},Mt=e=>{
+const t=M(E(e).replace(/[“”"'`‘’]/g,"")).match(/^([^()[\]]+?)\s*\(([^()]+?)\)\s*$/);if(!t)return null;const n=At(t[1]),a=At(t[2]);return n&&a&&/[가-힣]/.test(n)!==/[가-힣]/.test(a)?{primary:n,secondary:a}:null
+},Tt=e=>E(e).normalize("NFKC").trim().toLowerCase().replace(/[._'`’\-·・\s]+/g,""),Ot="g,kk,n,d,tt,r,m,b,pp,s,ss,,j,jj,ch,k,t,p,h".split(","),Rt="a,ae,ya,yae,eo,e,yeo,ye,o,wa,wae,oe,yo,u,wo,we,wi,yu,eu,ui,i".split(","),Bt=",k,k,ks,n,nj,nh,t,l,lk,lm,lb,ls,lt,lp,lh,m,p,ps,t,t,ng,t,t,k,t,p,h".split(","),Pt=e=>{
+const t=M(e);if(!t||!/[가-힣]/.test(t))return"";let n="";for(const e of t){const t=e.charCodeAt(0),a=t-44032;n+=t<44032||t>55203?e.toLowerCase():Ot[Math.floor(a/588)]+Rt[Math.floor(a%588/28)]+Bt[a%28]}return Tt(n)},Nt=e=>{const t=Mt(e)?.primary||At(e)
+;return/^[가-힣]{3}$/.test(t)&&!wt.test(t)?t.slice(1):/^[가-힣]{4}$/.test(t)&&wt.test(t)?t.slice(2):""},Lt=e=>{const t=M(e);if(!t)return null;const n=X(t);if(/^[a-z0-9 .'-]+$/i.test(t))return new RegExp(`(?:^|[^a-z0-9])${n}(?=$|[^a-z0-9])`,"i")
+;const a=t.charCodeAt(t.length-1),s=a>=44032&&a<=55203,r=s&&(a-44032)%28>0;return new RegExp(`(?:^|[^\\p{L}\\p{N}])${n}(?:${r?"이(?:가|는|를|도|의|랑|만|한테|에게|야|라)?|":""}으로|로|에게|한테|께서|부터|까지|마저|조차|보다|처럼|하고|이랑|이란|님|씨|양|군|선배|언니|오빠|누나|형|[이가은는을를와과랑도의께만란${s?r?"아":"야":"아야"}])?(?=$|[^\\p{L}\\p{N}])`,"iu")
+},Dt=(e,t)=>Boolean(M(e))&&(I(t)?t:[t]).some(t=>M(t).length>=2&&Lt(t)?.test(e)),_t=e=>{const t=M(e),n=t.match(/^([^./:→()]+?\s*\([^()]+\))(?:\s*(->|[./:→])\s*(.*))?$/);if(n&&Mt(n[1]))return{sub:M(n[1]),aspect:M(n[3]||"")};if(n&&vt.test(n[1]))return{sub:At(n[1]),aspect:M(n[3]||"")}
+;const a=/^([^./(:→]+?)(?:\s*(->|[./(:→])\s*(.*))?$/.exec(t);return a?{sub:M(a[1]),aspect:M(a[3]||"").replace(/\)$/,"")}:{sub:t,aspect:""}},jt=(e,t=null)=>{const n=_t(e).sub;return t?t.canonOf(n):qe(n)},Ut=(e=[],t=[],n=[])=>{const a=[],s=new Set,r=e=>{const t=_t(e).sub
+;t&&"-"!==t&&t.length<=48&&!s.has(t)&&(s.add(t),a.push(t))};for(const e of C(n))r(e);for(const n of[...e,...t])if(!n.muted&&ze(n.packet)){for(const e of C(n.packet.cast))r(e);for(const e of C(n.packet.axes?.E))r(e.key)}const o=e=>e.length>=4?e.replace(/(.)\1+/g,"$1"):e,i=new Map,l=a.map(e=>{
+const t=Mt(e),n=t?[t.primary,t.secondary]:[At(e)],a=n.find(e=>/[가-힣]/.test(e))||"",s=a||n[0]||e,r=a?Nt(a):"",l=new Set([qe(e)]);if(r){const e=i.get(r)||new Set;e.add(a.slice(0,a.length-r.length)),i.set(r,e)}for(const e of n){const t=qe(e),n=Tt(e),s=Pt(e);t&&l.add(t),n&&(l.add(n),
+!a&&n.length>=4&&l.add("r:"+o(n))),s.length>=3&&(l.add("r:"+s),l.add("r:"+o(s)));const r=e.split(/[\s·・]+/).map(Tt).filter(e=>e.length>=2);if(r.length>=2)for(const e of[r.join(""),r[r.length-1]+r[0]])l.add(e),l.add("r:"+o(e))}return{display:s,parts:n,ko:a,sk:r,sigs:l}
+}),c=l.map((e,t)=>t),d=e=>c[e]===e?e:c[e]=d(c[e]),u=new Map;l.forEach((e,t)=>{if(e.sk&&1===i.get(e.sk)?.size){e.uSk=e.sk,e.sigs.add(qe(e.sk));const t=Pt(e.sk);t.length>=3&&(e.sigs.add("r:"+t),e.sigs.add("r:"+o(t)))
+}else if(!e.ko)for(const t of e.parts[0].split(/[\s·・-]+/).map(Tt))t.length>=3&&e.sigs.add("r:"+o(t));for(const n of e.sigs){const a=u.get(n);void 0===a?u.set(n,t):n.startsWith("r:")&&Boolean(l[a].ko)===Boolean(e.ko)&&(l[a].ko||e.ko)||(c[d(t)]=d(a))}});const h=new Map;l.forEach((e,t)=>{const n=d(t)
+;h.has(n)||h.set(n,[]),h.get(n).push(e)});const f=new Map,m=new Map,p=new Map,g=e=>(/[가-힣]{3,4}/.test(e)?40:/[가-힣]/.test(e)?30:/[A-Z]/.test(e)?20:10)+Math.min(12,e.length);for(const e of h.values()){const t=[...e].sort((e,t)=>g(t.display)-g(e.display))[0],n=qe(t.display),a=new Set([t.display])
+;m.set(n,t.display);for(const t of e){for(const e of t.parts)e&&a.add(e);t.uSk&&a.add(t.uSk);for(const e of t.sigs)f.set(e.startsWith("r:")?e.slice(2):e,n)}p.set(n,[...a])}const y=e=>{const t=_t(e).sub,n=qe(t);if(!n)return"";const a=Tt(t),s=Pt(t)
+;return f.get(n)||f.get(a)||a.length>=4&&f.get(o(a))||s&&f.get(s)||n};return{canonOf:y,resolveKey:e=>{const{sub:t,aspect:n}=_t(e),a=y(t);return a?n?`${a}.${qe(n)}`:a:qe(e)},displayOf:e=>m.get(e)||e,aliasesOf:e=>p.get(e)||[e],canons:()=>[...p.keys()],toPlainObject:()=>{const e={};for(const[t,n]of p){
+const a=m.get(t)||t;for(const t of n)qe(t)!==qe(a)&&(e[t]=a)}return e}}
+},Kt="않|안 |안하|안 해|못|없|아니|별로|전혀|절대".split("|"),zt="ない|じゃない|ではない|ません|ぬ|ず|なかった".split("|"),qt=/\b(?:not|no|never|neither|hardly|barely|cannot|can't|don't|doesn't|didn't|won't|isn't|aren't)\b/i,Vt="지만|는데|그러나|하지만|근데|다만|but|however|though|although|yet|still|けど|けれど|しかし|でも|ただ".split("|"),Yt=["affection","joy","sadness","fear","surprise","anger","disgust"],Ht=[["affection",1.2,"애틋|다정|따뜻|포근|소중|아끼|그리워|보고 싶|보고싶|안아|껴안|손잡|키스|사랑|설레|두근|애정|위로|집착|울컥|tender|affection|longing|cherish|gentle|caring|hug|embrace|love|fond|切な|愛し|恋し|会いた|抱きし|優し|大切"],["joy",1,"기쁘|행복|좋아|웃|미소|즐거|후련|벅차|안도|happy|joy|glad|smile|laugh|delighted|relieved|嬉し|幸せ|好き|笑|楽しい"],["sadness",1,"슬프|우울|눈물|먹먹|허전|쓸쓸|비참|sad|depressed|tears|cry|hollow|heartbroken|grief|悲し|つら|辛い|涙|泣|寂し"],["anger",.9,"화나|분노|짜증|열받|살기|격분|울분|angry|furious|rage|annoyed|livid|resentful|怒|腹立|苛立|むかつ"],["fear",1,"무서|두려|공포|불안|서늘|오싹|섬뜩|겁|scared|afraid|fear|anxious|terrified|dread|怖|恐|不安|怯え|震え"],["surprise",.9,"놀라|충격|깜짝|경악|당혹|멍해|surprised|shocked|astonished|startled|stunned|驚|びっくり|ショック"],["disgust",1,"역겨|혐오|싫어|질색|메스껍|불쾌|disgusted|hate|loathe|gross|repulsed|嫌|気持ち悪|吐き気|最悪"]].map(([e,t,n])=>[e,t,n.split("|")]),Ft=e=>{
+const t=T(e);if(!t)return{dominant:"neutral",intensity:0,scores:{}};const n={affection:0,joy:0,sadness:0,anger:0,fear:0,surprise:0,disgust:0};let a=0;for(const[e,s,r]of Ht)for(const o of r){const r=/^[a-z ]+$/.test(o);for(let i=t.indexOf(o);-1!==i;i=t.indexOf(o,i+1)){
+if(r&&(i>0&&/[a-z]/.test(t[i-1])||i+o.length<t.length&&/[a-z]/.test(t[i+o.length])))continue;const l=t.slice(Math.max(0,i-10),Math.min(t.length,i+10));if(Kt.some(e=>l.includes(e))||zt.some(e=>l.includes(e))||qt.test(l))continue;const c=t.slice(Math.max(0,i-40),i);let d=-1;for(const e of Vt){
+const t=c.lastIndexOf(e);t>d&&(d=t)}const u=d<0?99:c.length-d,h=s*(u<=16?1.2:u<=36?1.1:1);n[e]+=h,a+=h}}n.affection>0&&(n.anger>0&&n.affection>=n.anger&&(n.anger=Math.max(0,n.anger-.75*n.affection)),n.joy+=.35*n.affection,n.sadness+=.25*n.affection),
+n.fear>0&&n.anger>0&&(n.surprise+=.18*Math.min(n.fear,n.anger)),n.sadness>0&&n.affection>0&&(n.affection+=.12*n.sadness)
+;const s=Object.entries(n).filter(([,e])=>e>0).sort((e,t)=>t[1]-e[1]||Yt.indexOf(e[0])-Yt.indexOf(t[0]))[0],r=Object.values(n).filter(e=>e>0).sort((e,t)=>t-e),o=r.length>=2?Math.min(.15,r[1]/Math.max(r[0],.001)*.15):0;return{dominant:s?s[0]:"neutral",intensity:Number(Math.min(1,a/5+o).toFixed(3)),
+scores:n}},Wt=e=>{const t=M(e);return t?/아\s*미안|잘못\s*(?:말했|적었|썼)|아니\s*그게\s*아니라|정정할게|oh\s*sorry\b|my\s*(?:bad|mistake)\b|i\s*meant\b|no\s*,?\s*that'?s\s*not/i.test(t)?{type:"mistake",confidence:.85
+}:/사실은\s*.+인\s*거야|알고\s*보니\s*.+|(?:세계관|설정)\s*(?:바꿔|바꾸|변경|수정)|이제부터\s*.+|.+[이가]\s*아니라\s*.+|actually\s+.+\bis\b|turns?\s*out\b|change\s+(?:the\s+)?(?:world|setting)|from\s+now\s+on\b|it'?s\s+not\s+.+\bbut\b/i.test(t)?{type:"explicit_change",confidence:.9
+}:/새로운\s*.+|처음\s*(?:보는|듣는)\s*.+|.+라는\s*(?:것이|존재가|장소가)\s*있|first\s*time\s*(?:seeing|hearing)|there\s+(?:is|are|exists?)\s+a\s+new\b/i.test(t)?{type:"implicit_expand",confidence:.65}:{type:"narrative",confidence:.5}:{type:"empty",confidence:1}},Jt=(e,t=[],n=null,a="",s=null)=>{
+const r=s||Ut(e,t),o=new Map(e.map((e,t)=>[e.id,t])),i=e.reduce((e,t)=>"live"===t.origin&&t.turnIdx>e?t.turnIdx:e,0),l={E:new Map,W:new Map,P:new Map},c={E:new Map,W:new Map},d=[],u=(e,t,n,a="")=>{for(const s of C(e)){const e=qe(s);e&&d.push({turnIdx:t,origin:n,text:s,norm:e,summary:a})}}
+;for(let t=0;t<e.length;t+=1){const n=e[t],a=n.packet;if(!n.muted&&ze(a)){for(const e of["E","W","P"])for(const s of a.axes?.[e]||[]){const a="E"===e?r.resolveKey(s.key):qe(s.key);a&&l[e].set(a,t);const o="E"===e?r.canonOf(s.key):"W"===e?jt(a):"";o&&c[e].set(o,{aPos:t,turnIdx:n.turnIdx,rec:n,
+key:s.key,normKey:a,rawLine:Ve(s)})}u(a.resolved,n.turnIdx,n.origin,a.s||"")}}for(const e of t)e.muted||u(e.packet?.resolved,e.endTurnIdx,e.origin,e.packet?.s||"");const h=(e,t,n)=>{const a=qe(n?.key),s=qe(n?.text),r=`${n?.key||""} ${n?.text||""}`.trim()
+;return d.find(o=>("live"===o.origin&&"inherited"===e||o.origin===e&&o.turnIdx>=t)&&(o.norm===a||o.norm.length>=4&&s.includes(o.norm)||a.length>=4&&o.norm.includes(a)||ot(o.text,n?.text)>=.45||o.norm.length>=4&&ot(o.text,r,"g:")>=.5))||null},f=[],m=new Set
+;for(let t=e.length-1;t>=0&&f.length<8;t-=1){const s=e[t],r=s.packet;if(!s.muted&&ze(r))for(const e of r.axes?.P||[]){const r=qe(e.key),o=r||qe(e.text);if(!(!o||m.has(o)||r&&l.P.get(r)>t)&&!h(s.origin,s.turnIdx,e)&&!$t(s,e,i,n,a)&&(m.add(o),f.push({key:M(e.key)||M(e.text).slice(0,24),text:M(e.text),
+turnIdx:s.turnIdx,origin:s.origin,rec:s}),f.length>=8))break}}return{activePosById:o,latestTurnIdx:i,latestActivePosByKey:l,latestBySubject:c,resolvedEntries:d,findResolver:h,openHooks:f,aliasIdx:r}},Qt=(e,t)=>{const n=R(e);if(n.length<2||!I(t)||"user"===ft(n[n.length-1]))return e
+;for(let a=t.length-1;a>=0;a-=1){const s=t[a],r=T(s?.role);if("system"===r||"user"===r&&it(s?.content))continue;if(("assistant"===r||"model"===r)&&!lt(s))continue;const o="user"===r?P(s):"";if(!o)return e;for(let t=n.length-2;t>=0;t-=1)if("user"===ft(n[t])&&M(n[t]?.chatId)===o)return{...e,
+message:n.slice(0,t+1)};return e}return e},Gt="Output ONLY the flat packet lines below (no preamble, no markdown code fence):",Xt="explicit Actor -> Action -> Target with proper nouns (who did what to whom)",Zt=e=>{const t="inline"===e
+;return"ep"===e?[`S: 3-5 sentences summarizing major plot events & outcomes in past tense using ${Xt} (NO pronouns; never omit perpetrator or target)`,"LOC: key locations visited | CAST: key characters involved","E: character_name | consolidated state, relationship, or inventory change across this episode","W: place_or_element | established or updated world fact",`N: topic | key plot reveal, oath, or turning point with ${Xt}`,"P: goal_or_hook | ONLY hooks still unresolved at the END of this episode (omit fulfilled/expired ones)","RESOLVED: comma-separated prior P hooks/quests completed in this episode (omit if none)"]:[`S: 1-2 sentence concise summary of this turn (state ${Xt})`,`LOC: current location | TIME: in-story time or change as written${t?" (e.g. 밤, 14:30, 다음날 아침, 2026-03-15 (토), 제국력 412년 3월 1일, 유지)":""} | CAST: characters present`,"CAL: (optional; ONLY for non-Gregorian/custom calendar) name | 월:spec | 요일:list",`E: character_name | state, relationship, or inventory change (use Subject.Aspect key${t?"; 0-3 lines":""})`,"W: place_or_element | world or scene fact"+(t?" (0-2 lines)":""),`N: topic | completed event, reveal, or secret in past tense with ${Xt} (anchor relative times to story date; put open promises in P${t?"; 0-2 lines":""})`,`P: goal_or_hook | durable unresolved promise, deadline, or quest ONLY (${t?"0-2 lines; ":""}omit 1-turn waiting/reply/movement beats; state date/time if time-bound)`,"RESOLVED: comma-separated prior P hooks/tasks completed in this turn (omit if none)"]
+},en=(e,t)=>e?.length?`${t}\n${e.slice(0,8).map(e=>`- ${e.key}: ${e.text.slice(0,80)}`).join("\n")}`:"",tn=(e,t=[])=>["[ARAYA_PACKET_GUIDE]",`At the very end of your response, append a hidden memory packet in this exact flat format (${pt(e.packetLang)}):`,"\x3c!-- ARAYA_PKT",...Zt("inline"),...t?.length?[`Open P keys (copy into RESOLVED if completed/cancelled): ${t.slice(0,8).map(e=>e.key).join(", ")}`]:[],"--\x3e","[/ARAYA_PACKET_GUIDE]"].join("\n"),nn=(e,t,n,a=[],s=null)=>{
+const r=["You are a precise narrative memory archivist.",`Extract ONLY facts directly grounded in the provided turn. ${pt(n.packetLang)}`,"Use canonical proper names for known protagonists even when dialogue uses role titles (e.g. 손님/선배) or prose uses pronouns (그/그녀); keep newly met NPCs strictly separate from existing characters.",Gt,...Zt("llm"),"Omit empty axes except S and LOC."].join("\n"),o=[s?.personaName?`Protagonist/User: ${s.personaName}`:"",s?.charName?`Main Character: ${s.charName}`:""].filter(Boolean).join(" | ")
+;return[{role:"system",content:r},{role:"user",
+content:[o?`[KNOWN NAMES — use canonical name when identifiable; NEVER merge a new NPC with Main Character]\n${o}`:"",t?`[PREVIOUS SCENE ANCHOR]\n${t}`:"",en(a,"[OPEN P HOOKS — copy matching key into RESOLVED if completed/cancelled/expired in this turn]"),`[USER INPUT]\n${e.cleanU||"(none)"}`,`[ASSISTANT RESPONSE]\n${e.cleanA||"(none)"}`].filter(Boolean).join("\n\n")
+}]},an=e=>{const t=e.packet||Ke("none"),n=[],a=e.computedTime?.display||t.time||"";t.s&&n.push(`S: ${t.s}`),(t.loc||a||t.cast?.length)&&n.push(_(t,a)),j(n,t);const s=`${e.cleanU?"U: "+e.cleanU:""}\n${e.cleanA?"A: "+e.cleanA:""}`.trim().slice(0,1800);return(n.length?n.join("\n")+"\n---\n":"")+s
+},sn=e=>{const t=(e||[]).map(e=>M(e?.computedTime?.display||e?.packet?.time)).filter(e=>e&&"불명"!==e);if(!t.length)return"";const n=t[0],a=t[t.length-1];return n===a?n:`${n} ~ ${a}`},rn=(e,t=[],n=v,a=[])=>{
+const s=["You are a macro narrative archivist consolidating a multi-turn episode into ONE concise episode memory.",`Merge routine actions into overarching plot arcs. ${pt(n.packetLang)}`,Gt,...Zt("ep")].join("\n"),r=[],o=(t||[]).slice(-2)
+;o.length&&r.push("[PREVIOUS ARCS (reference only — do NOT repeat already covered background unless status changed)]\n"+o.map(e=>`- [EP${e.seq}${e.timeRange?` · ${e.timeRange}`:""}] ${e.packet?.s||""}`).join("\n"))
+;const i=en(a,"[OPEN P HOOKS BEFORE THIS EPISODE — record any fulfilled/expired ones in RESOLVED]");i&&r.push(i);const l=sn(e),c=e[0]?.turnIdx??0,d=e[e.length-1]?.turnIdx??c;r.push(`[TURN SPAN: T${c+1}~T${d+1}${l?` · ${l}`:""}]`);const u="raw"===n.resumInputMode,h=e.map(e=>{
+const t=e.packet,n=e.computedTime?.display||t?.time||"-",a=`[T${e.turnIdx+1} · ${n}${t?.loc?` · ${t.loc}`:""}]`;if(!u&&ze(t)){const e=f.flatMap(e=>(t.axes?.[e]||[]).map(t=>`${e}:${t.key}=${t.text}`));return`${a} S:${t.s||"-"}${e.length?" | "+e.join(" ; "):""}`}
+return`${a} ${`${e.cleanU?"U:"+e.cleanU.slice(0,180):""} / ${e.cleanA?"A:"+e.cleanA.slice(0,270):""}`.trim()}`});return r.push(`[EPISODE LOG]\n${h.join("\n")}`),[{role:"system",content:s},{role:"user",content:r.join("\n\n")}]},on=e=>{const t=e?.packet||Ke("llm"),n=[]
+;return(e?.timeRange||t.loc||t.cast?.length)&&n.push(_(t,e?.timeRange)),t.s&&n.push(`S: ${t.s}`),j(n,t),t.resolved?.length&&n.push(`RESOLVED: ${t.resolved.join(", ")}`),n.join("\n").slice(0,2400)
+},ln=e=>String(e??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");function cn(m=null,p=null){
+const g=()=>m||$||e.Risuai||e.risuai||e.RisuAI||null,y=()=>p||("undefined"!=typeof document?document:null),x=new Map,b=new Map,w=new Map,D=new z(2e3),j=new z(64),U=new z(4096),K=new Map,F=new Map,X=new Set,Z=new Map;let ae=null,re=null;const ie=new Map;let le="",ce="",pe=0,be=!1,$e=0;const we={
+started:!1,unloaded:!1,cfg:{...v},chatOverrides:new Map,chatsCache:new Map,inFlightSelfLlm:!1,llmQueue:Promise.resolve(),activeJob:null,autoJob:null,stats:{handledModelRequests:0,ignoredRequests:{},lastRecall:null},syncStatus:{},ui:{open:!1,activeTab:"viewer",scope:"global",filterMode:"active",
+searchQuery:"",expandedId:"",pendingFileMode:"migrate",srDraft:null,srPreview:null,srScan:null,srStatus:"",favOnly:!1,limit:80,editingId:"",secs:{},armed:null,undo:null},handles:{beforeReq:null,afterReq:null,display:null,process:null,chatOutput:null}},ve=()=>g()?.pluginStorage||null,Ie=async()=>{
+const e=g();if(!e)return null;if(S(e.getLocalPluginStorage)){ae||=e.getLocalPluginStorage().catch(()=>null);const t=await ae;if(t)return t}return ve()
+},Ce=e=>`${r}c:${e}:cfg`,Se=e=>`${r}c:${e}:manifest`,Ae=(e,t)=>`${r}c:${e}:chunk:${t}`,Ee=(e,t)=>`${r}c:${e}:vec:${t}`,Te=e=>`${r}c:${e}:episodes`,Oe=e=>`${r}c:${e}:epvec`,Re=e=>{const t={...v,...e||{}};if("inline_fallback"===t.packetMode&&(t.packetMode="inline",t.autoSyncEnabled=!0),
+!0===e?.autoFallbackLlm&&void 0===e?.autoSyncEnabled&&(t.autoSyncEnabled=!0),delete t.autoFallbackLlm,t.sourceRules&&"object"==typeof t.sourceRules)try{t.sourceRules=oe(t.sourceRules)}catch(e){t.sourceRules=null}else t.sourceRules=null;return t},Ne=e=>{const t={...e||{}}
+;return void 0!==t.filterTags&&void 0===t.sourceRules&&(t.sourceRules=null),t},Le=async()=>{const e=ve();if(!e)return we.cfg;try{const t=await e.getItem(o);t&&"object"==typeof t&&(we.cfg=Re(t))}catch(e){}return we.cfg},De=async e=>(we.cfg=Re({...we.cfg,...Ne(e)}),j.clear(),
+await(ve()?.setItem(o,we.cfg)),we.cfg),He=async e=>{if(we.chatOverrides.has(e))return we.chatOverrides.get(e);const t=ve();let n={};if(t)try{const a=await t.getItem(Ce(e));a&&"object"==typeof a&&(n=a)}catch(e){}return we.chatOverrides.set(e,n),n},Je=async e=>e?Re({...we.cfg,...await He(e)}):{
+...we.cfg},Qe=async(e,t)=>{const n={...await He(e),...Ne(t)};return we.chatOverrides.set(e,n),j.clear(),await(ve()?.setItem(Ce(e),n)),Je(e)},Ge=async e=>{we.chatOverrides.set(e,{}),j.clear(),await(ve()?.removeItem(Ce(e)))},st=e=>e?{chaId:e.chaId,name:e.name,customscript:e.customscript,
+customScripts:e.customScripts,modules:e.modules}:null,ct=(e,t="")=>{const n=st(e);return n?.chaId&&(x.set(String(n.chaId),{char:n,at:Date.now()}),t&&b.set(String(t),String(n.chaId))),n},pt=(e,t,n=0,a=0)=>{const s=e?.chaId&&t?.id?`${e.chaId}_${t.id}`:t?.id||`${e?.chaId||e?.name||"char"}_${n}_${a}`
+;return V(s).slice(0,12)},gt=async(e=!1)=>{const t=g();if(!t)return{chatKey:"default",label:"Default Chat",chat:null,char:null};let n=0,a=0;try{const[e,s]=await Promise.all([S(t.getCurrentCharacterIndex)?t.getCurrentCharacterIndex():0,S(t.getCurrentChatIndex)?t.getCurrentChatIndex():0])
+;n=Number(e)||0,a=Number(s)||0}catch(e){}let s=S(t.getChatFromIndex)?await t.getChatFromIndex(n,a).catch(()=>null):null;const r=await(async(e,t,n=!1)=>{const a=g(),s=String(t?.id||""),r=s?b.get(s):"",o=r?x.get(r):null;if(!n&&o&&Date.now()-o.at<6e4)return o.char
+;let i=S(a?.getCharacterFromIndex)?await a.getCharacterFromIndex(e).catch(()=>null):null;return!i&&S(a?.getCharacter)&&(i=await a.getCharacter().catch(()=>null)),i?ct(i,s):null})(n,s,e);if(!s&&S(t.getCharacter)){const e=await t.getCharacter().catch(()=>null)
+;e&&I(e.chats)&&(s=e.chats[a]||e.chats[0]||null)}return le=pt(r,s,n,a),ce=`${n}:${a}`,{chatKey:le,label:`${r?.name||"Character"} #${a+1}`,chat:s,char:r,charIdx:n,chatIdx:a}},yt=async(e=!0,t=!0,n=null)=>{const a=n||await gt(e),s=await Je(a.chatKey),r=await Rt(a.chatKey)
+;return t&&await qt(r,a.chat,a.label,s,a),{scope:a,cfg:s,store:r}},xt=async(e,t,n={},a={})=>{const s=String(t??"");if(!s||!s.includes("{{"))return s;const r=!0===n.runVar?"":`${e}\0${n.messageIndex??-1}\0${n.role||""}\0${V(s)}`;if(r){const e=D.get(r);if(void 0!==e)return e}const o=g();let i=""
+;if(S(o?.parseRisuChat))try{const e=await o.parseRisuChat(s,n);i=A(e)?e:String(e??"")}catch(e){i=me(s,a)}else i=me(s,a);return r&&D.set(r,i),i},bt=async(e,t,n,a=!1)=>{if(!a&&w.has(e))return w.get(e);const s=[],r=g();try{if(S(r?.getDatabase)){const e=await r.getDatabase(["modules","enabledModules"])
+;if(e?.modules){const a=new Set([...C(e.enabledModules),...C(n?.modules),...C(t?.modules)]);for(const t of e.modules)t&&a.has(t.id)&&s.push(...ge(t.regex||t.customScripts))}}}catch(e){}return w.set(e,s),s},wt=async(e,t,n,a=!1)=>{
+const s=I(t.manifest.chatRegex)&&t.manifest.chatRegex.length>0,r=s?ge(t.manifest.chatRegex):n.useCharRegex?ge(e.char?.customscript||e.char?.customScripts):[],o=n.useModuleRegex?await bt(e.chatKey,e.char,e.chat,a):[],i=new Set(t.manifest.regexOff||[]),l=s?"upload":"char",c=[...r.filter(e=>!i.has(ye(l,e))),...o.filter(e=>!i.has(ye("module",e)))]
+;return{charList:r,modList:o,chatUpload:s,charSrc:l,activeEntries:c}},Mt=async(e,t,n,a)=>{const{activeEntries:s}=await wt(e,t,n),r={charName:e.char?.name||"Character",personaName:"User"},o=e=>me(e,r),i=[];for(const t of s){
+const n=t.ableFlag&&t.flag.includes("<cbs>")&&t.in.includes("{{")?await xt(e.chatKey,t.in,{},r):t.in,a=/\$(\d|&|<|`|\')/.test(t.out)&&t.out.includes("{{")||!t.out.includes("{{")?t.out:await xt(e.chatKey,t.out,{},r);i.push({...t,in:n,out:a,flag:t.flag.replace(/<cbs>/gi,"")})}const l=t?.prepMemo
+;if(l){const e=V(JSON.stringify([r.charName,n.filterTags,n.sourceRules,i.map(e=>[e.in,e.out,e.flag,e.ableFlag])]));t.prepSig!==e&&(t.prepSig=e,l.clear())}const c=[];for(const t of a){let a=W(t.text);a.includes("{{")&&(a=await xt(e.chatKey,a,{messageIndex:t.index,role:t.role},r))
+;const s=l?V(a):"",d=s?l.get(s):void 0;let u=d?.t===a?d.clean:void 0;void 0===u&&(u=fe(i.length?xe("editprocess",a,i,o):a,n),s&&l.set(s,{t:a,clean:u})),c.push({...t,clean:u})}return c},Tt=async(e,t,n)=>{let a=t?await t.getItem(n).catch(()=>null):null
+;return a||t===e||(a=await e.getItem(n).catch(()=>null)),a},Ot=(e,t)=>{if(e?.entries&&"object"==typeof e.entries)for(const[n,a]of Object.entries(e.entries))a&&t.set(n,a)},Rt=async e=>{if(we.chatsCache.has(e))return we.chatsCache.get(e);const t=(e=>({chatKey:e,manifest:{schema:"araya.manifest.v1",
+chatKey:e,updatedAt:Date.now(),activeChain:[],inheritedIds:[],chunkIds:[],recordToChunk:{},totalRecords:0,dormantCount:0,lastSceneHead:null,nextEpisodeSeq:1,chatRegex:[],regexOff:[],storyClock:null,storyClockSeed:null,cutter:{cutIndex:-1,removedIds:[],omittedCount:0},aliases:{},branchProbe:"pending"
+},recordsById:new Map,vectorsById:new Map,episodesById:new Map,episodeVectorsById:new Map,dirtyChunks:new Set,dirtyVecChunks:new Set,manifestDirty:!1,episodesDirty:!1,epVecDirty:!1,prepSig:"",prepMemo:new z(1024)}))(e),n=ve(),a=await Ie();if(n)try{
+const s=await n.getItem(Se(e)).catch(()=>null),r=s&&I(s.chunkIds)?s.chunkIds:null;r&&(t.manifest={...t.manifest,...s,branchProbe:s.branchProbe||"done"})
+;const[o,i,l]=await Promise.all([r?Promise.all(r.map(t=>Promise.all([n.getItem(Ae(e,t)).catch(()=>null),Tt(n,a,Ee(e,t))]))):[],n.getItem(Te(e)).catch(()=>null),Tt(n,a,Oe(e))]);for(const[e,n]of o){for(const n of C(e?.records))n?.id&&t.recordsById.set(n.id,n);Ot(n,t.vectorsById)}
+for(const e of C(i?.episodes))e?.id&&t.episodesById.set(e.id,e);Ot(l,t.episodeVectorsById)}catch(e){}return we.chatsCache.set(e,t),t},Bt=(e,t,n=!1)=>{const a=((e,t)=>{const n=e.manifest;if(void 0!==n.recordToChunk[t])return n.recordToChunk[t];let a=n.chunkIds.length?n.chunkIds[n.chunkIds.length-1]:0
+;const s=Object.values(n.recordToChunk).filter(e=>e===a).length;return n.chunkIds.length?s>=25&&(a=Math.max(...n.chunkIds)+1,n.chunkIds.push(a)):n.chunkIds.push(0),n.recordToChunk[t]=a,a})(e,t);e.dirtyChunks.add(a),n&&e.dirtyVecChunks.add(a),e.manifestDirty=!0},Pt=async(e,t="")=>{
+const n=ve(),a=await Ie();if(!n)return;const s=e.manifest,r=[...e.dirtyChunks].map(t=>{const a=[];for(const[n,r]of Object.entries(s.recordToChunk))r===t&&e.recordsById.has(n)&&a.push(e.recordsById.get(n));return n.setItem(Ae(e.chatKey,t),{chunkId:t,records:a})});e.dirtyChunks.clear()
+;const o=a?[...e.dirtyVecChunks].map(t=>{const n={};for(const[a,r]of Object.entries(s.recordToChunk))r===t&&e.vectorsById.has(a)&&(n[a]=e.vectorsById.get(a));return a.setItem(Ee(e.chatKey,t),{chunkId:t,entries:n})}):[];if(e.dirtyVecChunks.clear(),(r.length||o.length)&&await Promise.all([...r,...o]),
+e.episodesDirty&&(await n.setItem(Te(e.chatKey),{episodes:[...e.episodesById.values()]}),e.episodesDirty=!1),e.epVecDirty&&a){const t={};for(const[n,a]of e.episodeVectorsById.entries())e.episodesById.has(n)&&(t[n]=a);await a.setItem(Oe(e.chatKey),{entries:t}),e.epVecDirty=!1}if(e.manifestDirty){
+s.updatedAt=Date.now(),s.totalRecords=e.recordsById.size,await n.setItem(Se(e.chatKey),s),e.manifestDirty=!1;const a=await n.getItem(i)||{};a[e.chatKey]={label:t||a[e.chatKey]?.label||e.chatKey,updatedAt:s.updatedAt,activeCount:s.inheritedIds.length+s.activeChain.length,dormantCount:s.dormantCount},
+await n.setItem(i,a)}},Nt=(e,t,n=!1)=>{const a=e.manifest,s=a.recordToChunk[t];void 0!==s&&(e.dirtyChunks.add(s),e.vectorsById.has(t)&&e.dirtyVecChunks.add(s)),delete a.recordToChunk[t],n&&(a.inheritedIds=a.inheritedIds.filter(e=>e!==t),a.activeChain=a.activeChain.filter(e=>e!==t)),
+e.recordsById.delete(t),e.vectorsById.delete(t)},Lt=async(e,t=0)=>{const n=e.manifest,a=new Set([...n.inheritedIds,...n.activeChain]),s=[...e.recordsById.values()].filter(e=>!a.has(e.id));if(s.length<=t)return 0;s.sort((e,t)=>(t.updatedAt||0)-(e.updatedAt||0));const r=s.slice(t)
+;for(const t of r)Nt(e,t.id);for(const[t,n]of[...e.episodesById.entries()])"inherited"===n.origin||(n.turnIds||[]).every(e=>a.has(e))||(e.episodesById.delete(t),e.episodeVectorsById.delete(t)&&(e.epVecDirty=!0),e.episodesDirty=!0);return n.dormantCount=t,e.manifestDirty=!0,await Pt(e),r.length
+},Kt=e=>{const t=[];for(const n of[...e.manifest.inheritedIds,...e.manifest.activeChain]){const a=e.recordsById.get(n);a&&t.push(a)}return t},zt=e=>{const t=new Set(e.manifest.activeChain),n=[]
+;for(const a of e.episodesById.values())("inherited"===a.origin||a.turnIds?.length>0&&a.turnIds.every(e=>t.has(e)))&&n.push(a);return n.sort(L)},qt=async(e,t,n="",a=null,s=null)=>{const r=a||await Je(e.chatKey),o=R(t),l=e.manifest,c=s||{chatKey:e.chatKey,chat:t,char:null},d=o.map((e,t)=>({index:t,
+role:ft(e),text:ht(e)})),u=d.length?await Mt(c,e,r,d):[],h=new Map(u.map(e=>[e.index,e.clean])),f=t?mt(t,r,(e,t)=>h.get(t)??e):[];if("pending"===l.branchProbe&&f.length){const t=!e.branchProbeP;e.branchProbeP||=(async(e,t)=>{
+const n=ve(),a=e.manifest,s=t.map(e=>e.chainHash),r=e=>JSON.parse(JSON.stringify(e));a.branchProbe="done",e.manifestDirty=!0;const o=n&&await n.getItem(i).catch(()=>null)||{};let l=null,c=0;for(const t of Object.keys(o)){if(t===e.chatKey)continue
+;const a=(we.chatsCache.get(t)?.manifest||await n.getItem(Se(t)).catch(()=>null))?.recordToChunk;if(!a)continue;let r=0;for(;r<s.length&&void 0!==a[s[r]];)r+=1;const i=o[t]?.updatedAt||0;(r>c||r===c&&l&&i>l.at)&&(l={key:t,at:i},c=r)}if(!l)return 0;const d=await Rt(l.key),u=d.manifest,h=t=>{
+const n=d.recordsById.get(t),a=d.vectorsById.get(t);return!!n&&(e.recordsById.set(t,r(n)),a&&e.vectorsById.set(t,a),Bt(e,t,Boolean(a)),!0)};a.inheritedIds=[...new Set([...a.inheritedIds,...(u.inheritedIds||[]).filter(h)])];const f=new Set(s.slice(0,c).filter(h))
+;for(const t of d.episodesById.values()){if(!("inherited"===t.origin||t.turnIds?.length&&t.turnIds.every(e=>f.has(e))))continue;e.episodesById.set(t.id,r(t)),e.episodesDirty=!0;const n=d.episodeVectorsById.get(t.id);n&&(e.episodeVectorsById.set(t.id,n),e.epVecDirty=!0)}Object.assign(a,{
+nextEpisodeSeq:Math.max(a.nextEpisodeSeq||1,u.nextEpisodeSeq||1),storyClockSeed:a.storyClockSeed||u.storyClockSeed||null,chatRegex:a.chatRegex?.length?a.chatRegex:r(u.chatRegex||[]),regexOff:a.regexOff?.length?a.regexOff:[...u.regexOff||[]],branchedFrom:{chatKey:l.key,turns:f.size,at:Date.now()}})
+;const m=await He(l.key);return Object.keys(m).length&&!Object.keys(await He(e.chatKey)).length&&await Qe(e.chatKey,r(m)),f.size})(e,f).catch(()=>0);const n=await e.branchProbeP;t&&n&&zn(`ARAYA: 분기 원본의 기억 ${n}턴을 이어받았습니다.`)}const m=[],p=new Map,g=Date.now()
+;for(const t of e.recordsById.values())"inherited"!==t.origin&&(p.has(t.turnIdx)||p.set(t.turnIdx,[]),p.get(t.turnIdx).push(t));const y=async t=>(await Mt(c,e,r,[{index:-1,role:"assistant",text:t}]))[0]?.clean??fe(t,r);for(const t of f){let n=e.recordsById.get(t.chainHash);if(!n){let a=null
+;for(const e of p.get(t.turnIdx)||[])if(e.rawU===t.rawU&&e.rawA===t.rawA||await y(e.rawU)===t.cleanU&&await y(e.rawA)===t.cleanA){a=e;break}if(!a)for(const n of e.recordsById.values())if("inherited"!==n.origin&&n.contentHash===t.contentHash&&n.turnIdx===t.turnIdx){a=n;break}if(a){n={...a,
+id:t.chainHash,msgChatIds:t.msgChatIds,rawU:t.rawU,rawA:t.rawA,cleanU:t.cleanU,cleanA:t.cleanA,contentHash:t.contentHash,favorite:Boolean(a.favorite),updatedAt:g},e.recordsById.set(n.id,n);const s=e.vectorsById.get(a.id);s&&e.vectorsById.set(n.id,s),Bt(e,n.id,Boolean(s))}}const a=e=>{
+const t=Ft(`${e.cleanU||""}\n${e.cleanA||""}`);e.emo=Number(t.intensity.toFixed(2)),e.emoDom="neutral"===t.dominant?"":t.dominant};if(n){let s=!1;n.cleanU!==t.cleanU||n.cleanA!==t.cleanA?(n.cleanU=t.cleanU,n.cleanA=t.cleanA,a(n),s=!0):void 0===n.emo&&a(n),
+JSON.stringify(n.msgChatIds||[])!==JSON.stringify(t.msgChatIds)&&(n.msgChatIds=t.msgChatIds,s=!0),!n.locked&&ze(t.inlinePacket)&&("none"===n.packet?.source||n.packet?.partial&&!t.inlinePacket.partial)&&(n.packet=t.inlinePacket,s=!0),s&&(n.updatedAt=g,Bt(e,n.id,!1))}else n={id:t.chainHash,
+turnIdx:t.turnIdx,msgChatIds:t.msgChatIds,origin:"live",favorite:!1,rawU:t.rawU,rawA:t.rawA,cleanU:t.cleanU,cleanA:t.cleanA,contentHash:t.contentHash,packet:t.inlinePacket,createdAt:g,updatedAt:g},a(n),e.recordsById.set(n.id,n),Bt(e,n.id,!1);m.push(n.id)}
+(l.activeChain.length!==m.length||l.activeChain.some((e,t)=>e!==m[t]))&&(l.activeChain=m,e.manifestDirty=!0);const x=new Set([...l.inheritedIds,...m]),b=[...e.recordsById.keys()].filter(e=>!x.has(e)).length;l.dormantCount!==b&&(l.dormantCount=b,e.manifestDirty=!0);const $=Kt(e)
+;l.storyClock=_e($,r.storyAnchorDate,l.storyClockSeed,r.storyCalendar);for(const t of zt(e))if("inherited"!==t.origin&&I(t.turnIds)){const n=sn(t.turnIds.map(t=>e.recordsById.get(t)).filter(Boolean));n&&n!==t.timeRange&&(t.timeRange=n,e.episodesDirty=!0)}let w=null;for(let e=$.length-1;e>=0;e-=1){
+const t=$[e],n=t.packet;if(!t.muted&&ze(n)){w={id:t.id,turnIdx:t.turnIdx,s:n.s,loc:n.loc,time:t.computedTime?.display||n.time,cast:n.cast};break}}l.lastSceneHead=w,c?.char?.name&&l.charName!==c.char.name&&(l.charName=c.char.name,e.manifestDirty=!0)
+;const v=Ut($,zt(e),[c?.char?.name||l.charName,l.personaName].filter(Boolean)).toPlainObject();return JSON.stringify(l.aliases||{})!==JSON.stringify(v)&&(l.aliases=v,e.manifestDirty=!0),await Pt(e,n),b>200&&await Lt(e,200),{store:e,preppedChatMsgs:u}},Vt=async(e,t)=>{if(ie.set(e,t),
+null===re&&await(async()=>{const e=g();if(!S(e?.parseRisuChat))return re="literal",re;try{
+const t=await e.parseRisuChat(`{{getvar::__araya_probe_${Date.now().toString(36)}}}`),n=async t=>(await e.parseRisuChat(`{{#if ${t}}}\nY\n{{/if}}`)).includes("Y"),a="null"===M(t)&&await n("{{or::{{equal::null::null}}::{{greater_equal::1::5}}}}")&&!await n("{{or::{{equal::3::null}}::{{greater_equal::1::5}}}}")&&await n("{{or::{{equal::3::null}}::{{greater_equal::5::3}}}}")
+;re=a?"var":"literal"}catch(e){re="literal"}return re})(),"var"===re){const n=t<0?-99999:t;if(K.get(e)!==n){const t=g();S(t?.parseRisuChat)&&(await t.parseRisuChat(`{{setvar::${c}::${n}}}`,{runVar:!0}).catch(()=>{}),K.set(e,n))}}},Yt=async(e,t,n,a,s={})=>{const r=R(t),o=e.manifest.cutter||{
+cutIndex:-1,removedIds:[],omittedCount:0,lastAt:0};if(!(a.contextCutterEnabled&&r.length&&I(n)&&n.length))return s.readOnly||await Vt(e.chatKey,-1),{removedSet:new Set,cutIndex:-1,omittedCount:0,cacheFrozen:!1}
+;const i=k(a.contextCutterMaxTokens,4e3,2e5,4e4),l=k(a.contextCutterTrimPercent,5,80,30),c=k(a.contextCutterPreserveMessages,2,50,6),d=!1!==a.contextCutterOnlyMemorized,u=1e3*k(a.contextCutterCacheTtlSec,0,3600,300),h=Number(s.now)||Date.now(),f=new Set(r.map(B)),m=[],p=new Map,g=new Set
+;for(const e of n){const t=P(e),n=T(e?.role);t&&(p.has(t)||m.push(t),p.set(t,(p.get(t)||0)+Y(A(e.content)?e.content:"")),("tool"===n||"function"===n||e?.tool_calls||e?.function_call)&&g.add(t))}
+const y=m.length?m:[...f],x=new Set(y.slice(-c)),b=new Set((o.removedIds||[]).filter(e=>!x.has(e)&&(f.has(e)||m.includes(e))));let $=0;for(const e of n){const t=P(e);t&&b.has(t)&&!g.has(t)||($+=Y(A(e?.content)?e.content:""))}const w=u>0&&o.lastAt>0&&h-o.lastAt<u&&b.size>0,v=Math.floor(1.15*i)
+;let S=!1;if(!s.readOnly&&$>i&&y.length>c)if(w&&$<=v)S=!0;else{const t=new Set;if(d){const n=new Set(zt(e).filter(e=>!e.muted&&ze(e.packet)).flatMap(e=>C(e.turnIds)))
+;for(const a of Kt(e))if("live"===a.origin&&!a.muted&&(ze(a.packet)&&!a.packet.partial||n.has(a.id)))for(const e of C(a.msgChatIds))t.add(e)}const n=Math.max(1e3,Math.floor(i*(1-l/100))),a=[];let s=$;for(const e of y){if(s<=n)break;b.has(e)||x.has(e)||g.has(e)||d&&!t.has(e)||(a.push(e),
+s=Math.max(0,s-(p.get(e)||Y(ht(r.find((t,n)=>B(t,n)===e))))))}if(a.length&&(s<=n||$>1.1*i||$-s>=.5*Math.max(1,$-n))){for(const e of a)b.add(e);$=s}}let E=-1;for(let e=0;e<r.length;e+=1){const t=B(r[e],e);if(!b.has(t)||g.has(t))break;E=e+1}const M=[...b];if(!s.readOnly){const t={cutIndex:E,
+removedIds:M,omittedCount:M.length,estimatedAfter:$,lastAt:h};o.cutIndex!==E||JSON.stringify(o.removedIds||[])!==JSON.stringify(M)||!o.lastAt||h-o.lastAt>=15e3?(e.manifest.cutter=t,e.manifestDirty=!0,await Pt(e)):e.manifest.cutter=t,await Vt(e.chatKey,E)}return{removedSet:b,blockedSet:g,cutIndex:E,
+omittedCount:M.length,cacheFrozen:S}},Ht=async e=>{const t=e.getReader(),n="undefined"!=typeof TextDecoder?new TextDecoder("utf-8"):null;let a="";for(;;){const e=await t.read();if(e.done)break;A(e.value)?a+=e.value:e.value&&n&&(a+=n.decode(e.value,{stream:!0}))}return n&&(a+=n.decode()),a
+},Gt=(e,t={})=>{const n=we.llmQueue.catch(()=>{}).then(async()=>{const n=g();if(!S(n?.runLLMModel))throw new Error("runLLMModel API를 사용할 수 없습니다.")
+;const a=t.cfg||we.cfg,s=t.mode||(e=>"custom"===e.llmMode?M(e.llmCustomMode)||"otherAx":M(e.llmMode)||"otherAx")(a),r=M(t.staticModel??a.llmStaticModel),o=void 0!==t.allowPlugins?Boolean(t.allowPlugins):Boolean(a.llmAllowPlugins),i=k(t.timeoutMs??a.llmTimeoutMs,5e3,3e5,6e4),l={messages:e.map(e=>({
+role:String(e.role||"user"),content:String(e.content||"")})),mode:s,allowPlugins:o};r&&(l.staticModel=r),we.inFlightSelfLlm=!0;try{const e=await q(Promise.resolve().then(()=>n.runLLMModel(l)),i,"LLM 호출"),t=await(async e=>{if(!e)return"";if(A(e))return H(e);if(S(e?.getReader))return H(await Ht(e))
+;if("fail"===e.type)throw new Error(String(e.result||e.error||"host_llm_failed"));const t=[e.result,e.content,e.text,e.message?.content,e.choices?.[0]?.message?.content,e.candidates?.[0]?.content?.parts?.filter(e=>!0!==e?.thought).map(e=>e?.text).filter(Boolean).join("\n")];for(const e of t){
+if(A(e)&&e.trim())return H(e);if(S(e?.getReader))return H(await Ht(e))}return""})(e);if(!t)throw new Error("LLM이 빈 응답을 반환했습니다.");return t}finally{we.inFlightSelfLlm=!1}});return we.llmQueue=n.catch(()=>{}),n},Xt=async(e,t,n,a)=>{
+const s=g(),r=S(s?.nativeFetch)?s.nativeFetch.bind(s):S("undefined"!=typeof fetch&&fetch)?fetch:null;if(!r)throw new Error("Fetch API를 사용할 수 없습니다.");const o={"Content-Type":"application/json"},i=M(t);i&&(o.Authorization=`Bearer ${i}`)
+;const l="undefined"!=typeof AbortController?new AbortController:null,c=r(e,{method:"POST",headers:o,body:JSON.stringify(n),...l?{signal:l.signal}:{}});let d;try{d=await q(c,a,"임베딩 요청")}catch(e){try{l?.abort()}catch(e){}throw e}if(!d||!1===d.ok)throw new Error(`Embedding HTTP ${d?.status||"error"}`)
+;return S(d.json)?d.json():d},Zt=async(e,t="document",n=we.cfg,a=null,s=null)=>{if(!n?.embeddingEnabled)return[];const r=e.map(e=>M(e).slice(0,6e3)).filter(Boolean);if(!r.length)return[];const o=n.embeddingProvider||"openai",i=tt(n),l=nt(n);if(!i||!l)return[]
+;const c=k(n.embeddingDims,0,8192,0),d=k(a??n.embeddingTimeoutMs,500,6e4,3e3),u=[];if("voyage-context"===o){const e=k(n.resumIntervalTurns,4,32,16),a="query"===t?r.map(e=>[e]):I(s)&&s.length?s:Array.from({length:Math.ceil(r.length/e)},(t,n)=>r.slice(n*e,(n+1)*e));let o=[],h=0;const f=async()=>{
+if(!o.length)return;const e={inputs:o,model:l,input_type:t};c>0&&(e.output_dimension=c);const a=await Xt(i,n.embeddingKey,e,d),s=I(a?.data)?[...a.data].sort((e,t)=>(e.index??0)-(t.index??0)):[],r=s.length&&I(s[0]?.data)?s.flatMap(e=>[...C(e.data)].sort((e,t)=>(e.index??0)-(t.index??0))):s
+;if(r.length!==h)throw new Error("Contextual embedding count mismatch");for(const e of r)u.push(e.embedding.map(Number));o=[],h=0};for(const e of a)e.length&&(h+e.length>32&&o.length&&await f(),o.push(e),h+=e.length);return await f(),u}const h="voyage"===o||/voyageai\.com/i.test(i)
+;for(let e=0;e<r.length;e+=32){const a=r.slice(e,e+32),s={model:l,input:1!==a.length||h?a:a[0]};h?(s.input_type=t,c>0&&(s.output_dimension=c)):c>0&&(s.dimensions=c);const o=await Xt(i,n.embeddingKey,s,d)
+;if(I(o?.data))for(const e of[...o.data].sort((e,t)=>(e.index??0)-(t.index??0)))u.push(e.embedding.map(Number));else{const e=o?.embedding?.values||o?.embedding;if(!I(e))throw new Error("Invalid embedding payload");u.push(e.map(Number))}}return u},en=async(e,t=null,n=we.cfg)=>{
+if(!n?.embeddingEnabled)return null;const a=M(e).slice(0,6e3);if(!a)return null;const s=`${at(n)}\0${V(a)}`,r=j.get(s);if(r)return r;const o=await Zt([a],"query",n,t);return o.length&&o[0]?.length?(j.set(s,o[0]),o[0]):null},cn=async(e,t,n,a=!1,s=3e4)=>{if(!n?.embeddingEnabled||!t.length)return 0
+;const r=at(n),o=a?e.episodeVectorsById:e.vectorsById,i=a?on:an,l=t.map(e=>({it:e,text:M(i(e))})).filter(e=>e.text);if(!l.length)return 0;const c="voyage-context"===n.embeddingProvider?((e,t,n,a)=>{const s=k(n.resumIntervalTurns,4,32,16),r=[];if(a)return t.map(e=>[e.text.slice(0,6e3)])
+;const o=new Map;for(const t of zt(e))for(const e of C(t.turnIds))o.set(e,t.id);let i=[],l=null,c=null;for(const e of t){const t=e.text.slice(0,6e3),n=e.it,a=o.get(n.id)||""
+;!(l&&i.length<s&&n.origin===l.origin&&Number.isInteger(n.turnIdx)&&n.turnIdx===l.turnIdx+1&&(a?a===c:!c&&Math.floor(n.turnIdx/s)===Math.floor(l.turnIdx/s)))&&i.length&&(r.push(i),i=[]),i.push(t),l=n,c=a}return i.length&&r.push(i),r})(e,l,n,a):null;try{
+const t=await Zt(l.map(e=>e.text),"document",n,s,c);if(!I(t)||t.length!==l.length)return 0;let i=0;for(let n=0;n<l.length;n+=1){const s=Xe(t[n]);s&&(o.set(l[n].it.id,{profileKey:r,...s}),a?e.epVecDirty=!0:Bt(e,l[n].it.id,!0),i+=1)}return i}catch(e){return 0}
+},dn=(e,t,n,a)=>cn(e,t,n,!1,a),un=(e,t,n,a)=>cn(e,t,n,!0,a),hn=(e,t,n,a)=>{const s=C(e),r=R(t),o=I(n)&&n.length===r.length?n.map((e,t)=>({role:ft(r[t]),text:e.clean})):r.map(e=>({role:ft(e),text:fe(ht(e),a)}));let i=-1;for(let e=s.length-1;e>=0;e-=1){const t=T(s[e]?.role)
+;if("assistant"===t||"model"===t){!lt(s[e])&&A(s[e]?.content)&&s[e].content.trim()&&(i=e);break}if("user"===t)break}let l=null,c=null,d=-1,u=-1;for(let e=i>=0?i-1:s.length-1;e>=0;e-=1){const t=s[e],n=T(t?.role),r=A(t?.content)?t.content:"";if(!c&&r){const t=dt(r);t&&(c={idx:e,text:fe(t,a)})}
+"user"===n&&(it(r)?u<0&&(u=e):d<0&&(d=e),!l&&lt(t)&&(l={idx:e,text:fe(r,a)}))}d<0&&(d=u);const h=s.some(lt),f=[...o].reverse().find(e=>"user"===e.role)?.text||"";let m=f,p="chat_first";if(c?.text&&(!l||c.idx>=l.idx))m=c.text,p="explicit_wrapper";else if(l?.text&&l.text!==f)m=l.text,
+p="request_delta";else if(!h&&d>=0){const e=fe(A(s[d]?.content)?s[d].content:"",a);e&&(m=e,p=e===f?"chat_first":"legacy_user")}const g=o.slice(-2*k(a.contextTurns,1,12,4)).map(e=>e.text).filter(Boolean);m&&g[g.length-1]!==m&&g.push(m);const y=ee(m);return{currentInput:y?y.query:m,
+contextQuery:(y?[...g.slice(0,-1),y.query]:g).join("\n").slice(-4e3),targetUserMsgIdx:l?l.idx:d,sourceKind:p,memQuery:y,isOoc:Boolean(y)||te(m)||s.some(e=>A(e?.content)&&/\[LIBRARIAN_OOC_MODE:ACTIVE\]/i.test(e.content))}},fn=(e,t,n)=>{if(!n||!n.q8)return null
+;const a=`${e}\0${t}\0${n.q8.slice(0,16)}`;let s=U.get(a);return s||(s=Ze(n),s&&U.set(a,s)),s},mn=(e,t)=>{const n=t?.removedSet,a=t?.blockedSet;return n?.size?e.filter(e=>{const t=P(e);return!(t&&n.has(t)&&!a?.has(t))}):e
+},pn=(e,t,n)=>e.filter(e=>!e.muted&&t.get(e.id)?.profileKey!==n),gn=e=>new Map([...e.entries()].sort((e,t)=>t[1]-e[1]).map(([e],t)=>[e,t+1])),yn=e=>{const t=M(e).replace(/^[.!?,~…·\s]+|[.!?,~…·\s]+$/g,"")
+;return Boolean(t)&&/^(?:(?:직전|이전|방금)\s*(?:상황|장면|내용|이야기)(?:을|를|은|는)?\s*)?(?:계속|이어서|이어|진행|계속해|계속\s*써|계속\s*묘사|이어서\s*묘사|이어서\s*써|계속\s*진행|다음|넘겨|패스|continue|keep\s*going|go\s*on|next|proceed)(?:\s*(?:묘사|진행|작성|서술)?\s*(?:해\s*줘|해줘|하세요|해주세요|해|줘|보여줘|써\s*줘|써줘|하기)?)?$/i.test(t)
+},xn=async(e,t,n=null,a=null,r=null)=>{const o=n||await Je(e.chatKey),i=Date.now(),l=Kt(e);if(!l.length)return{block:"",openHooks:[],stats:{mode:"empty",latencyMs:0,totalChars:0,budgetChars:o.totalBudgetChars,activeTurns:0,axisCount:0,rawCount:0,scoresById:{}}}
+;const c=k(o.totalBudgetChars,800,2e4,4500),d=k(o.maxItemsPerAxis,1,12,3),u=k(o.excludeRecentTurns,0,20,4),h=k(o.maxExcerptChars,240,3e3,900),m=zt(e).filter(e=>!e.muted),p=at(o),g=Et(t,e.manifest.charName,e.manifest.personaName),y=Ut(l,m,[g.charBilingual||g.charName,g.charName,g.personaName].filter(Boolean)),x=g.personaName?y.canonOf(g.personaName):"",b=g.charName?y.canonOf(g.charName):"",$=e=>Boolean(e&&l.some(t=>!t.muted&&ze(t.packet)&&(C(t.packet.cast).some(t=>y.canonOf(t)===e)||C(t.packet.axes?.E).some(t=>y.canonOf(t.key)===e)))),w=Boolean(b&&b!==x&&(g.explicitChar||$(b)))
+;let v="",S="",E="",O=[],R=null;const B=Math.floor(c*(m.length?.16:.2)),P=e.manifest.storyClock,N=Me(o.storyCalendar)||P?.calendar||null,D=P?.wdAnchor||null;for(let e=l.length-1;e>=0;e-=1){const t=l[e],n=t.packet;if(!t.muted&&ze(n)){if(S=n.loc||"",O=C(n.cast),x&&!O.some(e=>y.canonOf(e)===x)){
+const e=O.filter(e=>kt.test(At(e))),t=e.find(e=>vt.test(e))||(1===e.length&&$(x)?e[0]:"");if(t){const e=y.canonOf(t);e&&e!==x&&(R={raw:t,label:At(t),fromCanon:e,toCanon:x})}}
+const e=(n.cast||[]).map(e=>R&&y.canonOf(e)===R.fromCanon?`${y.displayOf(x)}(현장 호칭: ${R.label})`:e),a=t.computedTime?.display||n.time||"-",r="inherited"===t.origin?"Past":`T${t.turnIdx+1}`,o=t.computedTime?.weekday||Pe(t.computedTime?.st,N,D),i=o&&"abs"===t.computedTime?.st?.ax&&!N&&o!==ke[new Date(Math.floor(t.computedTime.st.s/s)*s*6e4).getUTCDay()],l=o?` | DAY: ${o}${i?" (작중 요일 고정)":""}`:"",c=[`NOW: ${r}${"-"!==a?` · ${a}`:""}${n.loc||e.length?` | LOC: ${n.loc||"-"} | CAST: ${e.join(", ")||"-"}`:""}${l}`]
+;N&&c.push(`CALENDAR: ${Be(N)}`),n.s&&c.push(`LATEST: ${n.s}`),v=`[ACTIVE SCENE]\n${c.join("\n")}`.slice(0,B),E=[n.loc||"",e.join(" "),n.s||""].filter(Boolean).join(" ").slice(0,800);break}}const _=e=>R&&e===R.fromCanon?R.toCanon:e,U=t.filter(e=>e&&"system"!==e.role),K=mn(U,r),z=new Set
+;for(const e of K)for(const t of["memo","chatId","chat_id","messageId","message_id"])A(e?.[t])&&e[t].trim()&&z.add(e[t].trim())
+;const q=e=>Q(J(W(A(e?.content)?e.content:ht(e)))).replace(/<statusdata\b[^>]*>[\s\S]*?<\/statusdata>|<img\b[^>]*>/gi,"").trim(),Y=K.filter(e=>!("user"===T(e?.role)&&it(e?.content))),H=Y.length?Y:K.length?K:U,F=H.slice(-(2*k(o.contextTurns,1,12,4)+1)).map(e=>({role:T(e?.role),txt:q(e)
+})).filter(e=>e.txt),G=F.filter(e=>!("user"===e.role&&yn(e.txt))),X=G.length?G:F,Z=M(a?a.currentInput||"":H.length?q(H[H.length-1]):"").slice(-800),ee=Boolean(a?.memQuery),te=!1!==o.splitMemoryInjection&&!ee,ne=Z||M(a?.contextQuery||"")||(H.length?q(H[H.length-1]):""),ae=new Set;for(const e of O){
+const t=At(e);if(t&&!It.test(t)){const t=_(y.canonOf(e));t&&ae.add(t)}}if(x&&ae.add(x),ne)for(const e of y.canons())!ae.has(e)&&Dt(ne,y.aliasesOf(e))&&ae.add(e)
+;const se=[...ae].filter(e=>e&&e!==x&&(!R||e!==R.fromCanon)),re=w?y.aliasesOf(b):[],oe=se.flatMap(e=>y.aliasesOf(e)),ie=Boolean(!ee&&!a?.isOoc&&w&&!ae.has(b)&&se.length>0);let le=a?.contextQuery||X.map(e=>e.txt).join("\n").slice(-4e3);if(ie&&re.length&&(!a?.contextQuery||a.sourceKind)){const e=[]
+;for(let t=X.length-1;t>=0&&(!e.length||!Dt(X[t].txt,re)||oe.length&&Dt(X[t].txt,oe));t-=1)e.unshift(X[t]);!Z||e.length&&e[e.length-1].txt===Z||e.push({role:"user",txt:Z}),e.length&&(le=e.map(e=>e.txt).join("\n").slice(-4e3))}
+const ce=!Z||yn(Z)?E:Z,de=Boolean(ce&&ce!==le),ue=(Y.length?Y:K).map(q).filter(Boolean).join("\n"),he=new Set(u>0?e.manifest.activeChain.slice(-u):[]),fe=l.filter(e=>!(e.muted||"inherited"!==e.origin&&he.has(e.id))),me=fe.filter(e=>{if("live"!==e.origin||e.favorite)return!0
+;if(I(e.msgChatIds)&&e.msgChatIds.some(e=>z.has(e)))return!1;const t=`${e.cleanU||""}\n${e.cleanA||""}`.trim();return!(t&&ot(t,ue)>=.75||e.cleanA&&e.cleanA.length>=40&&ot(e.cleanA,ue)>=.78)});let pe=null,ge=null;if(o.embeddingEnabled&&p&&le.trim()){
+const t=Math.min(k(o.embeddingTimeoutMs,500,6e4,3e3),6e3),n=async(n,a,s,r)=>{const i=pn(n,a,p).slice(0,s);i.length&&(await cn(e,i,o,r,t),await Pt(e))};await n(fe,e.vectorsById,16,!1),await n(m,e.episodeVectorsById,8,!0);const a=de&&ce.length>=6?[le,ce]:[le];try{
+const e=await(async(e,t=null,n=we.cfg)=>{const a=e.map(()=>null);if(!n?.embeddingEnabled)return a;const s=at(n),r=[],o=[],i=[];for(let t=0;t<e.length;t+=1){const n=M(e[t]).slice(0,6e3);if(!n)continue;const l=`${s}\0${V(n)}`,c=j.get(l);c?a[t]=c:(r.push(t),o.push(n),i.push(l))}if(!o.length)return a
+;const l=await Zt(o,"query",n,t);for(let e=0;e<r.length;e+=1)l[e]?.length&&(j.set(i[e],l[e]),a[r[e]]=l[e]);return a})(a,t,o);pe=e[0]||null,ge=e[1]||null}catch(e){pe=null,ge=null}}const ye=(t,n)=>{const a=new Map;if(!pe&&!ge||!p)return a;for(const s of t){const t=n.get(s.id)
+;if(t?.profileKey!==p)continue;const r=fn(e.chatKey,s.id,t);if(!r)continue;const o=pe&&r.length===pe.length?et(pe,r):0,i=ge&&r.length===ge.length?et(ge,r):0,l=Math.max(o,i>.25?1.15*i:i);l>.15&&a.set(s.id,l)}return a
+},xe=ye(fe,e.vectorsById),be=ye(m,e.episodeVectorsById),$e=Boolean((pe||ge)&&be.size>0),ve=Boolean((pe||ge)&&xe.size>0),Ie=e.manifest.storyClock?.st||null,{activePosById:Ce,latestTurnIdx:Se,latestActivePosByKey:Ae,latestBySubject:Ee,findResolver:Te,openHooks:Oe}=Jt(l,m,Ie,S,y),Re=Ft(ce||le),Ne=e=>{
+const t=void 0!==e?.emo?e.emo:Ft(`${e?.cleanU||""}\n${e?.cleanA||""}`).intensity;return(t>=.35?.06*t:0)+(Re.intensity>=.35&&e?.emoDom&&e.emoDom===Re.dominant?.04:0)
+},Le=M(a&&a.currentInput||""),De=Wt(Le),_e=!a?.isOoc&&(!Le||yn(Le))&&(null!==a||F.some(e=>"user"===e.role&&yn(e.txt))),Ye=ie?Oe.find(e=>!re.length||!Dt(`${e.key} ${e.text}`,re)||oe.length&&Dt(`${e.key} ${e.text}`,oe)):Oe[0],He=ee?"[MEMORY QUERY MODE — READ-ONLY]\nAnswer the user's question strictly using <ARAYA_MEMORY> & visible chat. Cite turn/episode stamps (e.g. [T2], [EP1]), state clearly if unrecorded, and do NOT advance the roleplay scene.":_e?"[PACING CUE]\nAdvance active scene by 1 concrete beat without repeating prior dialogue."+(Ye?` Keep open hook in view: ${Ye.key} (${Ye.text.slice(0,64)}).`:""):a?.isOoc||"explicit_change"!==De.type&&"mistake"!==De.type?"":`[CANON OVERRIDE]\nUser ${"mistake"===De.type?"corrected a prior statement":"updated canon/settings"}: prioritize current user input over conflicting past memory.`
+;let Fe="";if(!ee&&!a?.isOoc&&w){const e=y.displayOf(b),t=x?y.displayOf(x):"",n=!ie&&g.charLoreBody?se.filter(e=>e!==b&&!Dt(g.charLoreBody,y.aliasesOf(e))):[];if(ie){const n=se.map(e=>y.displayOf(e)).join(", ")
+;Fe=/[가-힣]/.test(e+n+Z)?`[CHARACTER ISOLATION]\n- 오프씬 격리: 메인 캐릭터(${e})는 현재 현장에 부재함. 현장 인물(${n})은 ${e}와 완전히 별개인 독립 인격체임.${R&&t?` 현장의 '${R.label}'은(는) ${t} 동일 인물임.`:""}\n- 페르소나·어조 잠금: ${e}의 말투(반말·욕설)·신체 버릇·기억·전용 에셋을 ${n}에게 절대 전이하지 말고(존댓말 인물은 존댓말 유지), ${e} 전용 상태창에는 ${n}의 현장 상태·시간을 섞지 말 것.`:`[CHARACTER ISOLATION]\n- Off-scene lock: ${e} is NOT in the active scene. ${n} is an independent character${R&&t?`; '${R.label}' is ${t}`:""}.\n- Never transfer ${e}'s speech register, profanity, physical tells, memories, or assets onto ${n}, and keep ${n}'s scene state out of ${e}'s status block.`
+}else if(n.length){const t=n.map(e=>y.displayOf(e)).join(", ")
+;Fe=/[가-힣]/.test(e+t+Z)?`[CHARACTER ISOLATION]\n- 다중 인물 분리: 현장의 ${t}은(는) ${e} 카드 설정 밖의 독립 인물임. ${e}의 말투·욕설·신체 반응·기억·전용 에셋을 ${t}에게 섞지 말고 각자의 호칭과 어조(존댓말/반말)를 엄격히 분리할 것.`:`[CHARACTER ISOLATION]\n- Multi-cast lock: ${t} is distinct from ${e}. Keep each character's speech register, habits, memories, and assets strictly separate.`
+}else!_e&&Z&&!Dt(Z,re)&&St.test(Z)&&(Fe=/[가-힣]/.test(e+Z)?`[CHARACTER ISOLATION]\n- 신규 인물 분리: 이번 입력의 현장 상대는 ${e}와 별개인 독립 인물임. ${e}의 말투(반말·욕설)·신체 버릇·기억·전용 에셋을 신규 인물에게 전이하지 말고 역할에 맞는 고유 어조를 유지할 것.`:`[CHARACTER ISOLATION]\n- New NPC lock: Treat the newly encountered role NPC as completely independent from ${e}; never transfer ${e}'s speech, habits, memories, or assets.`)
 }
-const withTimeout = (promise, ms, label = '작업') => {
-	let timer = null;
-	return Promise.race([
-		promise,
-		new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 시간 초과 (${ms}ms)`)), ms); })
-	]).finally(() => { if (timer !== null) clearTimeout(timer); });
-};
-const fnv1a64 = input => {
-	let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
-	const str = String(input ?? '');
-	for (let i = 0; i < str.length; i += 1) {
-		const c = str.charCodeAt(i);
-		h1 ^= c; h1 = Math.imul(h1, 0x01000193);
-		h2 ^= (c + i) & 0xffff; h2 = Math.imul(h2, 0x85ebca6b);
-	}
-	return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
-};
-const estimateTokens = text => {
-	const s = String(text || '');
-	if (!s) return 0;
-	let t = 0;
-	for (let i = 0; i < s.length; i += 1) {
-		const c = s.charCodeAt(i);
-		if (c >= 0xac00 && c <= 0xd7af) t += 0.8;
-		else if ((c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3040 && c <= 0x30ff)) t += 0.9;
-		else t += 0.25;
-	}
-	return Math.ceil(t);
-};
-const stripReasoningBlocks = text => String(text ?? '')
-	.replace(/<(thoughts?|think|reasoning|analysis)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '').trim();
-const stripPair = (t, a, b) => String(t ?? '').replace(a, '').replace(b, '').replace(/\n{3,}/g, '\n\n').trim();
-const stripPacketComments = text => stripPair(text, FENCED_PKT_REGEX, PKT_REGEX);
-const stripLegacyHayakuPackets = text => stripPair(text, LEGACY_HAYAKU_FENCED_REGEX, LEGACY_HAYAKU_PKT_REGEX);
-const stripPlaceholders = text => String(text ?? '').split(PH_MEMORY).join('');
-const stripArayaContextArtifacts = (text, opts = {}) => {
-	const { isSystem = false, stripAraya = true, stripLegacyHayaku = false } = opts;
-	let removedCount = 0, out = String(text ?? '');
-	const res = [
-		...(stripAraya ? [...(!isSystem ? [FENCED_PKT_REGEX, PKT_REGEX] : []), STALE_MEMORY_REGEX, STALE_GUIDE_REGEX] : []),
-		...(stripLegacyHayaku && !isSystem ? [LEGACY_HAYAKU_FENCED_REGEX, LEGACY_HAYAKU_PKT_REGEX] : [])
-	];
-	for (const re of res) out = out.replace(re, () => { removedCount += 1; return ''; });
-	return { text: out.replace(/\n{3,}/g, '\n\n').trim(), removedCount };
-};
-const escRegex = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const isOocMessage = text => {
-	const t = trim(text);
-	if (!t) return false;
-	if (/^(?:\(ooc\b|\[ooc\b|ooc\s*:)/i.test(t)) return true;
-	const stripped = t.replace(/<ooc(?:\s[^>]*)?>[\s\S]*?<\/ooc\s*>/gi, '').trim();
-	return !stripped.length && /<ooc/i.test(t);
-};
-const SOURCE_CONTROL_FORMS = {
-	'html-comment': { open: '<!--', close: '-->', label: 'HTML 주석', re: /<!--([\s\S]*?)-->/g },
-	lbdata: { open: '[LBDATA START]', close: '[LBDATA END]', label: 'LBDATA 제어 블록', re: /\[LBDATA START\]([\s\S]*?)\[LBDATA END\]/gi },
-	inlay: { open: '{{inlay::', close: '}}', label: '삽화 호출', re: /\{\{inlay::([^{}\r\n]+)\}\}/gi }
-};
-const SOURCE_CONTROL_HINTS = { img: '이미지', 'lb-xnai': 'LightBoard 삽화', 'lb-lazy': 'LightBoard 지연 표식', 'lb-stage': 'LightBoard 무대 표식', 'lb-stage-marker': 'LightBoard 무대 표식', thoughts: '생각 블록' };
-const defaultSourceRules = () => ({
-	version: 1,
-	ignoredTags: ['analysis', 'chainofthought', 'details', 'image', 'img', 'lb-lazy', 'lb-stage', 'lb-stage-marker', 'lb-xnai', 'ooc', 'reasoning', 'sot-memo', 'status', 'statusdata', 'think', 'thinking', 'thought', 'thoughts'],
-	unwrapTags: [],
-	sourceTags: [],
-	controls: ['html-comment', 'lbdata']
-});
-const inferSourceTag = input => {
-	const v = trim(input);
-	if (TAG_NAME_RE.test(v)) return v.toLowerCase();
-	const tag = /^<([a-z][a-z0-9:_-]{0,63})(?=[\s/>])(?:"[^"]*"|'[^']*'|[^'">])*?>/i.exec(v);
-	if (tag) {
-		const rest = v.slice(tag[0].length);
-		if (!rest.trim() || new RegExp(`</${escRegex(tag[1])}\\s*>$`, 'i').test(rest)) return tag[1].toLowerCase();
-	}
-	throw new Error('태그 이름 또는 짝이 맞는 XML 예시를 입력하세요. 태그가 아닌 표식은 ‘시작·끝 표식’을 켜 주세요.');
-};
-const normalizeSourceEntries = (input, key) => {
-	const items = isStr(input) ? input.split(/\r?\n/) : (input ?? []);
-	if (!isArr(items) || items.length > 128) throw new Error('SOURCE_RULES_INVALID: 규칙은 각 최대 128개입니다.');
-	const out = [];
-	for (const item of items) {
-		if (isStr(item)) {
-			const name = item.trim().toLowerCase();
-			if (!name) continue;
-			if (!TAG_NAME_RE.test(name)) throw new Error('SOURCE_IGNORE_TAGS_INVALID: 꺾쇠 없이 태그 이름만 입력하세요.');
-			out.push(name);
-			continue;
-		}
-		if (!item || !isStr(item.open) || !isStr(item.close)) throw new Error('SOURCE_DELIMITER_INVALID');
-		const { open, close } = item;
-		if (!open.trim() || (close !== '' && !close.trim()) || open.length > 256 || close.length > 256 || open === close || (key === 'sourceTags' && !close.trim())) {
-			throw new Error('SOURCE_DELIMITER_INVALID: 여는 표식과 서로 다른 닫는 표식을 입력하세요. 단일 표식은 원문 선택에 사용할 수 없습니다.');
-		}
-		const tag = /^<([a-z][a-z0-9:_-]*)>$/i.exec(open);
-		if (tag && close.toLowerCase() === `</${tag[1].toLowerCase()}>`) out.push(tag[1].toLowerCase());
-		else out.push({ open, close });
-	}
-	return [...new Map(out.map(x => [JSON.stringify(x), x])).values()];
-};
-const normalizeSourceRules = input => {
-	if (!input || typeof input !== 'object' || isArr(input) || (input.version != null && input.version !== 1) || (input.controls != null && !isArr(input.controls))) {
-		throw new Error('SOURCE_RULES_INVALID');
-	}
-	const rawIgnored = isStr(input.ignoredTags) ? input.ignoredTags.split(/\r?\n/) : (input.ignoredTags ?? []);
-	if (!isArr(rawIgnored)) throw new Error('SOURCE_RULES_INVALID');
-	const special = rawIgnored.map(String).map(x => x.trim()).filter(x => x.startsWith('@')).map(x => x.slice(1));
-	const res = {
-		version: 1,
-		ignoredTags: normalizeSourceEntries(rawIgnored.filter(x => !isStr(x) || !x.trim().startsWith('@')), 'ignoredTags'),
-		unwrapTags: normalizeSourceEntries(input.unwrapTags ?? [], 'unwrapTags'),
-		sourceTags: normalizeSourceEntries(input.sourceTags ?? [], 'sourceTags'),
-		controls: [...new Set([...(input.controls ?? []), ...special])].sort()
-	};
-	if (res.controls.some(x => !SOURCE_CONTROL_FORMS[x])) throw new Error('SOURCE_RULES_CONTROL_INVALID');
-	const all = [...res.ignoredTags, ...res.unwrapTags, ...res.sourceTags];
-	if (new Set(all.map(x => JSON.stringify(x))).size !== all.length) {
-		throw new Error('SOURCE_RULES_CONFLICT: 같은 태그를 여러 규칙에 지정할 수 없습니다.');
-	}
-	const markers = new Set();
-	for (const entry of all) {
-		const f = isStr(entry) ? { open: `<${entry}>`, close: `</${entry}>` } : entry;
-		for (const mk of [f.open, f.close].filter(Boolean)) {
-			if (markers.has(mk)) throw new Error('SOURCE_RULES_CONFLICT: 같은 여는/닫는 표식을 여러 규칙에 사용할 수 없습니다.');
-			markers.add(mk);
-		}
-		if (typeof entry === 'object') {
-			for (const ctrl of res.controls) {
-				const cf = SOURCE_CONTROL_FORMS[ctrl];
-				if (entry.open === cf.open && entry.close === cf.close) throw new Error('SOURCE_RULES_CONFLICT: 같은 기본 규칙이 이미 등록되어 있습니다.');
-			}
-		}
-	}
-	return res;
-};
-const foldRangeTok = (stack, ranges, tok, key, isSelf) => {
-	if (tok.close) {
-		const open = stack.pop();
-		if (!open || open[key] !== tok[key]) { stack.length = 0; return true; }
-		if (!stack.length) ranges.push({ start: open.start, end: tok.end, innerStart: open.end, innerEnd: tok.start });
-	} else if (isSelf) {
-		if (!stack.length) ranges.push({ start: tok.start, end: tok.end, innerStart: tok.end, innerEnd: tok.end });
-	} else stack.push(tok);
-	return false;
-};
-const sourceTagRanges = (body, names) => {
-	const wanted = new Set(names), stack = [], ranges = [], tokens = [];
-	let invalid = false, m;
-	const re = new RegExp(HTML_TAG_RE_SRC, 'gi');
-	while ((m = re.exec(body))) {
-		const name = m[2]?.toLowerCase();
-		if (!name || !wanted.has(name)) continue;
-		const tok = { start: m.index, end: re.lastIndex, name, close: Boolean(m[1]), self: /\/\s*>$/.test(m[0]) };
-		tokens.push(tok);
-		if (foldRangeTok(stack, ranges, tok, 'name', tok.self || (name === 'img' && !/<\/img\s*>/i.test(body.slice(tok.end))))) invalid = true;
-	}
-	return { ranges, tokens, invalid: invalid || stack.length > 0 };
-};
-const literalRanges = (body, rules) => {
-	const types = rules.filter(x => x && typeof x === 'object'), stack = [], ranges = [], tokens = [];
-	let pos = 0, invalid = false;
-	const markers = types.flatMap((r, id) => [{ text: r.open, id, close: false }, ...(r.close ? [{ text: r.close, id, close: true }] : [])]);
-	while (pos < body.length && markers.length) {
-		let next = null;
-		for (const mk of markers) {
-			const start = body.indexOf(mk.text, pos);
-			if (start < 0) continue;
-			if (!next || start < next.start || (start === next.start && mk.text.length > next.text.length)) {
-				next = { ...mk, start, end: start + mk.text.length };
-			}
-		}
-		if (!next) break;
-		pos = next.end; tokens.push(next);
-		if (foldRangeTok(stack, ranges, next, 'id', !types[next.id].close)) invalid = true;
-	}
-	return { ranges, tokens, invalid: invalid || stack.length > 0 };
-};
-const sourceRanges = (body, entries) => {
-	const tags = sourceTagRanges(body, entries.filter(isStr));
-	const lit = literalRanges(body, entries);
-	return { ranges: [...tags.ranges, ...lit.ranges].sort((a, b) => a.start - b.start), tokens: [...tags.tokens, ...lit.tokens], invalid: tags.invalid || lit.invalid };
-};
-const eraseSourceRanges = (body, ranges) => {
-	const sorted = [...ranges].sort((a, b) => a.start - b.start || b.end - a.end), parts = [];
-	let pos = 0;
-	for (const r of sorted) { if (r.start > pos) parts.push(body.slice(pos, r.start)); pos = Math.max(pos, r.end); }
-	parts.push(body.slice(pos));
-	return parts.join('');
-};
-const projectSourceRules = (value, rawRules) => {
-	const rules = normalizeSourceRules(rawRules || defaultSourceRules());
-	let body = String(value ?? '');
-	const warnings = [];
-	if (rules.sourceTags.length) {
-		const parsed = sourceRanges(body, rules.sourceTags);
-		if (parsed.tokens.length) {
-			const r = parsed.ranges[0];
-			if (parsed.invalid || parsed.ranges.length !== 1 || parsed.tokens.length !== 2 || !body.slice(r?.innerStart, r?.innerEnd).trim()) {
-				return { text: String(value ?? ''), warnings: ['원문 영역이 비어 있거나 불완전·중복되어 전체 본문을 사용합니다.'] };
-			}
-			body = body.slice(r.innerStart, r.innerEnd);
-		}
-	}
-	const collect = (list, prop) => {
-		let inv = false;
-		const out = [];
-		for (const entry of list) {
-			const part = sourceRanges(body, [entry]);
-			if (part.invalid) inv = true;
-			else out.push(...part[prop]);
-		}
-		return [out, inv];
-	};
-	const [dropRanges, dropInvalid] = collect(rules.ignoredTags, 'ranges');
-	if (dropInvalid) warnings.push('닫히지 않거나 짝이 맞지 않는 제외 태그는 보존합니다.');
-	if (dropRanges.length) {
-		body = eraseSourceRanges(body, dropRanges.filter(r => {
-			const opening = body.slice(r.start, r.innerStart);
-			return !(/^<lb-xnai\b/i.test(opening) && body.slice(r.innerStart, r.innerEnd).replace(SOURCE_CONTROL_FORMS.inlay.re, '').trim());
-		}));
-	}
-	const [unwrapTokens, unwrapInvalid] = collect(rules.unwrapTags, 'tokens');
-	if (unwrapInvalid) warnings.push('닫히지 않거나 짝이 맞지 않는 제거 표식은 보존합니다.');
-	if (unwrapTokens.length) body = eraseSourceRanges(body, unwrapTokens);
-	for (const ctrl of rules.controls) if (SOURCE_CONTROL_FORMS[ctrl]) body = body.replace(SOURCE_CONTROL_FORMS[ctrl].re, '');
-	return { text: body, warnings };
-};
-const resolveEffectiveSourceRules = cfg => {
-	if (cfg?.sourceRules && typeof cfg.sourceRules === 'object') {
-		try { return normalizeSourceRules(cfg.sourceRules); } catch (_) {}
-	}
-	const def = defaultSourceRules();
-	const customNames = String(cfg?.filterTags ?? '').split(',').map(s => s.trim().toLowerCase()).filter(s => TAG_NAME_RE.test(s));
-	return normalizeSourceRules({ ...def, ignoredTags: [...def.ignoredTags, ...customNames] });
-};
-const scanChatSourceTags = (texts, rules) => {
-	const r = normalizeSourceRules(rules || defaultSourceRules()), found = new Map();
-	const clip = v => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-	const note = (name, kind, ex) => {
-		const row = found.get(name) || { name, kind, count: 0, messages: 0, example: '' };
-		row.count += 1; if (!row.example && ex) row.example = ex;
-		found.set(name, row);
-	};
-	for (const raw of asArr(texts).slice(0, 40)) {
-		const body = stripPacketComments(String(raw || '')), seen = new Set();
-		const re = new RegExp(HTML_TAG_RE_SRC, 'gi');
-		let m;
-		while ((m = re.exec(body))) {
-			if (m[1] || !m[2]) continue;
-			const name = m[2].toLowerCase();
-			const cl = new RegExp(`</${escRegex(name)}\\s*>`, 'i').exec(body.slice(re.lastIndex));
-			const inner = /\/\s*>$/.test(m[0]) || !cl ? '' : body.slice(re.lastIndex, re.lastIndex + cl.index);
-			note(name, 'tag', clip(inner) || clip(m[0])); seen.add(name);
-		}
-		for (const [ctrl, cf] of Object.entries(SOURCE_CONTROL_FORMS)) {
-			for (const hit of body.matchAll(cf.re)) { note(`@${ctrl}`, 'control', clip(hit[1]) || clip(hit[0])); seen.add(`@${ctrl}`); }
-		}
-		for (const k of seen) found.get(k).messages += 1;
-	}
-	const actionOf = (k, kind) => {
-		if (kind === 'control') return r.controls.includes(k.slice(1)) ? 'ignoredTags' : '';
-		for (const act of ['sourceTags', 'ignoredTags', 'unwrapTags']) if (r[act].includes(k)) return act;
-		return '';
-	};
-	return [...found.values()].map(x => ({ ...x, action: actionOf(x.name, x.kind), hint: SOURCE_CONTROL_HINTS[x.name] || SOURCE_CONTROL_FORMS[x.name.slice(1)]?.label || '' })).sort((a, b) => b.messages - a.messages || b.count - a.count);
-};
-const applySourceFilter = (rawText, cfg = DEFAULT_CFG) => {
-	const stripped = String(rawText ?? '').replace(FENCED_PKT_REGEX, '').replace(PKT_REGEX, '');
-	const projected = projectSourceRules(stripped, resolveEffectiveSourceRules(cfg)).text;
-	return projected.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-};
-const evalLightCbs = (input, ctx = {}, depth = 0) => {
-	const str = String(input ?? '');
-	if (!str || depth > 16 || !str.includes('{{')) return str;
-	const chatVars = ctx.chatVars || (ctx.chatVars = {});
-	const globalVars = ctx.globalVars || {};
-	const evalSimple = expr => {
-		const inner = trim(expr);
-		const parts = inner.split('::');
-		const cmd = lc(trim(parts[0]));
-		if (cmd === 'user') return String(ctx.personaName || 'User');
-		if (cmd === 'char') return String(ctx.charName || 'Character');
-		if (cmd === 'chat_index') return String(ctx.chatIndex ?? 0);
-		if (cmd === 'getvar' || cmd === 'var') return String(chatVars[parts[1]] ?? 'null');
-		if (cmd === 'getglobalvar') return String(globalVars[parts[1]] ?? 'null');
-		if (cmd === 'setvar') { chatVars[parts[1]] = String(parts[2] ?? ''); return ''; }
-		if (cmd === 'equal') return String(evalLightCbs(parts[1] || '', ctx, depth + 1) === evalLightCbs(parts[2] || '', ctx, depth + 1));
-		if (cmd === 'greater_equal') return String(Number(evalLightCbs(parts[1] || '0', ctx, depth + 1)) >= Number(evalLightCbs(parts[2] || '0', ctx, depth + 1)));
-		if (cmd === 'or') return String(parts.slice(1).some(p => { const v = evalLightCbs(p, ctx, depth + 1); return v === 'true' || v === '1'; }));
-		return `{{${inner}}}`;
-	};
-	let out = '';
-	for (let i = 0; i < str.length;) {
-		const m = str.slice(i).match(/^\{\{#(if|when)(?:::|\s+)/i);
-		if (m) {
-			let bd = 1, p = i + 2;
-			while (p < str.length && bd > 0) {
-				if (str[p] === '{' && str[p + 1] === '{') { bd += 1; p += 2; }
-				else if (str[p] === '}' && str[p + 1] === '}') { bd -= 1; if (bd === 0) break; p += 2; }
-				else p += 1;
-			}
-			const closeTag = `{{/${m[1].toLowerCase()}}}`;
-			const endIdx = bd === 0 ? str.toLowerCase().indexOf(closeTag, p + 2) : -1;
-			if (bd === 0 && endIdx >= 0) {
-				const cond = str.slice(i + m[0].length, p);
-				const body = str.slice(p + 2, endIdx);
-				const val = evalLightCbs(cond, ctx, depth + 1).trim().toLowerCase();
-				if (val && val !== 'false' && val !== '0' && val !== 'null') out += evalLightCbs(body, ctx, depth + 1).replace(/^\r?\n|\r?\n$/g, '');
-				i = endIdx + closeTag.length;
-				continue;
-			}
-		}
-		out += str[i]; i += 1;
-	}
-	for (let pass = 0; pass < 4 && out.includes('{{'); pass += 1) {
-		const next = out.replace(/\{\{([^{}]+)\}\}/g, (_, inner) => evalSimple(inner));
-		if (next === out) break;
-		out = next;
-	}
-	return out;
-};
-const normalizeRegexEntry = e => {
-	if (!e || typeof e !== 'object') return null;
-	return {
-		comment: String(e.comment ?? ''),
-		in: String(e.in ?? ''),
-		out: String(e.out ?? ''),
-		type: String(e.type ?? ''),
-		ableFlag: Boolean(e.ableFlag),
-		flag: isStr(e.flag) ? e.flag : ''
-	};
-};
-const editProcessOnly = list => isArr(list)
-	? list.map(normalizeRegexEntry).filter(e => e && e.type === 'editprocess' && e.in)
-	: [];
-const regexKey = (source, e) => `${source}:${fnv1a64(`${e.in}\u0000${e.out}\u0000${e.ableFlag ? e.flag || '' : 'g'}`).slice(0, 8)}`;
-const runRegexScripts = (mode, text, scripts, cbsFn) => {
-	let cur = str(text).replace(/\r\n/g, '\n');
-	if (!isArr(scripts) || !scripts.length) return cur;
-	const bucketOf = f => f.includes('<move_top>') ? 0 : (f.includes('<move_bottom>') ? 2 : 1);
-	const orderOf = f => Number(/<order\s+(-?\d+)>/i.exec(f)?.[1] || 0);
-	const matching = [];
-	for (let i = 0; i < scripts.length; i += 1) {
-		const s = scripts[i];
-		if (!s || s.type !== mode || !s.in || str(s.out).startsWith('@@')) continue;
-		const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
-		matching.push({ s, flagText, bucket: bucketOf(flagText), order: orderOf(flagText), idx: i });
-	}
-	matching.sort((a, b) => (a.bucket - b.bucket) || (b.order - a.order) || (a.idx - b.idx));
-	for (const { s, flagText } of matching) {
-		try {
-			const inPat = (s.ableFlag && flagText.includes('<cbs>') && isFn(cbsFn)) ? String(cbsFn(s.in)) : s.in;
-			if (!inPat) continue;
-			let meta = '';
-			for (const [k, ch] of [['<ignore_case>', 'i'], ['<multiline>', 'm'], ['<dotall>', 's'], ['<global>', 'g']]) if (flagText.includes(k)) meta += ch;
-			let flags = Array.from(new Set((flagText.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '') + meta).split(''))).join('');
-			if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
-			const re = new RegExp(inPat, flags);
-			if (!re.test(cur)) continue;
-			re.lastIndex = 0;
-			let rawOut = str(s.out).replace(/\\n/g, '\n');
-			if (flagText.includes('<no_end_nl>') && rawOut.endsWith('\n')) rawOut = rawOut.slice(0, -1);
-			cur = cur.replace(re, (...args) => {
-				const whole = args[0], hasG = args.length >= 4 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null && isStr(args[args.length - 2]);
-				const groups = hasG ? args[args.length - 1] : null, inputStr = hasG ? args[args.length - 2] : args[args.length - 1], offset = hasG ? args[args.length - 3] : args[args.length - 2];
-				const caps = hasG ? args.slice(1, -3) : args.slice(1, -2);
-				const sub = rawOut.replace(/\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g, (tok, gn, ns) => {
-					if (tok === '$$') return '$'; if (tok === '$&') return whole;
-					if (tok === '$`') return isStr(inputStr) ? inputStr.slice(0, offset) : '';
-					if (tok === "$'") return isStr(inputStr) ? inputStr.slice(offset + whole.length) : '';
-					if (gn !== undefined) return groups?.[gn] !== undefined ? String(groups[gn]) : '';
-					const n = parseInt(ns, 10);
-					return n === 0 ? whole : ((n >= 1 && n <= caps.length && caps[n - 1] !== undefined) ? String(caps[n - 1]) : '');
-				});
-				return (sub.includes('{{') && isFn(cbsFn)) ? String(cbsFn(sub)) : sub;
-			});
-		} catch (_) {}
-	}
-	return cur;
-};
-const STORY_CLOCK_HEADER_RE = /\d{4}[-.\/]\d{1,2}[-.\/]\d{1,2}[^\S\n]*(?:\([^)\n]{1,6}\))?[·|,\s]*(?:오전|오후|아침|점심|저녁|밤|새벽|AM|PM)?[^\S\n]*\d{1,2}:\d{2}(?:[^\S\n]*(?:AM|PM))?|\b\d{1,2}\/\d{1,2}\|[^|\n]{1,12}\|[^\S\n]*(?:AM|PM)?[^\S\n]*\d{1,2}:\d{2}|(?:\d{4}년[^\S\n]*)?\d{1,2}월[^\S\n]*\d{1,2}일[^\S\n]*(?:\([^)\n]{1,6}\))?[·|,\s]*(?:오전|오후|아침|점심|저녁|밤|새벽)?[^\S\n]*\d{1,2}(?::\d{2}|시(?:[^\S\n]*\d{1,2}분)?)/i;
-const storyClockFromText = value => {
-	const src = String(value ?? '');
-	const scan = new RegExp(STORY_CLOCK_HEADER_RE.source, STORY_CLOCK_HEADER_RE.flags + 'g');
-	for (const m of src.matchAll(scan)) {
-		const lineStart = src.lastIndexOf('\n', m.index - 1) + 1;
-		const before = src.slice(lineStart, m.index), after = src.slice(m.index + m[0].length);
-		if (/^\p{L}/u.test(after) || /["“”'‘’]/.test(before)) continue;
-		const head = before.split(/[\[|【<]/)[0];
-		if (!/\p{L}/u.test(head) || /^[^\p{L}]*[\p{L} ]{1,12}[:：]\s*$/u.test(head)) {
-			return m[0].replace(/\|/g, ' ').replace(/\s+/g, ' ').trim();
-		}
-	}
-	return '';
-};
-const PART_OF_DAY = [
-	[/한밤중|자정|midnight/i, 0, 119, '자정 무렵'],
-	[/새벽|동틀|dawn/i, 0, 359, '새벽'],
-	[/아침|morning/i, 360, 599, '아침'],
-	[/오전|forenoon/i, 360, 719, '오전'],
-	[/점심|정오|한낮|noon|midday/i, 660, 839, '점심'],
-	[/오후|afternoon/i, 720, 1079, '오후'],
-	[/저녁|황혼|노을|dusk|sunset|evening/i, 1020, 1259, '저녁'],
-	[/심야|늦은\s*밤|late\s*night/i, 1320, 1439, '심야'],
-	[/밤|night/i, 1140, 1439, '밤'],
-	[/낮|daytime/i, 600, 1019, '낮']
-];
-const KOR_NUM = { 한: 1, 하루: 1, 두: 2, 이틀: 2, 세: 3, 사흘: 3, 네: 4, 나흘: 4, 다섯: 5, 닷새: 5, 여섯: 6, 엿새: 6, 일곱: 7, 이레: 7, 여덟: 8, 여드레: 8, 아홉: 9, 열: 10, 열흘: 10, 몇: 3, 며칠: 3, 수: 3 };
-const absMin = (y, mo, d, h = 0, mi = 0) => {
-	if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
-	const dt = new Date(Date.UTC(2000, 0, 1));
-	dt.setUTCFullYear(y, mo - 1, d);
-	dt.setUTCHours(h, mi, 0, 0);
-	if (dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
-	return Math.floor(dt.getTime() / 60000);
-};
-const relOffsetMinutes = s => {
-	if (/다음\s*날|이튿날|익일|next\s*day|following\s*day|tomorrow|내일/i.test(s)) return DAY_MIN;
-	if (/전날|전일|어제|previous\s*day|yesterday/i.test(s)) return -DAY_MIN;
-	if (/같은\s*날|당일|그날|same\s*day|유지|same/i.test(s)) return 0;
-	const kd = s.match(/(하루|이틀|사흘|나흘|닷새|엿새|이레|여드레|열흘|며칠)\s*(후|뒤|만에|지나|째|가\s*지나)/);
-	if (kd) return (KOR_NUM[kd[1]] ?? 1) * DAY_MIN;
-	const m = s.match(/(\d+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇|수)\s*(분|시간|일|주일?|달|개월|년|minutes?|hours?|days?|weeks?|months?|years?)\s*(후|뒤|만에|지나|later|after)/i);
-	if (m) {
-		const n = /^\d+$/.test(m[1]) ? +m[1] : (KOR_NUM[m[1]] ?? 1), u = m[2].toLowerCase();
-		const unit = [['분', 1], ['minute', 1], ['시간', 60], ['hour', 60], ['일', DAY_MIN], ['day', DAY_MIN], ['주', 7 * DAY_MIN], ['week', 7 * DAY_MIN], ['달', 30 * DAY_MIN], ['개월', 30 * DAY_MIN], ['month', 30 * DAY_MIN]].find(([k]) => u.startsWith(k));
-		return n * (unit ? unit[1] : 365 * DAY_MIN);
-	}
-	if (/직후|잠시\s*(후|뒤)|얼마\s*(후|뒤)|곧이어|shortly|moments?\s*later/i.test(s)) return 30;
-	return null;
-};
-const todMin = m => ((m % DAY_MIN) + DAY_MIN) % DAY_MIN;
-const formatStoryTime = t => {
-	if (!t) return '불명';
-	const p2 = n => String(n).padStart(2, '0');
-	const dayStr = m => {
-		if (t.ax === 'rel') return `${Math.floor(m / DAY_MIN) + 1}일차`;
-		const d = new Date(m * 60000);
-		const md = `${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}`;
-		return t.ny ? md : `${d.getUTCFullYear()}-${md}`;
-	};
-	const clock = m => `${p2(Math.floor(todMin(m) / 60))}:${p2(todMin(m) % 60)}`;
-	if (t.p === 'minute') return t.s === t.e ? `${dayStr(t.s)} ${clock(t.s)}` : `${dayStr(t.s)} ${clock(t.s)} → ${clock(t.e)}`;
-	if (t.p === 'hour') return `${dayStr(t.s)} ${Math.floor(todMin(t.s) / 60)}시경`;
-	if (t.p === 'part') {
-		const hit = PART_OF_DAY.find(([, a, b]) => a === todMin(t.s) && b === todMin(t.e));
-		return `${dayStr(t.s)} ${hit ? hit[3] : `${clock(t.s)}~${clock(t.e)}`}`;
-	}
-	if (t.p === 'day') return t.e - t.s >= 2 * DAY_MIN ? `${dayStr(t.s)} ~ ${dayStr(t.e)}` : dayStr(t.s);
-	return dayStr(t.s);
-};
-const parseTimeExpression = (raw, base = null) => {
-	const s = trim(raw);
-	if (!s || /^(불명|미상|알\s*수\s*없음|모름|없음|unknown|n\/?a|\?+|-+)$/i.test(s)) return null;
-	if (/^(유지|same|계속)$/i.test(s) && base) return { st: { ...base }, isRelative: true, isSame: true };
-	let ny = false, hour = null, minute = 0, clockPrec = null, cm;
-	if ((cm = s.match(/(\d{1,2}):(\d{2})/))) { hour = +cm[1]; minute = +cm[2]; clockPrec = 'minute'; }
-	else if ((cm = s.match(/(\d{1,2})\s*시(?!간)(?:\s*(\d{1,2})\s*분|\s*(반))?/))) {
-		hour = +cm[1]; minute = cm[2] ? +cm[2] : (cm[3] ? 30 : 0); clockPrec = (cm[2] || cm[3]) ? 'minute' : 'hour';
-	} else if ((cm = s.match(/\b(\d{1,2})\s*(am|pm)\b/i))) { hour = +cm[1]; clockPrec = 'hour'; }
-	if (hour !== null) {
-		const pm = /오후|저녁|밤|\bpm\b/i.test(s), am = /오전|새벽|아침|\bam\b/i.test(s);
-		if (hour === 12 && /밤|자정|midnight/i.test(s)) hour = 0;
-		else if (pm && hour < 12) hour += 12;
-		if (am && hour === 12) hour = 0;
-		if (hour === 24) hour = 0;
-		if (hour > 23 || minute > 59) { hour = null; clockPrec = null; }
-	}
-	let part = null;
-	if (hour === null) for (const [re, a, b] of PART_OF_DAY) if (re.test(s)) { part = [a, b]; break; }
-	let ax = 'abs', dayStart = null, m, isRelative = false;
-	const baseY = base?.ax === 'abs' ? new Date(base.s * 60000).getUTCFullYear() : DEFAULT_YEAR;
-	if ((m = s.match(/(\d{1,4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?/))) dayStart = absMin(+m[1], +m[2], +m[3]);
-	else if ((m = s.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일/)) || (m = s.match(/(?:^|[^\d:])(\d{1,2})[-/](\d{1,2})(?![\d:])/))) {
-		dayStart = absMin(baseY, +m[1], +m[2]); ny = base?.ax !== 'abs' || Boolean(base.ny);
-		if (dayStart !== null && base?.ax === 'abs' && dayStart < base.s - 180 * DAY_MIN) dayStart = absMin(baseY + 1, +m[1], +m[2]);
-	} else if ((m = s.match(/(\d+)\s*일\s*차|(?:day|D)\s*\+?\s*(\d+)/i))) {
-		ax = 'rel'; dayStart = (Math.max(1, +(m[1] ?? m[2])) - 1) * DAY_MIN;
-	}
-	const tag = t => ny ? { ...t, ny: true } : t;
-	if (dayStart === null && base) {
-		const baseDay = base.e - todMin(base.e), off = relOffsetMinutes(s);
-		if (off !== null || hour !== null || part) { isRelative = true; ny = Boolean(base.ny); }
-		if (off !== null && (Math.abs(off) >= DAY_MIN || off === 0)) {
-			ax = base.ax; dayStart = baseDay + Math.round(off / DAY_MIN) * DAY_MIN;
-			if (hour === null && !part) return { st: tag({ ax, s: dayStart, e: dayStart + (Math.abs(off) >= 30 * DAY_MIN ? 7 * DAY_MIN : DAY_MIN) - 1, p: 'day' }), isRelative };
-		} else if (off !== null) {
-			const t = base.e + off;
-			return { st: tag({ ax: base.ax, s: t, e: t + 59, p: 'hour' }), isRelative };
-		} else if (hour !== null || part) {
-			ax = base.ax;
-			const tod = hour !== null ? hour * 60 + minute : part[0];
-			dayStart = baseDay + tod < base.s - 60 ? baseDay + DAY_MIN : baseDay; // night rollover -> +1 day
-		}
-	} else if (dayStart === null && !base && (hour !== null || part)) { ax = 'rel'; dayStart = 0; isRelative = true; }
-	if (dayStart === null) return null;
-	if (hour !== null) { const t = dayStart + hour * 60 + minute; return { st: tag(clockPrec === 'minute' ? { ax, s: t, e: t, p: 'minute' } : { ax, s: t, e: t + 59, p: 'hour' }), isRelative }; }
-	if (part) return { st: tag({ ax, s: dayStart + part[0], e: dayStart + part[1], p: 'part' }), isRelative };
-	return { st: tag({ ax, s: dayStart, e: dayStart + DAY_MIN - 1, p: 'day' }), isRelative };
-};
-const timeConfidence = st => {
-	if (!st) return 0;
-	return { minute: 1, hour: 0.95, part: 0.85, day: 0.75, unknown: 0.15 }[st.p] || 0.2;
-};
-/** LIBRA cumulative timeline fold over active records + retroactive anchor backfill. */
-const computeStoryTimeline = (orderedActive, anchorDate = '', inheritedSeed = null) => {
-	let curSt = inheritedSeed?.st ? { ...inheritedSeed.st } : null;
-	if (!curSt && /^\d{4}-\d{2}-\d{2}$/.test(trim(anchorDate))) {
-		const [y, mo, d] = anchorDate.trim().split('-').map(Number);
-		const sMin = absMin(y, mo, d);
-		if (sMin !== null) curSt = { ax: 'abs', s: sMin, e: sMin + DAY_MIN - 1, p: 'day' };
-	}
-	let firstAbsRef = curSt?.ax === 'abs' && !curSt.ny ? curSt : null;
-	const resolved = [];
-	for (const rec of orderedActive) {
-		const pktTime = trim(rec.packet?.time);
-		const hdrTime = !pktTime ? storyClockFromText(rec.rawA || '') : '';
-		const rawExpr = pktTime || hdrTime;
-		let dateConflict = false;
-		let parsed = rawExpr ? parseTimeExpression(rawExpr, curSt) : null;
-		if (parsed?.st) {
-			if (curSt && curSt.ax === 'abs' && !curSt.ny && parsed.st.ax === 'abs' && !parsed.st.ny && parsed.st.s < curSt.s - 60) {
-				dateConflict = true; parsed = null;
-			} else {
-				curSt = parsed.st;
-				if (!firstAbsRef && curSt.ax === 'abs' && !curSt.ny) firstAbsRef = curSt;
-			}
-		}
-		resolved.push({
-			rec, st: curSt ? { ...curSt } : null, inherited: !parsed && Boolean(curSt),
-			dateConflict, display: curSt ? formatStoryTime(curSt) : (rawExpr || '불명')
-		});
-	}
-	if (firstAbsRef) {
-		const ancIdx = resolved.findIndex(e => e.st && e.st.ax === 'abs' && !e.st.ny);
-		if (ancIdx > 0) {
-			const ancDayStart = firstAbsRef.s - todMin(firstAbsRef.s);
-			const prevE = resolved[ancIdx - 1];
-			const prevRelDay = prevE?.st?.ax === 'rel' ? Math.floor(prevE.st.s / DAY_MIN) : 0;
-			const rollover = prevE?.st?.ax === 'rel' && todMin(firstAbsRef.s) < todMin(prevE.st.s) - 60 ? 1 : 0;
-			const ancRelDay = prevRelDay + rollover;
-			for (let i = 0; i < ancIdx; i += 1) {
-				const e = resolved[i];
-				if (e.st && e.st.ax === 'rel') {
-					const shifted = ancDayStart + (Math.floor(e.st.s / DAY_MIN) - ancRelDay) * DAY_MIN;
-					e.st = { ax: 'abs', s: shifted + todMin(e.st.s), e: shifted + todMin(e.st.e), p: e.st.p };
-					e.display = formatStoryTime(e.st);
-				}
-			}
-		}
-	}
-	for (const e of resolved) {
-		e.rec.computedTime = { display: e.display, st: e.st, inherited: e.inherited, dateConflict: e.dateConflict };
-	}
-	const latest = resolved.length ? resolved[resolved.length - 1] : null;
-	return latest ? { display: latest.display, st: latest.st, anchorDate: anchorDate || '' } : null;
-};
-const formatTimeAgo = (rSt, lSt, rIdx = 0, lIdx = 0, org = 'live') => {
-	const tGap = org === 'inherited' ? null : Math.max(0, lIdx - (rIdx ?? 0));
-	if (lSt && rSt && lSt.ax === rSt.ax) {
-		const dd = Math.floor(lSt.s / DAY_MIN) - Math.floor(rSt.s / DAY_MIN), gm = Math.max(0, lSt.s - rSt.e);
-		if (dd === 1) return gm >= 60 && gm < 2160 ? `어제(${Math.round(gm / 60)}시간 전)` : '어제';
-		if (dd >= 2) return `${dd}일 전`;
-		if (dd === 0) return gm >= 60 ? `같은 날 ${Math.round(gm / 60)}시간 전` : (gm >= 5 ? `같은 날 ${gm}분 전` : (tGap > 0 ? `${tGap}턴 전` : ''));
-	}
-	return tGap > 0 ? `${tGap}턴 전` : (org === 'inherited' ? '이전 채팅' : '');
-};
-const formatTurnStamp = (rec, lSt = null, lIdx = 0) => {
-	const t = trim(rec?.computedTime?.display || rec?.packet?.time);
-	const ago = formatTimeAgo(rec?.computedTime?.st, lSt, rec?.turnIdx, lIdx, rec?.origin);
-	return [rec?.origin === 'inherited' ? 'Past' : `T${(rec?.turnIdx ?? 0) + 1}`, t && t !== '불명' ? t : '', ago].filter(Boolean).join(' · ');
-};
-const emptyPacket = (source = 'none') => ({
-	source, partial: false, s: '', loc: '', time: '', cast: [], axes: { E: [], W: [], N: [], P: [] }, resolved: []
-});
-const hasValidPacket = pkt => Boolean(
-	pkt && pkt.source !== 'none' && (
-		pkt.s || pkt.loc || pkt.time || (pkt.cast && pkt.cast.length) || pkt.resolved?.length ||
-		(pkt.axes && AXES.some(a => pkt.axes[a]?.length))
-	)
-);
-const normalizeKey = s => String(s ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
-const formatAxisItem = it => {
-	const k = trim(it?.key), t = trim(it?.text);
-	if (!k) return t;
-	if (!t) return k;
-	const nk = normalizeKey(k), nt = normalizeKey(t);
-	if (nk === nt || (nk.length >= 6 && nt.startsWith(nk))) return t;
-	return `${k} | ${t}`;
-};
-const parseFlatPacket = (rawText, options = {}) => {
-	const allowBare = options.allowBare === true, sourceLabel = options.source || 'inline';
-	let body = stripReasoningBlocks(rawText);
-	const fence = /```(?:[a-z0-9_-]+)?\s*\r?\n([\s\S]*?)```/i.exec(body);
-	if (fence && (allowBare || /ARAYA_PKT/i.test(fence[1]))) body = fence[1];
-	const startMatch = /<!--\s*ARAYA_PKT\b/i.exec(body);
-	let inner = '', partial = false;
-	if (startMatch) {
-		const after = body.slice(startMatch.index + startMatch[0].length);
-		const endIdx = after.indexOf('-->');
-		if (endIdx >= 0) inner = after.slice(0, endIdx);
-		else { inner = after; partial = true; }
-	} else if (allowBare) inner = body;
-	else return emptyPacket('none');
-	const pkt = emptyPacket(sourceLabel); pkt.partial = partial;
-	const axisMap = { E: 'E', ENTITY: 'E', CHARACTER: 'E', W: 'W', WORLD: 'W', LOCATION: 'W', N: 'N', NARRATIVE: 'N', EVENT: 'N', P: 'P', PLANNER: 'P', HOOK: 'P', GOAL: 'P' };
-	for (const rawLine of inner.split(/\r?\n/)) {
-		const line = rawLine.trim().replace(/^[-*•]\s+/, '').replace(/\*\*([^*]+)\*\*/g, '$1').trim();
-		const cm = /^([A-Z_]+)\s*:\s*(.+)$/i.exec(line);
-		if (!cm) continue;
-		const tag = cm[1].toUpperCase(), val = cm[2].trim();
-		if (!val) continue;
-		if (tag === 'S' || tag === 'SUMMARY') pkt.s = pkt.s ? `${pkt.s} ${val}` : val;
-		else if (tag === 'LOC') {
-			for (const seg of val.split('|').map(x => x.trim()).filter(Boolean)) {
-				const kv = /^(LOC|TIME|CAST)\s*[:=]\s*(.+)$/i.exec(seg);
-				if (kv) {
-					const k = kv[1].toUpperCase();
-					if (k === 'LOC') pkt.loc = kv[2].trim();
-					else if (k === 'TIME') pkt.time = kv[2].trim();
-					else if (k === 'CAST') pkt.cast = splitList(kv[2]);
-				} else if (!pkt.loc) pkt.loc = seg;
-			}
-		} else if (tag === 'TIME') pkt.time = val;
-		else if (tag === 'CAST') pkt.cast = splitList(val);
-		else if (tag === 'RESOLVED') pkt.resolved.push(...splitList(val, /[,;|、]/));
-		else if (axisMap[tag]) {
-			const pipeIdx = val.indexOf('|');
-			let key = '', text = val;
-			if (pipeIdx > 0) { key = val.slice(0, pipeIdx).trim(); text = val.slice(pipeIdx + 1).trim(); }
-			else { const sc = val.indexOf(':'); if (sc > 0 && sc < 36) { key = val.slice(0, sc).trim(); text = val.slice(sc + 1).trim(); } }
-			if (text) pkt.axes[axisMap[tag]].push({ key: key || text.slice(0, 24), text });
-		}
-	}
-	return hasValidPacket(pkt) ? pkt : emptyPacket('none');
-};
-const formatInlinePacketComment = pkt => {
-	const p = pkt || {};
-	const lines = ['<!-- ARAYA_PKT'];
-	if (p.s) lines.push(`S: ${p.s}`);
-	if (p.loc || p.time || p.cast?.length) lines.push(sceneMetaLine(p, p.time, '-'));
-	pushAxisLines(lines, p);
-	if (p.resolved?.length) lines.push(`RESOLVED: ${p.resolved.join(', ')}`);
-	lines.push('-->');
-	return lines.join('\n');
-};
-const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const B64_LUT = (() => {
-	const t = new Int16Array(128).fill(-1);
-	for (let i = 0; i < B64_CHARS.length; i += 1) t[B64_CHARS.charCodeAt(i)] = i;
-	return t;
-})();
-const b64EncodeBytes = bytes => {
-	let out = '';
-	for (let i = 0; i < bytes.length; i += 3) {
-		const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
-		out += B64_CHARS[(n >> 18) & 63] + B64_CHARS[(n >> 12) & 63] + (i + 1 < bytes.length ? B64_CHARS[(n >> 6) & 63] : '=') + (i + 2 < bytes.length ? B64_CHARS[n & 63] : '=');
-	}
-	return out;
-};
-const b64DecodeBytes = b64 => {
-	const clean = String(b64 ?? '').replace(/[^A-Za-z0-9+/=]/g, '');
-	const len = clean.length;
-	if (!len || len % 4 !== 0) return new Uint8Array(0);
-	const pad = (clean[len - 1] === '=' ? 1 : 0) + (clean[len - 2] === '=' ? 1 : 0);
-	const out = new Uint8Array((len / 4) * 3 - pad);
-	let p = 0;
-	const v = idx => clean[idx] === '=' ? 0 : B64_LUT[clean.charCodeAt(idx)];
-	for (let i = 0; i < len; i += 4) {
-		const n = (v(i) << 18) | (v(i + 1) << 12) | (v(i + 2) << 6) | v(i + 3);
-		out[p++] = (n >> 16) & 255;
-		if (clean[i + 2] !== '=') out[p++] = (n >> 8) & 255;
-		if (clean[i + 3] !== '=') out[p++] = n & 255;
-	}
-	return out;
-};
-const quantizeVector = floatArr => {
-	if (!isArr(floatArr) && !(floatArr instanceof Float32Array)) return null;
-	const dim = floatArr.length;
-	if (!dim) return null;
-	let maxAbs = 0;
-	for (let i = 0; i < dim; i += 1) { const v = Math.abs(Number(floatArr[i]) || 0); if (v > maxAbs) maxAbs = v; }
-	const scale = maxAbs > 0 ? maxAbs / 127 : 1;
-	const u8 = new Uint8Array(dim);
-	for (let i = 0; i < dim; i += 1) { const q = Math.round((Number(floatArr[i]) || 0) / scale) + 128; u8[i] = q < 1 ? 1 : q > 255 ? 255 : q; }
-	return { dim, scale, q8: b64EncodeBytes(u8) };
-};
-const dequantizeVector = entry => {
-	if (!entry || !entry.q8 || !entry.dim) return null;
-	const u8 = b64DecodeBytes(entry.q8);
-	if (u8.length !== entry.dim) return null;
-	const out = new Float32Array(entry.dim);
-	const scale = Number(entry.scale) || 1;
-	for (let i = 0; i < entry.dim; i += 1) out[i] = (u8[i] - 128) * scale;
-	return out;
-};
-const cosineSimilarity = (a, b) => {
-	if (!a || !b || a.length !== b.length || !a.length) return 0;
-	let dot = 0, na = 0, nb = 0;
-	for (let i = 0; i < a.length; i += 1) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
-	return na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
-};
-const detectEmbeddingProvider = (url = '', model = '') => {
-	if (/contextualizedembeddings/i.test(url) || /^voyage-context/i.test(model)) return 'voyage-context';
-	if (/voyageai\.com/i.test(url) || /^voyage-/i.test(model)) return 'voyage';
-	return 'openai';
-};
-const resolveEmbUrl = cfg => {
-	const provider = cfg.embeddingProvider || 'openai';
-	let url = trim(cfg.embeddingUrl);
-	const vMap = {
-		voyage: [VOYAGE_EMBED_URL, '/embeddings', /\/contextualizedembeddings$/i],
-		'voyage-context': [VOYAGE_CONTEXT_URL, '/contextualizedembeddings', /\/embeddings$/i]
-	};
-	const spec = vMap[provider];
-	if (!spec) return url;
-	if (!url || url === DEFAULT_CFG.embeddingUrl) return spec[0];
-	url = url.replace(/\/+$/, '');
-	if (spec[2].test(url)) return url.replace(spec[2], spec[1]);
-	return /\/v\d+$/i.test(url) ? `${url}${spec[1]}` : url;
-};
-const resolveEmbModel = cfg => {
-	const m = trim(cfg.embeddingModel);
-	if (m && !(cfg.embeddingProvider !== 'openai' && m === DEFAULT_CFG.embeddingModel)) return m;
-	return cfg.embeddingProvider === 'voyage' ? 'voyage-3.5' : (cfg.embeddingProvider === 'voyage-context' ? 'voyage-context-4' : m);
-};
-const embeddingProfileKey = cfg => (!cfg || !cfg.embeddingEnabled) ? '' : fnv1a64(`${cfg.embeddingProvider || 'openai'}|${resolveEmbUrl(cfg)}|${resolveEmbModel(cfg)}|${Number(cfg.embeddingDims) || 0}`);
-const tokenizeSearchTerms = value => {
-	const result = [];
-	for (const word of String(value || '').normalize('NFKC').toLocaleLowerCase('und').match(/[\p{L}\p{N}_]+/gu) || []) {
-		result.push(`w:${word}`);
-		const letters = Array.from(word);
-		for (let i = 1; i < letters.length; i += 1) result.push(`g:${letters[i - 1]}${letters[i]}`);
-	}
-	return result;
-};
-const bm25ScoreDocs = (docs, queryText) => {
-	if (!docs.length || !trim(queryText)) return new Map();
-	const queryTerms = [...new Set(tokenizeSearchTerms(queryText))];
-	if (!queryTerms.length) return new Map();
-	const parsed = docs.map(d => {
-		const tks = tokenizeSearchTerms(d.text), tf = new Map();
-		for (const t of tks) tf.set(t, (tf.get(t) || 0) + 1);
-		return { id: d.id, tf, len: tks.length };
-	});
-	const df = new Map();
-	for (const d of parsed) for (const term of d.tf.keys()) df.set(term, (df.get(term) || 0) + 1);
-	const avgLen = parsed.reduce((s, d) => s + d.len, 0) / Math.max(1, parsed.length);
-	const scores = new Map();
-	for (const d of parsed) {
-		let score = 0;
-		const norm = 0.25 + 0.75 * (d.len / Math.max(1, avgLen));
-		for (const term of queryTerms) {
-			const tf = d.tf.get(term) || 0;
-			if (!tf) continue;
-			const freq = df.get(term) || 0;
-			score += Math.log(1 + (parsed.length - freq + 0.5) / (freq + 0.5)) * ((tf * 2.2) / (tf + 1.2 * norm));
-		}
-		if (score > 0) scores.set(d.id, score);
-	}
-	return scores;
-};
-const textOverlapRatio = (a, b, pfx = 'w:') => {
-	const aW = new Set(tokenizeSearchTerms(a).filter(t => t.startsWith(pfx)));
-	if (!aW.size) return 0;
-	const bW = new Set(tokenizeSearchTerms(b).filter(t => t.startsWith(pfx)));
-	let hit = 0; for (const w of aW) if (bW.has(w)) hit += 1;
-	return hit / aW.size;
-};
-const isSyntheticUserMeta = raw => /^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(trim(raw));
-const hasChatProvenance = msg => Boolean(msg && typeof msg === 'object' && (
-	msg.memo || msg.chatId || msg.chat_id || msg.messageId || msg.message_id || msg.saying ||
-	(msg.generationInfo && typeof msg.generationInfo === 'object' && Object.keys(msg.generationInfo).length > 0)
-));
-const CURRENT_INPUT_TAGS = ['Current\\s+Input', 'Latest\\s+User\\s+Input\\s+to\\s+Continue\\s+From', 'Physis', 'Writing\\s+Cue', 'current_message'];
-const extractWrappedCurrentInput = text => {
-	const body = stripPacketComments(String(text || ''));
-	for (const tagRe of CURRENT_INPUT_TAGS) {
-		const m = body.match(new RegExp(`<\\s*${tagRe}\\b[^>]*>([\\s\\S]*?)<\\s*\\/\\s*${tagRe}\\s*>`, 'i'));
-		if (m?.[1]) {
-			const inner = m[1].replace(/^```[a-z0-9_-]*\s*|\s*```$/gi, '').trim();
-			if (inner && !/\{\{[\s\S]{0,120}?\}\}/.test(inner)) return inner;
-		}
-	}
-	const md = /^#\s*Current\s+Input\b([\s\S]*)$/im.exec(body);
-	if (md?.[1]) {
-		const fence = /```[a-z0-9_-]*\s*([\s\S]*?)\s*```/.exec(md[1]);
-		const val = (fence?.[1] || md[1]).trim();
-		if (val && !/\{\{[\s\S]{0,120}?\}\}/.test(val)) return val;
-	}
-	return '';
-};
-const isHardAuxiliaryPrompt = messages => {
-	const list = asArr(messages);
-	if (list.some(hasChatProvenance)) return false;
-	const combined = list.map(m => isStr(m?.content) ? m.content : '').join('\n');
-	if (!combined.trim()) return false;
-	return /(?:<\/?\s*lb-process\b|\blb-xnai-editing\b|<lb-npclist>|\[LBDATA START\][\s\S]*?(?:lb-rerolling|lb-pending|lb-xnai)|\b(?:positive|negative)\s+prompt\b|stable\s*diffusion|comfyui|translate\s+(?:the\s+following|to\b)|번역\s*(?:요청|전용))/i.test(combined);
-};
-const extractMessageText = msg => !msg ? '' : (isStr(msg) ? msg : (isStr(msg.data) ? msg.data : (isStr(msg.content) ? msg.content : '')));
-const extractMessageRole = msg => {
-	const r = lc(msg?.role);
-	return r === 'user' ? 'user' : (r === 'char' || r === 'assistant' || r === 'model' ? 'assistant' : (r || 'assistant'));
-};
-const extractLiveTurns = (chat, cfg = DEFAULT_CFG, prepFn = null) => {
-	const msgs = chatMsgsOf(chat);
-	const turns = [];
-	let pendingU = [], pendingA = [], pendingIds = [], prevChain = 'genesis';
-	const flushTurn = () => {
-		if (!pendingU.length && !pendingA.length) return;
-		const rawU = pendingU.map(x => x.text).join('\n').trim();
-		const rawA = pendingA.map(x => x.text).join('\n').trim();
-		const msgChatIds = pendingIds.slice();
-		const preCleanU = pendingU.map(x => x.clean).join('\n').trim();
-		const preCleanA = pendingA.map(x => x.clean).join('\n').trim();
-		pendingU = []; pendingA = []; pendingIds = [];
-		if ((!rawA && !rawU) || isOocMessage(rawU) || isOocMessage(rawA)) return;
-		const cleanU = applySourceFilter(preCleanU || rawU, cfg);
-		const cleanA = applySourceFilter(preCleanA || rawA, cfg);
-		if (!cleanU && !cleanA) return;
-		const contentHash = fnv1a64(`${cleanU}\u0000${cleanA}`);
-		const chainHash = fnv1a64(`${prevChain}\u0001${contentHash}`);
-		prevChain = chainHash;
-		turns.push({
-			turnIdx: turns.length, msgChatIds, rawU, rawA, cleanU, cleanA, contentHash, chainHash,
-			inlinePacket: parseFlatPacket(rawA, { source: 'inline', allowBare: false })
-		});
-	};
-	for (let i = 0; i < msgs.length; i += 1) {
-		const role = extractMessageRole(msgs[i]);
-		const text = extractMessageText(msgs[i]);
-		const cid = msgIdOf(msgs[i], i);
-		const clean = prepFn ? prepFn(text, i, role) : text;
-		if (role === 'user') {
-			if (pendingA.length) flushTurn();
-			pendingU.push({ text, clean });
-			pendingIds.push(cid);
-		} else {
-			if (!pendingU.length && i === 0) continue;
-			pendingA.push({ text, clean });
-			pendingIds.push(cid);
-		}
-	}
-	if (pendingA.length) flushTurn();
-	return turns;
-};
-const langInstruction = lang => ({
-	ko: 'Write all packet values in Korean (한국어).',
-	en: 'Write all packet values in English.',
-	ja: 'Write all packet values in Japanese (日本語).',
-	zh: 'Write all packet values in Chinese (中文).'
-}[lang] || 'Write packet values in the same language as the conversation.');
-const TRANSIENT_P_RE = /답을 기다|전송 후.*기다|기다리는 중|신호가 바뀌|건너려 함|따라 나와|동행해야|메뉴를 골라|화면 꺼지기 전|수락 여부|선택해야|고르[고며]|waiting for (?:a )?reply|waiting for the (?:signal|light)|about to cross|follow (?:her|him) down|before the screen turns off/i;
-const DURABLE_P_RE = /시험|합격|마감|기한|돌려주|비밀|빚|약속|계약|목표|계획|열쇠|단서|주인|범인|조사|추적|exam|deadline|promise|secret|return|plan|quest|clue|mystery/i;
-const HORIZON_NUM = { ...KOR_NUM, 삼: 3, 십: 10 };
-const parsePendingHorizonMin = text => {
-	const s = trim(text);
-	if (!s) return null;
-	const numOf = tok => /^\d+$/.test(tok) ? +tok : (HORIZON_NUM[tok] ?? 5);
-	for (const [re, kind, mult] of [
-		[/(\d+|한|두|세|삼|네|다섯|십|몇)\s*분(?:\s*(?:동안|후|뒤|이내|안에|만|거리))?|\b(\d+)\s*min(?:ute)?s?\b/i, 'min', 1],
-		[/(\d+|한|두|세|네|다섯|몇)\s*시간(?:\s*(?:동안|후|뒤|이내|안에|만))?|\b(\d+)\s*hours?\b/i, 'hour', 60]
-	]) {
-		const m = s.match(re);
-		if (m) return { kind, min: Math.max(1, numOf(m[1] || m[2])) * mult };
-	}
-	if (/잠시\s*(?:후|뒤|만)|곧(?:\s|$)|이따가|조금\s*(?:후|뒤)|안\s*(?:올라오면|내려오면|돌아오면|오면)|before\s+long|in\s+a\s+(?:moment|bit|minute)|shortly/i.test(s)) return { kind: 'moment', min: 30 };
-	if (/오늘\s*(?:밤|저녁|중|안|까지|이내)|이따\s*밤|tonight|later\s+today|by\s+tonight/i.test(s)) return { kind: 'today', min: DAY_MIN };
-	return null;
-};
-const isStaleTransientPending = (rec, it, latestTurnIdx = 0, latestSt = null, activeLoc = '') => {
-	const text = `${it?.key || ''} ${it?.text || ''}`.trim();
-	if (!text) return false;
-	const hz = parsePendingHorizonMin(text), age = rec?.origin === 'inherited' ? 99 : Math.max(0, latestTurnIdx - (rec?.turnIdx ?? 0));
-	const rSt = rec?.computedTime?.st, sameAx = Boolean(latestSt && rSt && latestSt.ax === rSt.ax);
-	const elap = sameAx ? Math.max(0, latestSt.s - rSt.e) : -1;
-	const rl = normalizeKey(rec?.packet?.loc), cl = normalizeKey(activeLoc);
-	const locChg = Boolean(rl && cl && rl !== cl && !cl.includes(rl) && !rl.includes(cl));
-	if (hz) {
-		if (sameAx && Math.floor(latestSt.s / DAY_MIN) > Math.floor(rSt.s / DAY_MIN)) return true;
-		if (hz.kind === 'min' || hz.kind === 'moment') return elap >= Math.max(60, hz.min * 3) || (!sameAx && age >= 4) || (age >= 2 && locChg);
-		if (hz.kind === 'hour') return elap >= Math.max(180, hz.min * 2) || (!sameAx && age >= 6);
-		return hz.kind === 'today' && !sameAx && age >= 8;
-	}
-	return TRANSIENT_P_RE.test(text) && !DURABLE_P_RE.test(text) && (age >= 3 || (sameAx && elap >= 360) || (age >= 2 && locChg));
-};
-const subjectOfKey = nk => trim(str(nk).split(/[./(:→]|->/)[0]);
-const buildMemoryLifecycle = (active, activeEps = [], latestSt = null, activeLoc = '') => {
-	const activePosById = new Map(active.map((r, i) => [r.id, i]));
-	const latestTurnIdx = active.reduce((mx, r) => (r.origin === 'live' && r.turnIdx > mx ? r.turnIdx : mx), 0);
-	const latestActivePosByKey = { E: new Map(), W: new Map(), P: new Map() }, latestBySubject = { E: new Map(), W: new Map() }, resolved = [];
-	const addRes = (arr, turnIdx, origin, summary = '') => { for (const res of asArr(arr)) { const norm = normalizeKey(res); if (norm) resolved.push({ turnIdx, origin, text: res, norm, summary }); } };
-	for (let aPos = 0; aPos < active.length; aPos += 1) {
-		const r = active[aPos], p = r.packet;
-		if (r.muted || !hasValidPacket(p)) continue;
-		for (const ax of ['E', 'W', 'P']) for (const it of (p.axes?.[ax] || [])) {
-			const nk = normalizeKey(it.key);
-			if (nk) latestActivePosByKey[ax].set(nk, aPos);
-			const sub = ax !== 'P' && subjectOfKey(nk);
-			if (sub) latestBySubject[ax].set(sub, { aPos, turnIdx: r.turnIdx, rec: r, key: it.key, rawLine: formatAxisItem(it) });
-		}
-		addRes(p.resolved, r.turnIdx, r.origin, p.s || '');
-	}
-	for (const ep of activeEps) if (!ep.muted) addRes(ep.packet?.resolved, ep.endTurnIdx, ep.origin, ep.packet?.s || '');
-	const findResolver = (origin, turnIdx, it) => {
-		const nk = normalizeKey(it?.key), nt = normalizeKey(it?.text), full = `${it?.key || ''} ${it?.text || ''}`.trim();
-		return resolved.find(r => ((r.origin === 'live' && origin === 'inherited') || (r.origin === origin && r.turnIdx >= turnIdx)) && (
-			r.norm === nk || (r.norm.length >= 4 && nt.includes(r.norm)) || (nk.length >= 4 && r.norm.includes(nk))
-			|| textOverlapRatio(r.text, it?.text) >= 0.45 || (r.norm.length >= 4 && textOverlapRatio(r.text, full, 'g:') >= 0.5)
-		)) || null;
-	};
-	const openHooks = [], seen = new Set();
-	for (let aPos = active.length - 1; aPos >= 0 && openHooks.length < 8; aPos -= 1) {
-		const r = active[aPos], p = r.packet;
-		if (r.muted || !hasValidPacket(p)) continue;
-		for (const it of (p.axes?.P || [])) {
-			const nk = normalizeKey(it.key), dk = nk || normalizeKey(it.text);
-			if (!dk || seen.has(dk) || (nk && latestActivePosByKey.P.get(nk) > aPos)) continue;
-			if (findResolver(r.origin, r.turnIdx, it) || isStaleTransientPending(r, it, latestTurnIdx, latestSt, activeLoc)) continue;
-			seen.add(dk);
-			openHooks.push({ key: trim(it.key) || trim(it.text).slice(0, 24), text: trim(it.text), turnIdx: r.turnIdx, origin: r.origin, rec: r });
-			if (openHooks.length >= 8) break;
-		}
-	}
-	return { activePosById, latestTurnIdx, latestActivePosByKey, latestBySubject, resolvedEntries: resolved, findResolver, openHooks };
-};
-const trimChatForInFlightReroll = (chat, messages) => {
-	const chatMsgs = chatMsgsOf(chat);
-	if (chatMsgs.length < 2 || !isArr(messages) || extractMessageRole(chatMsgs[chatMsgs.length - 1]) === 'user') return chat;
-	for (let i = messages.length - 1; i >= 0; i -= 1) {
-		const m = messages[i], r = lc(m?.role);
-		if (r === 'system' || (r === 'user' && isSyntheticUserMeta(m?.content))) continue;
-		if ((r === 'assistant' || r === 'model') && !hasChatProvenance(m)) continue;
-		const memo = r === 'user' ? msgMemo(m) : '';
-		if (!memo) return chat;
-		for (let k = chatMsgs.length - 2; k >= 0; k -= 1) {
-			if (extractMessageRole(chatMsgs[k]) === 'user' && trim(chatMsgs[k]?.chatId) === memo) {
-				return { ...chat, message: chatMsgs.slice(0, k + 1) };
-			}
-		}
-		return chat;
-	}
-	return chat;
-};
-const packetSpecLines = (inline = false) => [
-	'S: 1-2 sentence concise summary of this turn (state explicit Actor -> Action -> Target with proper nouns; never drop who did what to whom)',
-	`LOC: current location | TIME: in-story time or change as written${inline ? ' (e.g. 밤, 14:30, 다음날 아침, 2026-03-15, 유지)' : ''} | CAST: characters present`,
-	`E: character_name | state, relationship, or inventory change (use Subject.Aspect key when updating a specific trait/item${inline ? '; 0-3 lines' : ''})`,
-	`W: place_or_element | world or scene fact${inline ? ' (0-2 lines)' : ''}`,
-	`N: topic | completed event, reveal, or secret in past tense with explicit Actor -> Action -> Target (who did what to whom; anchor relative times to story date; put open promises in P${inline ? '; 0-2 lines' : ''})`,
-	`P: goal_or_hook | durable unresolved promise, deadline, or quest ONLY (${inline ? '0-2 lines; ' : ''}omit 1-turn waiting/reply/movement beats; state date/time if time-bound)`,
-	'RESOLVED: comma-separated prior P hooks/tasks completed in this turn (omit if none)'
-];
-const fmtOpenHooks = (hooks, hdr) => hooks?.length ? `${hdr}\n${hooks.slice(0, 8).map(h => `- ${h.key}: ${h.text.slice(0, 80)}`).join('\n')}` : '';
-const buildInlinePacketGuide = (cfg, openHooks = []) => [
-	'[ARAYA_PACKET_GUIDE]',
-	`At the very end of your response, append a hidden memory packet in this exact flat format (${langInstruction(cfg.packetLang)}):`,
-	'<!-- ARAYA_PKT',
-	...packetSpecLines(true),
-	...(openHooks?.length ? [`Open P keys (copy into RESOLVED if completed/cancelled): ${openHooks.slice(0, 8).map(h => h.key).join(', ')}`] : []),
-	'-->',
-	'[/ARAYA_PACKET_GUIDE]'
-].join('\n');
-const buildLlmPacketMessages = (turn, prevAnchor, cfg, openHooks = []) => {
-	const sys = [
-		'You are a precise narrative memory archivist.',
-		`Extract ONLY facts directly grounded in the provided turn. ${langInstruction(cfg.packetLang)}`,
-		'Output ONLY the flat packet lines below (no preamble, no markdown code fence):',
-		...packetSpecLines(false),
-		'Omit empty axes except S and LOC.'
-	].join('\n');
-	const parts = [
-		prevAnchor ? `[PREVIOUS SCENE ANCHOR]\n${prevAnchor}` : '',
-		fmtOpenHooks(openHooks, '[OPEN P HOOKS — copy matching key into RESOLVED if completed/cancelled/expired in this turn]'),
-		`[USER INPUT]\n${turn.cleanU || '(none)'}`,
-		`[ASSISTANT RESPONSE]\n${turn.cleanA || '(none)'}`
-	].filter(Boolean);
-	return [{ role: 'system', content: sys }, { role: 'user', content: parts.join('\n\n') }];
-};
-const buildEmbeddingInput = record => {
-	const p = record.packet || emptyPacket('none'), lines = [], tDisp = record.computedTime?.display || p.time || '';
-	if (p.s) lines.push(`S: ${p.s}`);
-	if (p.loc || tDisp || p.cast?.length) lines.push(sceneMetaLine(p, tDisp));
-	pushAxisLines(lines, p);
-	const rawSnippet = `${record.cleanU ? 'U: ' + record.cleanU : ''}\n${record.cleanA ? 'A: ' + record.cleanA : ''}`.trim().slice(0, 1800);
-	return (lines.length ? lines.join('\n') + '\n---\n' : '') + rawSnippet;
-};
-const computeEpisodeTimeRange = turnRecs => {
-	const times = (turnRecs || []).map(r => trim(r?.computedTime?.display || r?.packet?.time)).filter(t => t && t !== '불명');
-	if (!times.length) return '';
-	const first = times[0], last = times[times.length - 1];
-	return first === last ? first : `${first} ~ ${last}`;
-};
-const buildEpisodeResumMessages = (turnRecs, prevEpisodes = [], cfg = DEFAULT_CFG, openHooks = []) => {
-	const sys = [
-		'You are a macro narrative archivist consolidating a multi-turn episode into ONE concise episode memory.',
-		`Merge routine actions into overarching plot arcs. ${langInstruction(cfg.packetLang)}`,
-		'Output ONLY the flat packet lines below (no preamble, no markdown code fence):',
-		'S: 3-5 sentences summarizing major plot events & outcomes in past tense using explicit proper nouns (NO pronouns) and explicit Actor -> Action -> Target direction (always state WHO did WHAT to WHOM; never compress conflicts, exclusions, or accusations into ambiguous nominalizations that omit the perpetrator or target)',
-		'LOC: key locations visited | CAST: key characters involved',
-		'E: character_name | consolidated state, relationship, or inventory change across this episode',
-		'W: place_or_element | established or updated world fact',
-		'N: topic | key plot reveal, oath, or turning point with explicit Actor -> Action -> Target (who did what to whom)',
-		'P: goal_or_hook | ONLY hooks still unresolved at the END of this episode (omit fulfilled/expired ones)',
-		'RESOLVED: comma-separated list of prior hooks/quests completed in this episode (omit if none)'
-	].join('\n');
-	const parts = [];
-	const prev = (prevEpisodes || []).slice(-2);
-	if (prev.length) {
-		parts.push('[PREVIOUS ARCS (reference only — do NOT repeat already covered background unless status changed)]\n' +
-			prev.map(e => `- [EP${e.seq}${e.timeRange ? ` · ${e.timeRange}` : ''}] ${e.packet?.s || ''}`).join('\n'));
-	}
-	const oh = fmtOpenHooks(openHooks, '[OPEN P HOOKS BEFORE THIS EPISODE — record any fulfilled/expired ones in RESOLVED]');
-	if (oh) parts.push(oh);
-	const tr = computeEpisodeTimeRange(turnRecs);
-	const t0 = turnRecs[0]?.turnIdx ?? 0, t1 = turnRecs[turnRecs.length - 1]?.turnIdx ?? t0;
-	parts.push(`[TURN SPAN: T${t0 + 1}~T${t1 + 1}${tr ? ` · ${tr}` : ''}]`);
-	const useRaw = cfg.resumInputMode === 'raw';
-	const logLines = turnRecs.map(rec => {
-		const p = rec.packet, td = rec.computedTime?.display || p?.time || '-';
-		const hdr = `[T${rec.turnIdx + 1} · ${td}${p?.loc ? ` · ${p.loc}` : ''}]`;
-		if (!useRaw && hasValidPacket(p)) {
-			const ax = AXES.flatMap(a => (p.axes?.[a] || []).map(it => `${a}:${it.key}=${it.text}`));
-			return `${hdr} S:${p.s || '-'}${ax.length ? ' | ' + ax.join(' ; ') : ''}`;
-		}
-		const snip = `${rec.cleanU ? 'U:' + rec.cleanU.slice(0, 180) : ''} / ${rec.cleanA ? 'A:' + rec.cleanA.slice(0, 270) : ''}`.trim();
-		return `${hdr} ${snip}`;
-	});
-	parts.push(`[EPISODE LOG]\n${logLines.join('\n')}`);
-	return [{ role: 'system', content: sys }, { role: 'user', content: parts.join('\n\n') }];
-};
-const buildEpisodeEmbeddingInput = ep => {
-	const p = ep?.packet || emptyPacket('llm'), lines = [];
-	if (ep?.timeRange || p.loc || p.cast?.length) lines.push(sceneMetaLine(p, ep?.timeRange));
-	if (p.s) lines.push(`S: ${p.s}`);
-	pushAxisLines(lines, p);
-	if (p.resolved?.length) lines.push(`RESOLVED: ${p.resolved.join(', ')}`);
-	return lines.join('\n').slice(0, 2400);
-};
-const escHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-function createPluginRuntime(injectedApi = null, injectedDoc = null) {
-const getApi = () => injectedApi || STARTUP_API || globalScope.Risuai || globalScope.risuai || globalScope.RisuAI || null;
-const getDoc = () => injectedDoc || (typeof document !== 'undefined' ? document : null);
-const charCache = new Map();
-const chatOwner = new Map();
-const moduleRegexCache = new Map();
-const cbsCache = new Lru(2000);
-const queryEmbCache = new Lru(64);
-const vectorMemo = new Lru(4096);
-const cutWritten = new Map();
-const syncBackoff = new Map();
-const autoSyncInFlight = new Set();
-const pendingCatchup = new Map();
-let localStoragePromise = null;
-let cutMode = null; // 'var' | 'literal'
-const cutByChat = new Map();
-let lastChatKey = '', lastChatIdx = '', lastIdxProbe = 0, probeInFlight = false;
-let modelReqActiveUntil = 0;
-const state = {
-	started: false,
-	unloaded: false,
-	cfg: { ...DEFAULT_CFG },
-	chatOverrides: new Map(),
-	chatsCache: new Map(),
-	inFlightSelfLlm: false,
-	llmQueue: Promise.resolve(),
-	activeJob: null,
-	stats: { handledModelRequests: 0, ignoredRequests: {}, lastRecall: null },
-	syncStatus: {},
-	ui: {
-		open: false, activeTab: 'viewer', scope: 'global',
-		filterMode: 'active', searchQuery: '', expandedId: '', pendingFileMode: 'migrate',
-		srDraft: null, srPreview: null, srScan: null, srStatus: '',
-		favOnly: false, limit: 80, secs: {}, armed: null, undo: null
-	},
-	handles: { beforeReq: null, afterReq: null, display: null, process: null, chatOutput: null }
-};
-const storage = () => getApi()?.pluginStorage || null;
-const localVecStorage = async () => {
-	const api = getApi();
-	if (!api) return null;
-	if (isFn(api.getLocalPluginStorage)) {
-		localStoragePromise ||= api.getLocalPluginStorage().catch(() => null);
-		const ls = await localStoragePromise;
-		if (ls) return ls;
-	}
-	return storage();
-};
-const chatCfgKey = k => `${STORAGE_PREFIX}c:${k}:cfg`;
-const manifestKey = k => `${STORAGE_PREFIX}c:${k}:manifest`;
-const chunkKey = (k, cid) => `${STORAGE_PREFIX}c:${k}:chunk:${cid}`;
-const vecKey = (k, cid) => `${STORAGE_PREFIX}c:${k}:vec:${cid}`;
-const episodesKey = k => `${STORAGE_PREFIX}c:${k}:episodes`;
-const epVecKey = k => `${STORAGE_PREFIX}c:${k}:epvec`;
-const normalizeCfg = raw => {
-	const out = { ...DEFAULT_CFG, ...(raw || {}) };
-	if (out.packetMode === 'inline_fallback') { out.packetMode = 'inline'; out.autoSyncEnabled = true; }
-	if (raw?.autoFallbackLlm === true && raw?.autoSyncEnabled === undefined) out.autoSyncEnabled = true;
-	delete out.autoFallbackLlm;
-	if (out.sourceRules && typeof out.sourceRules === 'object') {
-		try { out.sourceRules = normalizeSourceRules(out.sourceRules); } catch (_) { out.sourceRules = null; }
-	} else out.sourceRules = null;
-	return out;
-};
-const cleanPatch = patch => {
-	const p = { ...(patch || {}) };
-	if (p.filterTags !== undefined && p.sourceRules === undefined) p.sourceRules = null;
-	return p;
-};
-const loadCfg = async () => {
-	const st = storage();
-	if (!st) return state.cfg;
-	try {
-		const saved = await st.getItem(CFG_KEY);
-		if (saved && typeof saved === 'object') state.cfg = normalizeCfg(saved);
-	} catch (_) {}
-	return state.cfg;
-};
-const saveCfg = async patch => {
-	state.cfg = normalizeCfg({ ...state.cfg, ...cleanPatch(patch) });
-	queryEmbCache.clear();
-	await storage()?.setItem(CFG_KEY, state.cfg);
-	return state.cfg;
-};
-const loadChatOverride = async chatKey => {
-	if (state.chatOverrides.has(chatKey)) return state.chatOverrides.get(chatKey);
-	const st = storage();
-	let ov = {};
-	if (st) {
-		try {
-			const saved = await st.getItem(chatCfgKey(chatKey));
-			if (saved && typeof saved === 'object') ov = saved;
-		} catch (_) {}
-	}
-	state.chatOverrides.set(chatKey, ov);
-	return ov;
-};
-const getEffectiveCfg = async chatKey => chatKey ? normalizeCfg({ ...state.cfg, ...(await loadChatOverride(chatKey)) }) : { ...state.cfg };
-const saveChatCfg = async (chatKey, patch) => {
-	const ov = { ...(await loadChatOverride(chatKey)), ...cleanPatch(patch) };
-	state.chatOverrides.set(chatKey, ov);
-	queryEmbCache.clear();
-	await storage()?.setItem(chatCfgKey(chatKey), ov);
-	return getEffectiveCfg(chatKey);
-};
-const clearChatCfg = async chatKey => {
-	state.chatOverrides.set(chatKey, {});
-	queryEmbCache.clear();
-	await storage()?.removeItem(chatCfgKey(chatKey));
-};
-const liteChar = char => !char ? null : ({
-	chaId: char.chaId, name: char.name,
-	customscript: char.customscript, customScripts: char.customScripts, modules: char.modules
-});
-const rememberChar = (char, chatId = '') => {
-	const lite = liteChar(char);
-	if (lite?.chaId) {
-		charCache.set(String(lite.chaId), { char: lite, at: Date.now() });
-		if (chatId) chatOwner.set(String(chatId), String(lite.chaId));
-	}
-	return lite;
-};
-const charForChat = async (ci, chatObj, fresh = false) => {
-	const api = getApi(), chatId = String(chatObj?.id || ''), ownerId = chatId ? chatOwner.get(chatId) : '';
-	const cached = ownerId ? charCache.get(ownerId) : null;
-	if (!fresh && cached && Date.now() - cached.at < CHAR_TTL_MS) return cached.char;
-	let rawChar = isFn(api?.getCharacterFromIndex) ? await api.getCharacterFromIndex(ci).catch(() => null) : null;
-	if (!rawChar && isFn(api?.getCharacter)) rawChar = await api.getCharacter().catch(() => null);
-	return rawChar ? rememberChar(rawChar, chatId) : null;
-};
-const makeChatKey = (charObj, chatObj, ci = 0, chi = 0) => {
-	const rawKey = (charObj?.chaId && chatObj?.id)
-		? `${charObj.chaId}_${chatObj.id}`
-		: (chatObj?.id || `${charObj?.chaId || charObj?.name || 'char'}_${ci}_${chi}`);
-	return fnv1a64(rawKey).slice(0, 12);
-};
-const resolveCurrentChatScope = async (fresh = false) => {
-	const api = getApi();
-	if (!api) return { chatKey: 'default', label: 'Default Chat', chat: null, char: null };
-	let ci = 0, chi = 0;
-	try {
-		const [a, b] = await Promise.all([
-			isFn(api.getCurrentCharacterIndex) ? api.getCurrentCharacterIndex() : 0,
-			isFn(api.getCurrentChatIndex) ? api.getCurrentChatIndex() : 0
-		]);
-		ci = Number(a) || 0; chi = Number(b) || 0;
-	} catch (_) {}
-	let chatObj = isFn(api.getChatFromIndex) ? await api.getChatFromIndex(ci, chi).catch(() => null) : null;
-	const charObj = await charForChat(ci, chatObj, fresh);
-	if (!chatObj && isFn(api.getCharacter)) {
-		const fullChar = await api.getCharacter().catch(() => null);
-		if (fullChar && isArr(fullChar.chats)) chatObj = fullChar.chats[chi] || fullChar.chats[0] || null;
-	}
-	lastChatKey = makeChatKey(charObj, chatObj, ci, chi); lastChatIdx = `${ci}:${chi}`;
-	return { chatKey: lastChatKey, label: `${charObj?.name || 'Character'} #${chi + 1}`, chat: chatObj, char: charObj, charIdx: ci, chatIdx: chi };
-};
-const loadScopeCtx = async (fresh = true, sync = true, preScope = null) => {
-	const scope = preScope || await resolveCurrentChatScope(fresh);
-	const cfg = await getEffectiveCfg(scope.chatKey);
-	const store = await loadChatStore(scope.chatKey);
-	if (sync) await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
-	return { scope, cfg, store };
-};
-const parseCBS = async (chatKey, text, opts = {}, fallbackCtx = {}) => {
-	const src = String(text ?? '');
-	if (!src || !src.includes('{{')) return src;
-	const runVar = opts.runVar === true;
-	const ck = runVar ? '' : `${chatKey}\u0000${opts.messageIndex ?? -1}\u0000${opts.role || ''}\u0000${fnv1a64(src)}`;
-	if (ck) { const hit = cbsCache.get(ck); if (hit !== undefined) return hit; }
-	const api = getApi();
-	let res = '';
-	if (isFn(api?.parseRisuChat)) {
-		try {
-			const out = await api.parseRisuChat(src, opts);
-			res = isStr(out) ? out : String(out ?? '');
-		} catch (_) { res = evalLightCbs(src, fallbackCtx); }
-	} else res = evalLightCbs(src, fallbackCtx);
-	if (ck) cbsCache.set(ck, res);
-	return res;
-};
-const loadModuleRegex = async (chatKey, charObj, chatObj, force = false) => {
-	if (!force && moduleRegexCache.has(chatKey)) return moduleRegexCache.get(chatKey);
-	const out = [], api = getApi();
-	try {
-		if (isFn(api?.getDatabase)) {
-			const db = await api.getDatabase(['modules', 'enabledModules']);
-			if (db?.modules) {
-				const enabled = new Set([...asArr(db.enabledModules), ...asArr(chatObj?.modules), ...asArr(charObj?.modules)]);
-				for (const m of db.modules) if (m && enabled.has(m.id)) out.push(...editProcessOnly(m.regex || m.customScripts));
-			}
-		}
-	} catch (_) {}
-	moduleRegexCache.set(chatKey, out);
-	return out;
-};
-const collectRegexEntries = async (scope, store, cfg, forceModRefresh = false) => {
-	const chatUpload = isArr(store.manifest.chatRegex) && store.manifest.chatRegex.length > 0;
-	const charList = chatUpload
-		? editProcessOnly(store.manifest.chatRegex)
-		: (cfg.useCharRegex ? editProcessOnly(scope.char?.customscript || scope.char?.customScripts) : []);
-	const modList = cfg.useModuleRegex
-		? await loadModuleRegex(scope.chatKey, scope.char, scope.chat, forceModRefresh)
-		: [];
-	const off = new Set(store.manifest.regexOff || []);
-	const charSrc = chatUpload ? 'upload' : 'char';
-	const activeEntries = [
-		...charList.filter(e => !off.has(regexKey(charSrc, e))),
-		...modList.filter(e => !off.has(regexKey('module', e)))
-	];
-	return { charList, modList, chatUpload, charSrc, activeEntries };
-};
-const prepareMessagesWithCbsRegex = async (scope, store, cfg, rawItems) => {
-	const { activeEntries } = await collectRegexEntries(scope, store, cfg);
-	const fallbackCtx = { charName: scope.char?.name || 'Character', personaName: 'User' };
-	const cbsSync = s => evalLightCbs(s, fallbackCtx);
-	const preppedScripts = [];
-	for (const s of activeEntries) {
-		const inPat = (s.ableFlag && s.flag.includes('<cbs>') && s.in.includes('{{'))
-			? await parseCBS(scope.chatKey, s.in, {}, fallbackCtx) : s.in;
-		const groupDep = /\$(\d|&|<|`|\')/.test(s.out) && s.out.includes('{{');
-		const outPat = (!groupDep && s.out.includes('{{')) ? await parseCBS(scope.chatKey, s.out, {}, fallbackCtx) : s.out;
-		preppedScripts.push({ ...s, in: inPat, out: outPat, flag: s.flag.replace(/<cbs>/gi, '') });
-	}
-	const out = [];
-	for (const item of rawItems) {
-		let t = stripPacketComments(item.text);
-		if (t.includes('{{')) t = await parseCBS(scope.chatKey, t, { messageIndex: item.index, role: item.role }, fallbackCtx);
-		if (preppedScripts.length) t = runRegexScripts('editprocess', t, preppedScripts, cbsSync);
-		out.push({ ...item, clean: applySourceFilter(t, cfg) });
-	}
-	return out;
-};
-const emptyChatStore = chatKey => ({
-	chatKey,
-	manifest: {
-		schema: 'araya.manifest.v1', chatKey, updatedAt: Date.now(),
-		activeChain: [], inheritedIds: [], chunkIds: [], recordToChunk: {},
-		totalRecords: 0, dormantCount: 0, lastSceneHead: null, nextEpisodeSeq: 1,
-		chatRegex: [], regexOff: [], storyClock: null, storyClockSeed: null,
-		cutter: { cutIndex: -1, removedIds: [], omittedCount: 0 }, branchProbe: 'pending'
-	},
-	recordsById: new Map(), vectorsById: new Map(),
-	episodesById: new Map(), episodeVectorsById: new Map(),
-	dirtyChunks: new Set(), dirtyVecChunks: new Set(), manifestDirty: false,
-	episodesDirty: false, epVecDirty: false
-});
-const loadVecMap = async (st, vecSt, key, map) => {
-	let doc = vecSt ? await vecSt.getItem(key).catch(() => null) : null;
-	if (!doc && vecSt !== st) doc = await st.getItem(key).catch(() => null);
-	if (doc?.entries && typeof doc.entries === 'object') {
-		for (const [id, entry] of Object.entries(doc.entries)) if (entry) map.set(id, entry);
-	}
-};
-const loadChatStore = async chatKey => {
-	if (state.chatsCache.has(chatKey)) return state.chatsCache.get(chatKey);
-	const store = emptyChatStore(chatKey), st = storage(), vecSt = await localVecStorage();
-	if (st) {
-		try {
-			const manifest = await st.getItem(manifestKey(chatKey));
-			if (manifest && isArr(manifest.chunkIds)) {
-				store.manifest = { ...store.manifest, ...manifest, branchProbe: manifest.branchProbe || 'done' };
-				for (const cid of manifest.chunkIds) {
-					const ch = await st.getItem(chunkKey(chatKey, cid));
-					for (const rec of asArr(ch?.records)) if (rec?.id) store.recordsById.set(rec.id, rec);
-					await loadVecMap(st, vecSt, vecKey(chatKey, cid), store.vectorsById);
-				}
-			}
-			const epDoc = await st.getItem(episodesKey(chatKey)).catch(() => null);
-			for (const ep of asArr(epDoc?.episodes)) if (ep?.id) store.episodesById.set(ep.id, ep);
-			await loadVecMap(st, vecSt, epVecKey(chatKey), store.episodeVectorsById);
-		} catch (_) {}
-	}
-	state.chatsCache.set(chatKey, store);
-	return store;
-};
-// Branch/copy of a chat = same message prefix under a new chat id (new chatKey). Turn ids are content-chained,
-// so the source store already holds the shared prefix: adopt its records, vectors, episodes and per-chat settings.
-const inheritBranchMemory = async (store, turns) => {
-	const st = storage(), m = store.manifest, ids = turns.map(t => t.chainHash), cl = o => JSON.parse(JSON.stringify(o));
-	m.branchProbe = 'done'; store.manifestDirty = true;
-	const reg = st ? (await st.getItem(CHATS_KEY).catch(() => null)) || {} : {};
-	let best = null, bestLen = 0;
-	for (const key of Object.keys(reg)) {
-		if (key === store.chatKey) continue;
-		const known = (state.chatsCache.get(key)?.manifest || await st.getItem(manifestKey(key)).catch(() => null))?.recordToChunk;
-		if (!known) continue;
-		let n = 0;
-		while (n < ids.length && known[ids[n]] !== undefined) n += 1;
-		const at = reg[key]?.updatedAt || 0;
-		if (n > bestLen || (n === bestLen && best && at > best.at)) { best = { key, at }; bestLen = n; }
-	}
-	if (!best) return 0;
-	const src = await loadChatStore(best.key), sm = src.manifest;
-	const copy = id => {
-		const r = src.recordsById.get(id), v = src.vectorsById.get(id);
-		if (!r) return false;
-		store.recordsById.set(id, cl(r));
-		if (v) store.vectorsById.set(id, v);
-		markRecordDirty(store, id, Boolean(v));
-		return true;
-	};
-	m.inheritedIds = [...new Set([...m.inheritedIds, ...(sm.inheritedIds || []).filter(copy)])];
-	const prefix = new Set(ids.slice(0, bestLen).filter(copy));
-	for (const ep of src.episodesById.values()) {
-		if (ep.origin !== 'inherited' && !(ep.turnIds?.length && ep.turnIds.every(id => prefix.has(id)))) continue;
-		store.episodesById.set(ep.id, cl(ep)); store.episodesDirty = true;
-		const v = src.episodeVectorsById.get(ep.id);
-		if (v) { store.episodeVectorsById.set(ep.id, v); store.epVecDirty = true; }
-	}
-	Object.assign(m, {
-		nextEpisodeSeq: Math.max(m.nextEpisodeSeq || 1, sm.nextEpisodeSeq || 1),
-		storyClockSeed: m.storyClockSeed || sm.storyClockSeed || null,
-		chatRegex: m.chatRegex?.length ? m.chatRegex : cl(sm.chatRegex || []),
-		regexOff: m.regexOff?.length ? m.regexOff : [...(sm.regexOff || [])],
-		branchedFrom: { chatKey: best.key, turns: prefix.size, at: Date.now() }
-	});
-	const ov = await loadChatOverride(best.key);
-	if (Object.keys(ov).length && !Object.keys(await loadChatOverride(store.chatKey)).length) await saveChatCfg(store.chatKey, cl(ov));
-	return prefix.size;
-};
-const assignChunkForRecord = (store, recordId) => {
-	const m = store.manifest;
-	if (m.recordToChunk[recordId] !== undefined) return m.recordToChunk[recordId];
-	let targetCid = m.chunkIds.length ? m.chunkIds[m.chunkIds.length - 1] : 0;
-	const count = Object.values(m.recordToChunk).filter(cid => cid === targetCid).length;
-	if (!m.chunkIds.length) m.chunkIds.push(0);
-	else if (count >= CHUNK_SIZE) { targetCid = Math.max(...m.chunkIds) + 1; m.chunkIds.push(targetCid); }
-	m.recordToChunk[recordId] = targetCid;
-	return targetCid;
-};
-const markRecordDirty = (store, recordId, vectorDirty = false) => {
-	const cid = assignChunkForRecord(store, recordId);
-	store.dirtyChunks.add(cid);
-	if (vectorDirty) store.dirtyVecChunks.add(cid);
-	store.manifestDirty = true;
-};
-const saveChatStore = async (store, label = '') => {
-	const st = storage(), vecSt = await localVecStorage();
-	if (!st) return;
-	const m = store.manifest;
-	for (const cid of store.dirtyChunks) {
-		const recs = [];
-		for (const [id, rCid] of Object.entries(m.recordToChunk)) if (rCid === cid && store.recordsById.has(id)) recs.push(store.recordsById.get(id));
-		await st.setItem(chunkKey(store.chatKey, cid), { chunkId: cid, records: recs });
-	}
-	store.dirtyChunks.clear();
-	if (vecSt) {
-		for (const cid of store.dirtyVecChunks) {
-			const entries = {};
-			for (const [id, rCid] of Object.entries(m.recordToChunk)) if (rCid === cid && store.vectorsById.has(id)) entries[id] = store.vectorsById.get(id);
-			await vecSt.setItem(vecKey(store.chatKey, cid), { chunkId: cid, entries });
-		}
-	}
-	store.dirtyVecChunks.clear();
-	if (store.episodesDirty) {
-		await st.setItem(episodesKey(store.chatKey), { episodes: [...store.episodesById.values()] });
-		store.episodesDirty = false;
-	}
-	if (store.epVecDirty && vecSt) {
-		const entries = {};
-		for (const [id, v] of store.episodeVectorsById.entries()) if (store.episodesById.has(id)) entries[id] = v;
-		await vecSt.setItem(epVecKey(store.chatKey), { entries });
-		store.epVecDirty = false;
-	}
-	if (store.manifestDirty) {
-		m.updatedAt = Date.now();
-		m.totalRecords = store.recordsById.size;
-		await st.setItem(manifestKey(store.chatKey), m);
-		store.manifestDirty = false;
-		const registry = (await st.getItem(CHATS_KEY)) || {};
-		registry[store.chatKey] = {
-			label: label || registry[store.chatKey]?.label || store.chatKey,
-			updatedAt: m.updatedAt, activeCount: m.inheritedIds.length + m.activeChain.length, dormantCount: m.dormantCount
-		};
-		await st.setItem(CHATS_KEY, registry);
-	}
-};
-const dropRecord = (store, id, dropChains = false) => {
-	const m = store.manifest, cid = m.recordToChunk[id];
-	if (cid !== undefined) { store.dirtyChunks.add(cid); if (store.vectorsById.has(id)) store.dirtyVecChunks.add(cid); }
-	delete m.recordToChunk[id];
-	if (dropChains) {
-		m.inheritedIds = m.inheritedIds.filter(x => x !== id);
-		m.activeChain = m.activeChain.filter(x => x !== id);
-	}
-	store.recordsById.delete(id); store.vectorsById.delete(id);
-};
-const pruneDormantInStore = async (store, maxKeep = 0) => {
-	const m = store.manifest, activeSet = new Set([...m.inheritedIds, ...m.activeChain]);
-	const dormant = [...store.recordsById.values()].filter(r => !activeSet.has(r.id));
-	if (dormant.length <= maxKeep) return 0;
-	dormant.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-	const toDrop = dormant.slice(maxKeep);
-	for (const rec of toDrop) dropRecord(store, rec.id);
-	for (const [eid, ep] of [...store.episodesById.entries()]) {
-		if (ep.origin !== 'inherited' && !(ep.turnIds || []).every(id => activeSet.has(id))) {
-			store.episodesById.delete(eid);
-			if (store.episodeVectorsById.delete(eid)) store.epVecDirty = true;
-			store.episodesDirty = true;
-		}
-	}
-	m.dormantCount = maxKeep; store.manifestDirty = true;
-	await saveChatStore(store);
-	return toDrop.length;
-};
-const getActiveRecords = store => {
-	const out = [];
-	for (const id of [...store.manifest.inheritedIds, ...store.manifest.activeChain]) { const r = store.recordsById.get(id); if (r) out.push(r); }
-	return out;
-};
-const getActiveEpisodes = store => {
-	const activeSet = new Set(store.manifest.activeChain), out = [];
-	for (const ep of store.episodesById.values()) {
-		if (ep.origin === 'inherited' || (ep.turnIds?.length > 0 && ep.turnIds.every(id => activeSet.has(id)))) out.push(ep);
-	}
-	return out.sort(cmpEpisode);
-};
-const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeObj = null) => {
-	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey), msgs = chatMsgsOf(chat), m = store.manifest;
-	const scope = scopeObj || { chatKey: store.chatKey, chat, char: null };
-	const rawItems = msgs.map((x, idx) => ({ index: idx, role: extractMessageRole(x), text: extractMessageText(x) }));
-	const prepped = rawItems.length ? await prepareMessagesWithCbsRegex(scope, store, cfg, rawItems) : [];
-	const cleanByIdx = new Map(prepped.map(p => [p.index, p.clean]));
-	const liveTurns = chat ? extractLiveTurns(chat, cfg, (_t, idx) => cleanByIdx.get(idx) ?? _t) : [];
-	if (m.branchProbe === 'pending' && liveTurns.length) {
-		const first = !store.branchProbeP;
-		store.branchProbeP ||= inheritBranchMemory(store, liveTurns).catch(() => 0);
-		const n = await store.branchProbeP;
-		if (first && n) showToast(`ARAYA: 분기 원본의 기억 ${n}턴을 이어받았습니다.`);
-	}
-	const newChain = [], byTurnIdx = new Map(), now = Date.now();
-	for (const rec of store.recordsById.values()) {
-		if (rec.origin === 'inherited') continue;
-		if (!byTurnIdx.has(rec.turnIdx)) byTurnIdx.set(rec.turnIdx, []);
-		byTurnIdx.get(rec.turnIdx).push(rec);
-	}
-	const rebindClean = async rawTxt => (await prepareMessagesWithCbsRegex(scope, store, cfg, [{ index: -1, role: 'assistant', text: rawTxt }]))[0]?.clean ?? applySourceFilter(rawTxt, cfg);
-	for (const t of liveTurns) {
-		let rec = store.recordsById.get(t.chainHash);
-		if (!rec) {
-			let matched = null;
-			for (const c of (byTurnIdx.get(t.turnIdx) || [])) {
-				if ((c.rawU === t.rawU && c.rawA === t.rawA) || ((await rebindClean(c.rawU)) === t.cleanU && (await rebindClean(c.rawA)) === t.cleanA)) { matched = c; break; }
-			}
-			if (!matched) for (const c of store.recordsById.values()) if (c.origin !== 'inherited' && c.contentHash === t.contentHash && c.turnIdx === t.turnIdx) { matched = c; break; }
-			if (matched) {
-				rec = { ...matched, id: t.chainHash, msgChatIds: t.msgChatIds, rawU: t.rawU, rawA: t.rawA, cleanU: t.cleanU, cleanA: t.cleanA, contentHash: t.contentHash, favorite: Boolean(matched.favorite), updatedAt: now };
-				store.recordsById.set(rec.id, rec);
-				const ov = store.vectorsById.get(matched.id);
-				if (ov) store.vectorsById.set(rec.id, ov);
-				markRecordDirty(store, rec.id, Boolean(ov));
-			}
-		}
-		if (!rec) {
-			rec = { id: t.chainHash, turnIdx: t.turnIdx, msgChatIds: t.msgChatIds, origin: 'live', favorite: false, rawU: t.rawU, rawA: t.rawA, cleanU: t.cleanU, cleanA: t.cleanA, contentHash: t.contentHash, packet: t.inlinePacket, createdAt: now, updatedAt: now };
-			store.recordsById.set(rec.id, rec); markRecordDirty(store, rec.id, false);
-		} else {
-			let chg = false;
-			if (rec.cleanU !== t.cleanU || rec.cleanA !== t.cleanA) { rec.cleanU = t.cleanU; rec.cleanA = t.cleanA; chg = true; }
-			if (JSON.stringify(rec.msgChatIds || []) !== JSON.stringify(t.msgChatIds)) { rec.msgChatIds = t.msgChatIds; chg = true; }
-			if (hasValidPacket(t.inlinePacket) && (rec.packet?.source === 'none' || (rec.packet?.partial && !t.inlinePacket.partial))) { rec.packet = t.inlinePacket; chg = true; }
-			if (chg) { rec.updatedAt = now; markRecordDirty(store, rec.id, false); }
-		}
-		newChain.push(rec.id);
-	}
-	if (m.activeChain.length !== newChain.length || m.activeChain.some((id, i) => id !== newChain[i])) { m.activeChain = newChain; store.manifestDirty = true; }
-	const activeSet = new Set([...m.inheritedIds, ...newChain]);
-	const dormantCount = [...store.recordsById.keys()].filter(id => !activeSet.has(id)).length;
-	if (m.dormantCount !== dormantCount) { m.dormantCount = dormantCount; store.manifestDirty = true; }
-	const orderedActive = getActiveRecords(store);
-	m.storyClock = computeStoryTimeline(orderedActive, cfg.storyAnchorDate, m.storyClockSeed);
-	for (const ep of getActiveEpisodes(store)) {
-		if (ep.origin !== 'inherited' && isArr(ep.turnIds)) {
-			const nextTr = computeEpisodeTimeRange(ep.turnIds.map(id => store.recordsById.get(id)).filter(Boolean));
-			if (nextTr && nextTr !== ep.timeRange) { ep.timeRange = nextTr; store.episodesDirty = true; }
-		}
-	}
-	let head = null;
-	for (let i = orderedActive.length - 1; i >= 0; i -= 1) {
-		const r = orderedActive[i], p = r.packet;
-		if (!r.muted && hasValidPacket(p)) { head = { id: r.id, turnIdx: r.turnIdx, s: p.s, loc: p.loc, time: r.computedTime?.display || p.time, cast: p.cast }; break; }
-	}
-	m.lastSceneHead = head;
-	await saveChatStore(store, label);
-	if (dormantCount > MAX_DORMANT_RECORDS) await pruneDormantInStore(store, MAX_DORMANT_RECORDS);
-	return { store, preppedChatMsgs: prepped };
-};
-const cbsSelfTest = async () => {
-	const api = getApi();
-	if (!isFn(api?.parseRisuChat)) { cutMode = 'literal'; return cutMode; }
-	try {
-		const probe = await api.parseRisuChat(`{{getvar::__araya_probe_${Date.now().toString(36)}}}`);
-		const t = async expr => (await api.parseRisuChat(`{{#if ${expr}}}\nY\n{{/if}}`)).includes('Y');
-		const ok = trim(probe) === 'null' &&
-			await t('{{or::{{equal::null::null}}::{{greater_equal::1::5}}}}') &&
-			!(await t('{{or::{{equal::3::null}}::{{greater_equal::1::5}}}}')) &&
-			await t('{{or::{{equal::3::null}}::{{greater_equal::5::3}}}}');
-		cutMode = ok ? 'var' : 'literal';
-	} catch (_) { cutMode = 'literal'; }
-	return cutMode;
-};
-const syncCutVar = async (chatKey, cutIdx) => {
-	cutByChat.set(chatKey, cutIdx);
-	if (cutMode === null) await cbsSelfTest();
-	if (cutMode === 'var') {
-		const val = cutIdx < 0 ? -99999 : cutIdx;
-		if (cutWritten.get(chatKey) !== val) {
-			const api = getApi();
-			if (isFn(api?.parseRisuChat)) {
-				await api.parseRisuChat(`{{setvar::${CUT_VAR}::${val}}}`, { runVar: true }).catch(() => {});
-				cutWritten.set(chatKey, val);
-			}
-		}
-	}
-};
-const evaluateContextCut = async (store, chat, messages, cfg) => {
-	const msgs = chatMsgsOf(chat), prior = store.manifest.cutter || { cutIndex: -1, removedIds: [], omittedCount: 0 };
-	if (!cfg.contextCutterEnabled || !msgs.length || !isArr(messages) || !messages.length) {
-		await syncCutVar(store.chatKey, -1);
-		return { removedSet: new Set(), cutIndex: -1, omittedCount: 0 };
-	}
-	const maxTok = clampInt(cfg.contextCutterMaxTokens, 4000, 200000, 40000), trimPct = clampInt(cfg.contextCutterTrimPercent, 5, 80, 30);
-	const keepN = clampInt(cfg.contextCutterPreserveMessages, 2, 50, 6), onlyMem = cfg.contextCutterOnlyMemorized !== false;
-	const liveIds = new Set(msgs.map(msgIdOf)), order = [], costs = new Map(), blocked = new Set();
-	for (const m of messages) {
-		const memo = msgMemo(m), r = lc(m?.role);
-		if (!memo) continue;
-		if (!costs.has(memo)) order.push(memo);
-		costs.set(memo, (costs.get(memo) || 0) + estimateTokens(isStr(m.content) ? m.content : ''));
-		if (r === 'tool' || r === 'function' || m?.tool_calls || m?.function_call) blocked.add(memo);
-	}
-	const orderIds = order.length ? order : [...liveIds], latest = new Set(orderIds.slice(-keepN));
-	const removed = new Set((prior.removedIds || []).filter(id => !latest.has(id) && (liveIds.has(id) || order.includes(id))));
-	const memIds = new Set();
-	if (onlyMem) for (const r of getActiveRecords(store)) if (r.origin === 'live' && (hasValidPacket(r.packet) || r.cleanU || r.cleanA)) for (const id of (r.msgChatIds || [])) memIds.add(id);
-	let kept = 0;
-	for (const m of messages) { const memo = msgMemo(m); if (!memo || !removed.has(memo) || blocked.has(memo)) kept += estimateTokens(isStr(m?.content) ? m.content : ''); }
-	const target = Math.max(1000, Math.floor(maxTok * (1 - trimPct / 100)));
-	if (kept > maxTok && orderIds.length > keepN) {
-		const cands = []; let sim = kept;
-		for (const memo of orderIds) {
-			if (sim <= target) break;
-			if (removed.has(memo) || latest.has(memo) || blocked.has(memo) || (onlyMem && !memIds.has(memo))) continue;
-			cands.push(memo);
-			sim = Math.max(0, sim - (costs.get(memo) || estimateTokens(extractMessageText(msgs.find((x, i) => msgIdOf(x, i) === memo)))));
-		}
-		if (cands.length && (sim <= target || kept > maxTok * 1.1 || (kept - sim) >= Math.max(1, kept - target) * 0.5)) {
-			for (const memo of cands) removed.add(memo);
-			kept = sim;
-		}
-	}
-	let cutIndex = -1;
-	for (let i = 0; i < msgs.length; i += 1) { const id = msgIdOf(msgs[i], i); if (removed.has(id) && !blocked.has(id)) cutIndex = i + 1; else break; }
-	const nextRemoved = [...removed], nextCutter = { cutIndex, removedIds: nextRemoved, omittedCount: nextRemoved.length, estimatedAfter: kept };
-	if (JSON.stringify(prior) !== JSON.stringify(nextCutter)) { store.manifest.cutter = nextCutter; store.manifestDirty = true; await saveChatStore(store); }
-	await syncCutVar(store.chatKey, cutIndex);
-	return { removedSet: removed, blockedSet: blocked, cutIndex, omittedCount: nextRemoved.length };
-};
-const resolveLlmMode = cfg => cfg.llmMode === 'custom'
-	? (trim(cfg.llmCustomMode) || 'otherAx')
-	: (trim(cfg.llmMode) || 'otherAx');
-const drainStreamText = async stream => {
-	const reader = stream.getReader();
-	const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
-	let text = '';
-	while (true) {
-		const step = await reader.read();
-		if (step.done) break;
-		if (isStr(step.value)) text += step.value;
-		else if (step.value && decoder) text += decoder.decode(step.value, { stream: true });
-	}
-	if (decoder) text += decoder.decode();
-	return text;
-};
-const extractLlmText = async response => {
-	if (!response) return '';
-	if (isStr(response)) return stripReasoningBlocks(response);
-	if (isFn(response?.getReader)) return stripReasoningBlocks(await drainStreamText(response));
-	if (response.type === 'fail') throw new Error(String(response.result || response.error || 'host_llm_failed'));
-	const candidates = [
-		response.result, response.content, response.text, response.message?.content,
-		response.choices?.[0]?.message?.content,
-		response.candidates?.[0]?.content?.parts?.filter(p => p?.thought !== true).map(p => p?.text).filter(Boolean).join('\n')
-	];
-	for (const val of candidates) {
-		if (isStr(val) && val.trim()) return stripReasoningBlocks(val);
-		if (isFn(val?.getReader)) return stripReasoningBlocks(await drainStreamText(val));
-	}
-	return '';
-};
-const callHostLLM = (messages, options = {}) => {
-	const task = async () => {
-		const api = getApi();
-		if (!isFn(api?.runLLMModel)) throw new Error('runLLMModel API를 사용할 수 없습니다.');
-		const cfg = options.cfg || state.cfg;
-		const mode = options.mode || resolveLlmMode(cfg);
-		const staticModel = trim(options.staticModel ?? cfg.llmStaticModel);
-		const allowPlugins = options.allowPlugins !== undefined ? Boolean(options.allowPlugins) : Boolean(cfg.llmAllowPlugins);
-		const timeoutMs = clampInt(options.timeoutMs ?? cfg.llmTimeoutMs, 5000, 300000, 60000);
-		const payload = {
-			messages: messages.map(m => ({ role: String(m.role || 'user'), content: String(m.content || '') })),
-			mode, allowPlugins
-		};
-		if (staticModel) payload.staticModel = staticModel;
-		state.inFlightSelfLlm = true;
-		try {
-			const res = await withTimeout(Promise.resolve().then(() => api.runLLMModel(payload)), timeoutMs, 'LLM 호출');
-			const txt = await extractLlmText(res);
-			if (!txt) throw new Error('LLM이 빈 응답을 반환했습니다.');
-			return txt;
-		} finally { state.inFlightSelfLlm = false; }
-	};
-	const queued = state.llmQueue.catch(() => undefined).then(task);
-	state.llmQueue = queued.catch(() => undefined);
-	return queued;
-};
-const postEmbJson = async (url, key, body, timeoutMs) => {
-	const api = getApi();
-	const fetchFn = isFn(api?.nativeFetch) ? api.nativeFetch.bind(api) : (isFn(typeof fetch !== 'undefined' && fetch) ? fetch : null);
-	if (!fetchFn) throw new Error('Fetch API를 사용할 수 없습니다.');
-	const headers = { 'Content-Type': 'application/json' };
-	const k = trim(key);
-	if (k) headers.Authorization = `Bearer ${k}`;
-	const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-	const reqPromise = fetchFn(url, { method: 'POST', headers, body: JSON.stringify(body), ...(controller ? { signal: controller.signal } : {}) });
-	let res;
-	try { res = await withTimeout(reqPromise, timeoutMs, '임베딩 요청'); }
-	catch (err) { try { controller?.abort(); } catch (_) {} throw err; }
-	if (!res || res.ok === false) throw new Error(`Embedding HTTP ${res?.status || 'error'}`);
-	return isFn(res.json) ? res.json() : res;
-};
-const embedBatch = async (texts, inputType = 'document', cfg = state.cfg, timeoutOverrideMs = null) => {
-	if (!cfg?.embeddingEnabled) return [];
-	const cleanTexts = texts.map(t => trim(t).slice(0, 6000)).filter(Boolean);
-	if (!cleanTexts.length) return [];
-	const provider = cfg.embeddingProvider || 'openai';
-	const url = resolveEmbUrl(cfg), model = resolveEmbModel(cfg);
-	if (!url || !model) return [];
-	const dims = clampInt(cfg.embeddingDims, 0, 8192, 0);
-	const timeoutMs = clampInt(timeoutOverrideMs ?? cfg.embeddingTimeoutMs, 500, 60000, 3000);
-	const out = [];
-	if (provider === 'voyage-context') {
-		for (let i = 0; i < cleanTexts.length; i += 16) {
-			const slice = cleanTexts.slice(i, i + 16);
-			const body = { inputs: [slice], model, input_type: inputType };
-			if (dims > 0) body.output_dimension = dims;
-			const json = await postEmbJson(url, cfg.embeddingKey, body, timeoutMs);
-			const doc0 = isArr(json?.data) ? json.data[0] : null;
-			const inner = isArr(doc0?.data) ? [...doc0.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)) : (isArr(json?.data) ? json.data : []);
-			if (inner.length !== slice.length) throw new Error('Contextual embedding count mismatch');
-			for (const item of inner) out.push(item.embedding.map(Number));
-		}
-		return out;
-	}
-	const isVoyage = provider === 'voyage' || /voyageai\.com/i.test(url);
-	for (let i = 0; i < cleanTexts.length; i += 32) {
-		const slice = cleanTexts.slice(i, i + 32);
-		const body = { model, input: slice.length === 1 && !isVoyage ? slice[0] : slice };
-		if (isVoyage) { body.input_type = inputType; if (dims > 0) body.output_dimension = dims; }
-		else if (dims > 0) body.dimensions = dims;
-		const json = await postEmbJson(url, cfg.embeddingKey, body, timeoutMs);
-		if (isArr(json?.data)) {
-			for (const item of [...json.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))) out.push(item.embedding.map(Number));
-		} else {
-			const single = json?.embedding?.values || json?.embedding;
-			if (!isArr(single)) throw new Error('Invalid embedding payload');
-			out.push(single.map(Number));
-		}
-	}
-	return out;
-};
-const embedText = async (text, timeoutOverrideMs = null, cfg = state.cfg) => {
-	if (!cfg?.embeddingEnabled) return null;
-	const clean = trim(text).slice(0, 6000);
-	if (!clean) return null;
-	const ck = `${embeddingProfileKey(cfg)}\u0000${fnv1a64(clean)}`;
-	const cached = queryEmbCache.get(ck);
-	if (cached) return cached;
-	const vecs = await embedBatch([clean], 'query', cfg, timeoutOverrideMs);
-	if (!vecs.length || !vecs[0]?.length) return null;
-	queryEmbCache.set(ck, vecs[0]);
-	return vecs[0];
-};
-const embedQueryVecs = async (texts, timeoutOverrideMs = null, cfg = state.cfg) => {
-	const out = texts.map(() => null);
-	if (!cfg?.embeddingEnabled) return out;
-	const prof = embeddingProfileKey(cfg), missIdx = [], missTxt = [], missCk = [];
-	for (let i = 0; i < texts.length; i += 1) {
-		const clean = trim(texts[i]).slice(0, 6000);
-		if (!clean) continue;
-		const ck = `${prof}\u0000${fnv1a64(clean)}`;
-		const cached = queryEmbCache.get(ck);
-		if (cached) out[i] = cached;
-		else { missIdx.push(i); missTxt.push(clean); missCk.push(ck); }
-	}
-	if (!missTxt.length) return out;
-	const vecs = await embedBatch(missTxt, 'query', cfg, timeoutOverrideMs);
-	for (let k = 0; k < missIdx.length; k += 1) {
-		if (vecs[k]?.length) { queryEmbCache.set(missCk[k], vecs[k]); out[missIdx[k]] = vecs[k]; }
-	}
-	return out;
-};
-const embedAndStore = async (store, items, cfg, isEp = false, timeoutMs = 30000) => {
-	if (!cfg?.embeddingEnabled || !items.length) return 0;
-	const profile = embeddingProfileKey(cfg);
-	const vecMap = isEp ? store.episodeVectorsById : store.vectorsById;
-	const textFn = isEp ? buildEpisodeEmbeddingInput : buildEmbeddingInput;
-	// embedBatch drops blank texts, so pair texts with items first to keep vecs[i] aligned with valid[i].
-	const valid = items.map(it => ({ it, text: trim(textFn(it)) })).filter(x => x.text);
-	if (!valid.length) return 0;
-	try {
-		const vecs = await embedBatch(valid.map(x => x.text), 'document', cfg, timeoutMs);
-		if (!isArr(vecs) || vecs.length !== valid.length) return 0;
-		let stored = 0;
-		for (let i = 0; i < valid.length; i += 1) {
-			const q = quantizeVector(vecs[i]);
-			if (!q) continue;
-			vecMap.set(valid[i].it.id, { profileKey: profile, ...q });
-			if (isEp) store.epVecDirty = true; else markRecordDirty(store, valid[i].it.id, true);
-			stored += 1;
-		}
-		return stored;
-	} catch (_) { return 0; }
-};
-const embedAndStoreRecords = (s, r, c, ms) => embedAndStore(s, r, c, false, ms);
-const embedAndStoreEpisodes = (s, e, c, ms) => embedAndStore(s, e, c, true, ms);
-const resolveUserInputAndContext = (messages, chat, preppedChatMsgs, cfg) => {
-	const list = asArr(messages), chatMsgs = chatMsgsOf(chat);
-	const cleanList = isArr(preppedChatMsgs) && preppedChatMsgs.length === chatMsgs.length
-		? preppedChatMsgs.map((p, idx) => ({ role: extractMessageRole(chatMsgs[idx]), text: p.clean }))
-		: chatMsgs.map(m => ({ role: extractMessageRole(m), text: applySourceFilter(extractMessageText(m), cfg) }));
-	let prefillIdx = -1;
-	for (let i = list.length - 1; i >= 0; i -= 1) {
-		const r = lc(list[i]?.role);
-		if (r === 'assistant' || r === 'model') { if (!hasChatProvenance(list[i]) && isStr(list[i]?.content) && list[i].content.trim()) prefillIdx = i; break; }
-		if (r === 'user') break;
-	}
-	let provU = null, wrap = null, fbIdx = -1, fbSynIdx = -1;
-	for (let i = prefillIdx >= 0 ? prefillIdx - 1 : list.length - 1; i >= 0; i -= 1) {
-		const m = list[i], r = lc(m?.role), raw = isStr(m?.content) ? m.content : '';
-		if (!wrap && raw) { const w = extractWrappedCurrentInput(raw); if (w) wrap = { idx: i, text: applySourceFilter(w, cfg) }; }
-		if (r === 'user') {
-			if (!isSyntheticUserMeta(raw)) { if (fbIdx < 0) fbIdx = i; } else if (fbSynIdx < 0) fbSynIdx = i;
-			if (!provU && hasChatProvenance(m)) provU = { idx: i, text: applySourceFilter(raw, cfg) };
-		}
-	}
-	if (fbIdx < 0) fbIdx = fbSynIdx;
-	const anyProv = list.some(hasChatProvenance), lastU = [...cleanList].reverse().find(x => x.role === 'user')?.text || '';
-	let currentInput = lastU, sourceKind = 'chat_first';
-	if (wrap?.text && (!provU || wrap.idx >= provU.idx)) { currentInput = wrap.text; sourceKind = 'explicit_wrapper'; }
-	else if (provU?.text && provU.text !== lastU) { currentInput = provU.text; sourceKind = 'request_delta'; }
-	else if (!anyProv && fbIdx >= 0) {
-		const fbText = applySourceFilter(isStr(list[fbIdx]?.content) ? list[fbIdx].content : '', cfg);
-		if (fbText) { currentInput = fbText; sourceKind = fbText === lastU ? 'chat_first' : 'legacy_user'; }
-	}
-	const tail = cleanList.slice(-(clampInt(cfg.contextTurns, 1, 12, 4) * 2)).map(x => x.text).filter(Boolean);
-	if (currentInput && tail[tail.length - 1] !== currentInput) tail.push(currentInput);
-	return {
-		currentInput, contextQuery: tail.join('\n').slice(-4000),
-		targetUserMsgIdx: provU ? provU.idx : fbIdx, sourceKind,
-		isOoc: isOocMessage(currentInput) || list.some(m => isStr(m?.content) && /\[LIBRARIAN_OOC_MODE:ACTIVE\]/i.test(m.content))
-	};
-};
-const decodeCachedVector = (chatKey, recId, vEntry) => {
-	if (!vEntry || !vEntry.q8) return null;
-	const mk = `${chatKey}\u0000${recId}\u0000${vEntry.q8.slice(0, 16)}`;
-	let dv = vectorMemo.get(mk);
-	if (!dv) { dv = dequantizeVector(vEntry); if (dv) vectorMemo.set(mk, dv); }
-	return dv;
-};
-const filterCutMessages = (messages, cutInfo) => {
-	const cutRemoved = cutInfo?.removedSet, cutBlocked = cutInfo?.blockedSet;
-	if (!cutRemoved?.size) return messages;
-	return messages.filter(m => { const memo = msgMemo(m); return !(memo && cutRemoved.has(memo) && !cutBlocked?.has(memo)); });
-};
-const unembedded = (items, vecMap, prof) => items.filter(x => !x.muted && vecMap.get(x.id)?.profileKey !== prof);
-const rankMap = m => new Map([...m.entries()].sort((a, b) => b[1] - a[1]).map(([id], i) => [id, i + 1]));
-// Reciprocal-rank fusion scaled to 0..1 (rank 1 in both lists = 1) so time-decay/axis/favorite bonuses stay tie-breakers.
-const rrfScore = (semRank, lexRank = 0) => (1 / (60 + semRank) + (lexRank ? 1 / (60 + lexRank) : 0)) * 30.5;
-const blendLexScores = (focusMap, ctxMap, focusWeight = 2.4) => {
-	if (!focusMap?.size) return ctxMap;
-	let fMax = 0, cMax = 0;
-	for (const v of focusMap.values()) if (v > fMax) fMax = v;
-	for (const v of ctxMap.values()) if (v > cMax) cMax = v;
-	const fDen = Math.max(fMax, 3.0), cDen = Math.max(cMax, 1.0), out = new Map();
-	const keys = new Set([...focusMap.keys(), ...ctxMap.keys()]);
-	for (const id of keys) {
-		const sc = ((focusMap.get(id) || 0) / fDen) * focusWeight + ((ctxMap.get(id) || 0) / cDen);
-		if (sc > 0) out.set(id, sc);
-	}
-	return out;
-};
-const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQuery = null, cutInfo = null) => {
-	const cfg = cfgOverride || await getEffectiveCfg(store.chatKey), startedAt = Date.now(), active = getActiveRecords(store);
-	if (!active.length) return { block: '', openHooks: [], stats: { mode: 'empty', latencyMs: 0, totalChars: 0, budgetChars: cfg.totalBudgetChars, activeTurns: 0, axisCount: 0, rawCount: 0, scoresById: {} } };
-	const totalBudget = clampInt(cfg.totalBudgetChars, 800, 20000, 4500), maxPerAxis = clampInt(cfg.maxItemsPerAxis, 1, 12, 3);
-	const excludeRecent = clampInt(cfg.excludeRecentTurns, 0, 20, 4), maxExcerptChars = clampInt(cfg.maxExcerptChars, 240, 3000, 900);
-	const nonSys = messages.filter(m => m && m.role !== 'system'), vis = filterCutMessages(nonSys, cutInfo), visIds = new Set();
-	for (const m of vis) for (const k of ['memo', 'chatId', 'chat_id', 'messageId', 'message_id']) if (isStr(m?.[k]) && m[k].trim()) visIds.add(m[k].trim());
-	const cleanVis = m => stripPlaceholders(stripLegacyHayakuPackets(stripPacketComments(isStr(m?.content) ? m.content : extractMessageText(m))))
-		.replace(/<statusdata\b[^>]*>[\s\S]*?<\/statusdata>|<img\b[^>]*>/gi, '').trim();
-	const convVis = vis.filter(m => !(lc(m?.role) === 'user' && isSyntheticUserMeta(m?.content)));
-	const qSrc = convVis.length ? convVis : (vis.length ? vis : nonSys);
-	const queryText = resolvedQuery?.contextQuery || qSrc.slice(-(clampInt(cfg.contextTurns, 1, 12, 4) * 2 + 1)).map(cleanVis).filter(Boolean).join('\n').slice(-4000);
-	const focusText = trim(resolvedQuery ? (resolvedQuery.currentInput || '') : (qSrc.length ? cleanVis(qSrc[qSrc.length - 1]) : '')).slice(-800);
-	const useFocus = Boolean(focusText && focusText !== queryText);
-	const visWin = (convVis.length ? convVis : vis).map(cleanVis).filter(Boolean).join('\n');
-	const exclSet = new Set(excludeRecent > 0 ? store.manifest.activeChain.slice(-excludeRecent) : []);
-	const cand = active.filter(r => !r.muted && (r.origin === 'inherited' || !exclSet.has(r.id)));
-	const recallCand = cand.filter(r => {
-		if (r.origin !== 'live' || r.favorite) return true;
-		if (isArr(r.msgChatIds) && r.msgChatIds.some(id => visIds.has(id))) return false;
-		const pb = `${r.cleanU || ''}\n${r.cleanA || ''}`.trim();
-		return !(pb && textOverlapRatio(pb, visWin) >= 0.75) && !(r.cleanA && r.cleanA.length >= 40 && textOverlapRatio(r.cleanA, visWin) >= 0.78);
-	});
-	const activeEps = getActiveEpisodes(store).filter(e => !e.muted), curProf = embeddingProfileKey(cfg);
-	let queryVec = null, focusVec = null;
-	if (cfg.embeddingEnabled && curProf && queryText.trim()) {
-		// Runs inside beforeRequest (25s cap): bound each embedding call; runAutoCatchup does the full backfill.
-		const ms = Math.min(clampInt(cfg.embeddingTimeoutMs, 500, 60000, 3000), RECALL_EMB_TIMEOUT_MS);
-		const lazy = async (items, vm, cap, isEp) => { const miss = unembedded(items, vm, curProf).slice(0, cap); if (miss.length) { await embedAndStore(store, miss, cfg, isEp, ms); await saveChatStore(store); } };
-		await lazy(cand, store.vectorsById, 16, false);
-		await lazy(activeEps, store.episodeVectorsById, 8, true);
-		const qList = (useFocus && focusText.length >= 6) ? [queryText, focusText] : [queryText];
-		try { const vecs = await embedQueryVecs(qList, ms, cfg); queryVec = vecs[0] || null; focusVec = vecs[1] || null; } catch (_) { queryVec = null; focusVec = null; }
-	}
-	const scoreSim = (items, vm) => {
-		const out = new Map();
-		if ((!queryVec && !focusVec) || !curProf) return out;
-		for (const it of items) {
-			const ve = vm.get(it.id);
-			if (ve?.profileKey !== curProf) continue;
-			const dv = decodeCachedVector(store.chatKey, it.id, ve);
-			if (!dv) continue;
-			const cSim = (queryVec && dv.length === queryVec.length) ? cosineSimilarity(queryVec, dv) : 0;
-			const fSim = (focusVec && dv.length === focusVec.length) ? cosineSimilarity(focusVec, dv) : 0;
-			const s = Math.max(cSim, fSim > 0.25 ? fSim * 1.15 : fSim);
-			if (s > 0.15) out.set(it.id, s);
-		}
-		return out;
-	};
-	const turnSim = scoreSim(cand, store.vectorsById), epSim = scoreSim(activeEps, store.episodeVectorsById);
-	const hasEpSem = Boolean((queryVec || focusVec) && epSim.size > 0), hasTurnSem = Boolean((queryVec || focusVec) && turnSim.size > 0);
-	let headBlock = '', activeLoc = '';
-	const headBudget = Math.floor(totalBudget * (activeEps.length ? 0.16 : 0.20));
-	for (let i = active.length - 1; i >= 0; i -= 1) {
-		const r = active[i], p = r.packet;
-		if (!r.muted && hasValidPacket(p)) {
-			activeLoc = p.loc || '';
-			const td = r.computedTime?.display || p.time || '-', nt = r.origin === 'inherited' ? 'Past' : `T${r.turnIdx + 1}`;
-			const parts = [`NOW: ${nt}${td !== '-' ? ` · ${td}` : ''}${(p.loc || p.cast?.length) ? ` | LOC: ${p.loc || '-'} | CAST: ${(p.cast || []).join(', ') || '-'}` : ''}`];
-			if (p.s) parts.push(`LATEST: ${p.s}`);
-			headBlock = `[ACTIVE SCENE]\n${parts.join('\n')}`.slice(0, headBudget);
-			break;
-		}
-	}
-	const latestSt = store.manifest.storyClock?.st || null;
-	const { activePosById, latestTurnIdx, latestActivePosByKey, latestBySubject, findResolver, openHooks } = buildMemoryLifecycle(active, activeEps, latestSt, activeLoc);
-	const rulesBlock = totalBudget <= 1400
-		? '[MEMORY RULES]\nPast blocks are point-in-time snapshots (anchor relative times & elapsed gap to each stamp vs NOW; never inflate a few-days-old event into distant past). Prefer [ACTIVE SCENE] & recent chat; past promises outside [OPEN HOOKS] are done/expired.'
-		: '[MEMORY RULES]\n- [STORY ARCS], [AXIS SUMMARY], [PAST EPISODES] are past snapshots; relative times inside ("10분 후", "내일") anchor to each item\'s timestamp, NOT NOW. Honor each item\'s day/date stamp & elapsed gap vs [ACTIVE SCENE] NOW (e.g. 1일차 vs 4일차 = 3일 전) — NEVER exaggerate a few-days-old event into distant past ("지난 학기", "몇 달 전", "작년"), and never confuse an older backstory remark mentioned inside a turn with when the event itself occurred.\n- Treat [ACTIVE SCENE] & recent chat as current truth; past promises/states outside [OPEN HOOKS] are resolved, expired, or superseded.';
-	const rulesCost = rulesBlock.length + 2;
-	let arcBlock = '', arcCount = 0;
-	if (activeEps.length) {
-		const arcBudget = Math.floor(Math.max(0, totalBudget - rulesCost) * 0.24), epDocs = activeEps.map((ep, pos) => ({ id: ep.id, ep, pos, text: buildEpisodeEmbeddingInput(ep) }));
-		const epBm = blendLexScores(useFocus ? bm25ScoreDocs(epDocs, focusText) : null, bm25ScoreDocs(epDocs, queryText));
-		const epBmR = rankMap(epBm), epSemR = rankMap(epSim), totEp = Math.max(1, epDocs.length);
-		const scoredEps = epDocs.map(d => {
-			const b = epBm.get(d.id) || 0, s = epSim.get(d.id) || 0;
-			let sc = (hasEpSem && (s > 0 || b > 0)) ? rrfScore(s > 0 ? (epSemR.get(d.id) || 999) : 999, b > 0 ? (epBmR.get(d.id) || 999) : 0) : b;
-			return { ...d, score: sc + 0.08 / Math.sqrt(1 + Math.max(0, totEp - 1 - d.pos) / 10) + (d.ep.favorite ? 0.5 : 0) };
-		});
-		const maxRec = clampInt(cfg.resumMaxRecall, 1, 6, 2), picked = new Map();
-		for (const d of scoredEps) if (d.ep.favorite) picked.set(d.id, d.ep);
-		if (activeEps.length) picked.set(activeEps[activeEps.length - 1].id, activeEps[activeEps.length - 1]);
-		for (const d of [...scoredEps].sort((a, b) => b.score - a.score || b.pos - a.pos)) {
-			if (picked.size >= maxRec + [...picked.values()].filter(x => x.favorite).length) break;
-			if (!picked.has(d.id)) picked.set(d.id, d.ep);
-		}
-		const arcLines = [];
-		let arcUsed = 0;
-		for (const ep of [...picked.values()].sort(cmpEpisode)) {
-			const p = ep.packet || emptyPacket('llm'), epEndRec = asArr(ep.turnIds).map(id => store.recordsById.get(id)).filter(Boolean).pop() || null;
-			const epEndPos = epEndRec ? (activePosById.get(epEndRec.id) ?? -1) : -1;
-			const epAgo = epEndRec ? formatTimeAgo(epEndRec.computedTime?.st, latestSt, epEndRec.turnIdx, latestTurnIdx, ep.origin) : '';
-			const hdr = `[${ep.favorite ? '★ ' : ''}${ep.origin === 'inherited' ? 'Past-' : ''}EP${ep.seq} · T${ep.startTurnIdx + 1}~T${ep.endTurnIdx + 1}${ep.timeRange ? ` · ${ep.timeRange}` : ''}${epAgo ? ` · ${epAgo}` : ''}]`;
-			const epBody = [hdr, p.s || ''];
-			for (const ax of AXES) {
-				let added = 0;
-				for (const it of (p.axes?.[ax] || [])) {
-					if (added >= 2) break;
-					const nk = normalizeKey(it.key);
-					if (!ep.favorite && ax === 'P' && (findResolver(ep.origin, ep.endTurnIdx, it) || isStaleTransientPending(epEndRec || { origin: ep.origin, turnIdx: ep.endTurnIdx, packet: p }, it, latestTurnIdx, latestSt, activeLoc))) continue;
-					const chg = !ep.favorite && (ax === 'E' || ax === 'W') && nk && epEndPos >= 0 && (latestActivePosByKey[ax].get(nk) > epEndPos || latestBySubject[ax].get(subjectOfKey(nk))?.aPos > epEndPos);
-					const res = ax === 'N' ? findResolver(ep.origin, ep.endTurnIdx, it) : null;
-					epBody.push(`- ${ax}: ${formatAxisItem(it)}${chg ? ' (이후 변동)' : ''}${res ? ` (→ T${res.turnIdx + 1} 완료)` : ''}`);
-					added += 1;
-				}
-			}
-			if (p.resolved?.length) epBody.push(`- RESOLVED: ${p.resolved.join(', ')}`);
-			const chunk = epBody.filter(Boolean).join('\n');
-			if (arcUsed + chunk.length + 14 > arcBudget) {
-				const sc = `${hdr}\n${p.s || ''}`.slice(0, Math.max(0, arcBudget - arcUsed - 14));
-				if (sc.length > hdr.length + 8) { arcLines.push(sc); arcCount += 1; }
-				break;
-			}
-			arcLines.push(chunk); arcUsed += chunk.length + 2; arcCount += 1;
-		}
-		if (arcLines.length) arcBlock = `[STORY ARCS]\n${arcLines.join('\n\n')}`;
-	}
-	const totCand = Math.max(1, recallCand.length);
-	const timeDecay = (rec, pos) => {
-		const ord = 1 / Math.sqrt(1 + Math.max(0, totCand - 1 - pos) / 120), rSt = rec.computedTime?.st;
-		if (latestSt && rSt && latestSt.ax === rSt.ax) {
-			const gap = rSt.e < latestSt.s ? latestSt.s - rSt.e : (rSt.s > latestSt.e ? rSt.s - latestSt.e : 0);
-			const conf = rec.computedTime?.inherited ? 0.15 : timeConfidence(rSt);
-			return conf / Math.sqrt(1 + gap / DAY_MIN / 15) + (1 - conf) * ord;
-		}
-		return ord;
-	};
-	const axisDocs = [];
-	for (let pos = 0; pos < recallCand.length; pos += 1) {
-		const rec = recallCand[pos], p = rec.packet;
-		if (!hasValidPacket(p)) continue;
-		const aPos = activePosById.get(rec.id) ?? -1;
-		for (const axis of AXES) (p.axes?.[axis] || []).forEach((it, j) => {
-			const nk = normalizeKey(it.key);
-			if (!rec.favorite && ((nk && latestActivePosByKey[axis]?.get(nk) > aPos) || (axis === 'P' && (findResolver(rec.origin, rec.turnIdx, it) || isStaleTransientPending(rec, it, latestTurnIdx, latestSt, activeLoc))))) return;
-			const rawLine = formatAxisItem(it);
-			axisDocs.push({ id: `${rec.id}::${axis}::${j}`, recordId: rec.id, rec, aPos, turnIdx: rec.turnIdx, orderPos: pos, favorite: Boolean(rec.favorite), axis, key: it.key, normKey: nk, text: `${axis}: ${rawLine}`, rawLine });
-		});
-	}
-	const axisBm = blendLexScores(useFocus ? bm25ScoreDocs(axisDocs, focusText) : null, bm25ScoreDocs(axisDocs, queryText));
-	const bmR = rankMap(axisBm), semR = rankMap(turnSim), hitTurns = new Set();
-	const sel = { E: [], W: [], N: [], P: [] }, axisBudget = Math.floor(Math.max(0, totalBudget - rulesCost - headBlock.length - arcBlock.length) * (activeEps.length ? 0.45 : 0.48));
-	let axisUsed = 0;
-	const scoredAxis = axisDocs.map(d => {
-		const b = axisBm.get(d.id) || 0, s = turnSim.get(d.recordId) || 0;
-		let sc = (hasTurnSem && (s > 0 || b > 0)) ? rrfScore(s > 0 ? (semR.get(d.recordId) || 9999) : 9999, b > 0 ? (bmR.get(d.id) || 9999) : 0) : b;
-		if (sc > 0 || d.favorite) sc += 0.08 * timeDecay(d.rec, d.orderPos) + (d.axis === 'P' ? 0.12 : 0) + (d.favorite ? 0.25 : 0);
-		return { ...d, score: sc };
-	});
-	for (const axis of AXES) {
-		let pool = scoredAxis.filter(d => d.axis === axis && d.score > 0);
-		if (axis === 'E' || axis === 'W') {
-			const lm = new Map();
-			for (const it of pool) { const p = lm.get(it.normKey); if (!p || it.orderPos > p.orderPos) lm.set(it.normKey, it); }
-			pool = [...lm.values()];
-		}
-		for (const it of pool.sort((a, b) => b.score - a.score || b.orderPos - a.orderPos).slice(0, maxPerAxis)) {
-			let line = `- [${formatTurnStamp(it.rec, latestSt, latestTurnIdx)}] ${it.rawLine}`;
-			if (axis === 'E' || axis === 'W') {
-				const ls = latestBySubject[axis].get(subjectOfKey(it.normKey));
-				if (ls && ls.aPos > it.aPos && normalizeKey(ls.key) !== it.normKey) line += ` ↳ 이후 갱신(T${ls.turnIdx + 1}): ${ls.rawLine.slice(0, 64)}`;
-			} else if (axis === 'N') {
-				const res = findResolver(it.rec.origin, it.rec.turnIdx, { key: it.key, text: it.text });
-				if (res) line += ` (→ T${res.turnIdx + 1} 완료)`;
-				else if (it.rec.packet?.axes?.P?.some(pit => isStaleTransientPending(it.rec, pit, latestTurnIdx, latestSt, activeLoc) && textOverlapRatio(`${pit.key} ${pit.text}`, it.rawLine, 'g:') >= 0.4)) line += ' (시한 경과)';
-			}
-			if (axisUsed + line.length + 16 > axisBudget) break;
-			sel[axis].push(line); axisUsed += line.length + 1; hitTurns.add(it.recordId);
-		}
-	}
-	const axisLines = ['E', 'W', 'N'].flatMap(a => sel[a].length ? [`[${a}]`, ...sel[a]] : []);
-	const axisBlock = axisLines.length ? `[AXIS SUMMARY]\n${axisLines.join('\n')}` : '';
-	const openHooksBlock = sel.P.length ? `[OPEN HOOKS]\n${sel.P.join('\n')}` : '';
-	const rawDocs = recallCand.map((rec, pos) => ({ id: rec.id, rec, pos, text: `${rec.cleanU}\n${rec.cleanA}`.trim() })).filter(d => d.text.length);
-	const rawBm = blendLexScores(useFocus ? bm25ScoreDocs(rawDocs, focusText) : null, bm25ScoreDocs(rawDocs, queryText));
-	const rawBmR = rankMap(rawBm), scoresById = {}, pinnedRaw = [], scoredRaw = [];
-	for (const d of rawDocs) {
-		const sem = turnSim.get(d.id) || 0, lex = rawBm.get(d.id) || 0, lb = hitTurns.has(d.id) ? 0.12 : 0;
-		const base = (hasTurnSem && (sem > 0 || lex > 0)) ? rrfScore(sem > 0 ? (semR.get(d.id) || 9999) : 9999, lex > 0 ? (rawBmR.get(d.id) || 9999) : 0) + lb : (lex > 0 ? lex + lb * 2 : 0);
-		const sc = (base > 0 ? base + 0.08 * timeDecay(d.rec, d.pos) : 0) + (d.rec.favorite ? 1 : 0);
-		scoresById[d.id] = { score: Number(sc.toFixed(3)), selected: false, pinned: Boolean(d.rec.favorite) };
-		if (d.rec.favorite) pinnedRaw.push({ ...d, score: sc });
-		else if (sc > 0) scoredRaw.push({ ...d, score: sc });
-	}
-	scoredRaw.sort((a, b) => b.score - a.score || b.pos - a.pos);
-	const rem = totalBudget - rulesCost - headBlock.length - arcBlock.length - axisBlock.length - openHooksBlock.length - (openHooksBlock ? 2 : 0) - 48;
-	const rawExcerpts = [], axisRef = [...axisLines, ...sel.P].join('\n');
-	let rawUsed = 0;
-	for (const hit of [...pinnedRaw, ...scoredRaw]) {
-		if (rem - rawUsed < 240) break;
-		const body = `${hit.rec.cleanU ? 'U: ' + hit.rec.cleanU : ''}\n${hit.rec.cleanA ? 'A: ' + hit.rec.cleanA : ''}`.trim();
-		if (!hit.rec.favorite && axisRef && body.length < 300 && textOverlapRatio(body, axisRef) >= 0.8) continue;
-		const hp = hit.rec.packet || {}, hitPos = activePosById.get(hit.id) ?? -1, notes = [];
-		let firstRes = null, anyExpP = false;
-		for (const pit of (hp.axes?.P || [])) {
-			const res = findResolver(hit.rec.origin, hit.rec.turnIdx, pit);
-			if (res) firstRes ||= res; else if (isStaleTransientPending(hit.rec, pit, latestTurnIdx, latestSt, activeLoc)) anyExpP = true;
-		}
-		const statusTag = firstRes ? ` · 완료됨(T${firstRes.turnIdx + 1})` : (anyExpP ? ' · 시한 경과' : '');
-		if (firstRes?.summary) notes.push(`[이후 결과 · T${firstRes.turnIdx + 1}]: ${firstRes.summary.slice(0, 72)}`);
-		const seenUpd = new Set(), updates = [];
-		const chkSub = (ax, key) => {
-			const later = latestBySubject[ax].get(subjectOfKey(normalizeKey(key)));
-			if (!later || later.aPos <= hitPos || updates.length >= 2) return;
-			const uk = `${later.rec.id}:${later.rawLine}`;
-			if (!seenUpd.has(uk)) { seenUpd.add(uk); updates.push(`T${later.turnIdx + 1} ${later.rawLine.slice(0, 36)}`); }
-		};
-		for (const it of (hp.axes?.E || [])) chkSub('E', it.key);
-		for (const c of (hp.cast || [])) chkSub('E', c);
-		for (const it of (hp.axes?.W || [])) chkSub('W', it.key);
-		if (updates.length) notes.push(`[이후 변동]: ${updates.join(' / ')}`);
-		const noteStr = notes.join('\n'), hdr = `[${hit.rec.favorite ? '★ ' : ''}${formatTurnStamp(hit.rec, latestSt, latestTurnIdx)}${statusTag}]`;
-		const footer = noteStr && (rem - rawUsed - hdr.length - noteStr.length - 4 >= 140) ? `\n${noteStr}` : '';
-		const cap = Math.min(maxExcerptChars, rem - rawUsed - hdr.length - footer.length - 4);
-		if (cap < 100) continue;
-		const excerpt = body.length > cap ? `${body.slice(0, Math.max(80, cap - 3))}...` : body, fmt = `${hdr}\n${excerpt}${footer}`;
-		if (rawUsed + fmt.length > rem) continue;
-		rawExcerpts.push(fmt); rawUsed += fmt.length + 2; scoresById[hit.id].selected = true;
-	}
-	const rawBlock = rawExcerpts.length ? `[PAST EPISODES]\n${rawExcerpts.join('\n\n')}` : '';
-	const hasPast = Boolean(arcBlock || axisBlock || rawBlock || openHooksBlock);
-	const block = hasPast || headBlock ? `<ARAYA_MEMORY>\n${[hasPast ? rulesBlock : '', arcBlock, axisBlock, rawBlock, openHooksBlock, headBlock].filter(Boolean).join('\n\n')}\n</ARAYA_MEMORY>` : '';
-	return {
-		block, openHooks,
-		stats: {
-			mode: (turnSim.size > 0 || epSim.size > 0) ? 'semantic_hybrid' : 'bm25_lexical',
-			latencyMs: Date.now() - startedAt, totalChars: block.length, budgetChars: totalBudget,
-			activeTurns: active.length, episodeCount: arcCount, axisCount: AXES.reduce((s, a) => s + sel[a].length, 0),
-			rawCount: rawExcerpts.length, block, scoresById, inputSource: resolvedQuery?.sourceKind || 'fallback'
-		}
-	};
-};
-const cancelCurrentJob = () => { if (state.activeJob?.running) state.activeJob.cancelRequested = true; };
-const writeInlinePacketToCommittedChat = async (scope, store, rec, pkt) => {
-	const api = getApi();
-	if (state.unloaded || Date.now() < modelReqActiveUntil || !rec || !hasValidPacket(pkt) || !isFn(api?.getChatFromIndex) || !isFn(api?.setChatToIndex) || !Number.isInteger(scope?.charIdx) || !Number.isInteger(scope?.chatIdx)) return false;
-	try {
-		const freshChat = await api.getChatFromIndex(scope.charIdx, scope.chatIdx);
-		if (!freshChat || !isArr(freshChat.message) || (scope.chat?.id && freshChat.id !== scope.chat.id)) return false;
-		const idSet = new Set(asArr(rec.msgChatIds));
-		const targetMsg = [...freshChat.message].reverse().find((m, ri) => extractMessageRole(m) === 'assistant' && idSet.has(msgIdOf(m, freshChat.message.length - 1 - ri)));
-		if (!targetMsg) return false;
-		const liveStripped = stripPacketComments(extractMessageText(targetMsg)), recStripped = stripPacketComments(rec.rawA);
-		if (liveStripped !== recStripped && !(liveStripped && recStripped && recStripped.endsWith(liveStripped))) return false;
-		const updated = `${liveStripped}${liveStripped ? '\n' : ''}${formatInlinePacketComment(pkt)}`;
-		if (isStr(targetMsg.data)) targetMsg.data = updated; else targetMsg.content = updated;
-		await api.setChatToIndex(scope.charIdx, scope.chatIdx, freshChat);
-		if (liveStripped === recStripped) { rec.rawA = updated; markRecordDirty(store, rec.id, false); }
-		return true;
-	} catch (_) { return false; }
-};
-const analyzeTurnWithLlm = async (scope, store, rec, prevRec, cfg) => {
-	let anchor = '';
-	if (prevRec && hasValidPacket(prevRec.packet)) {
-		const p = prevRec.packet;
-		anchor = `${sceneMetaLine({ ...p, loc: p.loc || '-' }, prevRec.computedTime?.display || p.time || '-', '')}\nS: ${p.s || ''}`;
-	}
-	const prepped = await prepareMessagesWithCbsRegex(scope, store, cfg, [
-		{ index: -1, role: 'user', text: rec.rawU },
-		{ index: -1, role: 'assistant', text: rec.rawA }
-	]);
-	rec.cleanU = prepped[0].clean;
-	rec.cleanA = prepped[1].clean;
-	const curActive = getActiveRecords(store), rIdx = curActive.indexOf(rec);
-	const priorActive = rIdx > 0 ? curActive.slice(0, rIdx) : [];
-	const openHooks = priorActive.length ? buildMemoryLifecycle(priorActive, getActiveEpisodes(store), prevRec?.computedTime?.st || null, prevRec?.packet?.loc || '').openHooks : [];
-	const outText = await callHostLLM(buildLlmPacketMessages(rec, anchor, cfg, openHooks), { cfg });
-	const parsed = parseFlatPacket(outText, { source: 'llm', allowBare: true });
-	if (!hasValidPacket(parsed)) throw new Error('패킷 파싱 실패');
-	rec.packet = parsed; rec.updatedAt = Date.now();
-	markRecordDirty(store, rec.id, false);
-	if (cfg.packetMode === 'inline') await writeInlinePacketToCommittedChat(scope, store, rec, parsed);
-	store.manifest.storyClock = computeStoryTimeline(getActiveRecords(store), cfg.storyAnchorDate, store.manifest.storyClockSeed);
-	return rec;
-};
-const uncoveredResumTurns = (store, cfg) => {
-	const excl = clampInt(cfg.excludeRecentTurns, 0, 20, 4);
-	const covered = new Set(getActiveEpisodes(store).flatMap(e => asArr(e.turnIds)));
-	const live = getActiveRecords(store).filter(r => r.origin === 'live');
-	const eligible = excl > 0 ? live.slice(0, Math.max(0, live.length - excl)) : live;
-	return eligible.filter(r => !r.muted && !covered.has(r.id));
-};
-const findNextResumBatch = (store, cfg, allowIncompleteL0 = false) => {
-	const interval = clampInt(cfg.resumIntervalTurns, 4, 40, 16);
-	const uncovered = uncoveredResumTurns(store, cfg);
-	if (uncovered.length < interval) return null;
-	const batch = uncovered.slice(0, interval);
-	return (!allowIncompleteL0 && batch.some(r => !hasValidPacket(r.packet) || r.packet.partial)) ? null : batch;
-};
-const generateEpisodeForTurns = async (store, batch, prevEps, cfg, scopeLabel, existingEp = null) => {
-	const batchIds = new Set(batch.map(r => r.id)), allActive = getActiveRecords(store);
-	const firstIdx = allActive.findIndex(r => batchIds.has(r.id)), priorRecs = firstIdx > 0 ? allActive.slice(0, firstIdx) : [];
-	const lastPrior = priorRecs[priorRecs.length - 1];
-	const openHooks = priorRecs.length ? buildMemoryLifecycle(priorRecs, prevEps, lastPrior?.computedTime?.st || null, lastPrior?.packet?.loc || '').openHooks : [];
-	const parsed = parseFlatPacket(await callHostLLM(buildEpisodeResumMessages(batch, prevEps, cfg, openHooks), { cfg }), { source: 'llm', allowBare: true });
-	if (!hasValidPacket(parsed)) throw new Error('에피소드 패킷 파싱 실패');
-	const turnIds = batch.map(r => r.id), timeRange = computeEpisodeTimeRange(batch);
-	let ep = existingEp;
-	if (ep) {
-		ep.packet = parsed; ep.timeRange = timeRange; ep.updatedAt = Date.now();
-	} else {
-		const seq = Number(store.manifest.nextEpisodeSeq) || 1;
-		store.manifest.nextEpisodeSeq = seq + 1;
-		store.manifestDirty = true;
-		ep = {
-			id: `ep_${fnv1a64(turnIds.join(','))}`, seq, origin: 'live', turnIds,
-			startTurnIdx: batch[0].turnIdx, endTurnIdx: batch[batch.length - 1].turnIdx,
-			timeRange, favorite: false, packet: parsed, updatedAt: Date.now()
-		};
-		store.episodesById.set(ep.id, ep);
-	}
-	store.episodesDirty = true;
-	if (cfg.embeddingEnabled) await embedAndStoreEpisodes(store, [ep], cfg);
-	await saveChatStore(store, scopeLabel);
-	return ep;
-};
-const resumPending = (store, cfg) => Math.floor(uncoveredResumTurns(store, cfg).length / clampInt(cfg.resumIntervalTurns, 4, 40, 16));
-const missingVecCount = (store, active, eps, prof) => prof ? unembedded(active, store.vectorsById, prof).length + unembedded(eps, store.episodeVectorsById, prof).length : 0;
-const computeSyncStatusSnapshot = (store, cfg) => {
-	const active = getActiveRecords(store), activeEps = getActiveEpisodes(store);
-	const missingL0 = active.filter(r => r.origin === 'live' && isMissingRec(r)).length;
-	const pendingResum = cfg.resumEnabled ? resumPending(store, cfg) : 0;
-	const missingVec = missingVecCount(store, active, activeEps, embeddingProfileKey(cfg));
-	const bo = syncBackoff.get(store.chatKey);
-	const snap = { missingL0, pendingResum, missingVec, pausedUntil: bo?.pausedUntil || 0, lastError: bo?.lastError || '' };
-	state.syncStatus[store.chatKey] = snap;
-	return snap;
-};
-const runMaintenanceJob = async (kind, options = {}) => {
-	if (state.activeJob?.running) throw new Error('이미 실행 중인 작업이 있습니다.');
-	const { scope, cfg, store } = await loadScopeCtx(true, true), active = getActiveRecords(store), curProf = embeddingProfileKey(cfg);
-	if (kind === 'sync_all') syncBackoff.delete(scope.chatKey);
-	let targets = [], singleEp = null, resumBatches = 0;
-	if (kind === 'cold_start') targets = active.filter(r => r.origin === 'live' && !r.muted && r.packet?.source === 'none');
-	else if (kind === 'recover_missing' || kind === 'sync_all') targets = active.filter(r => r.origin === 'live' && isMissingRec(r));
-	else if (kind === 'reanalyze') {
-		targets = options.targetId ? [active.find(r => r.id === options.targetId) || store.recordsById.get(options.targetId)].filter(Boolean)
-			: (options.recentCount > 0 ? active.slice(-Number(options.recentCount)) : active.slice());
-	} else if (kind === 'backfill_embeddings') {
-		if (!curProf) throw new Error('임베딩이 꺼져 있거나 설정되지 않았습니다.');
-		targets = unembedded(active, store.vectorsById, curProf);
-	} else if (kind === 'resummarize') {
-		if (options.episodeId) singleEp = store.episodesById.get(options.episodeId) || null;
-		else resumBatches = resumPending(store, cfg);
-	}
-	const syncResum = cfg.resumEnabled ? resumPending(store, cfg) : 0;
-	const syncVec = cfg.embeddingEnabled ? missingVecCount(store, active, getActiveEpisodes(store), curProf) : 0;
-	const totalWork = kind === 'resummarize' ? (singleEp ? 1 : resumBatches) : (kind === 'sync_all' ? targets.length + syncResum + syncVec : targets.length);
-	const job = { kind, running: true, cancelRequested: false, done: 0, total: Math.max(targets.length, totalWork), failed: 0, currentTurnIdx: -1, lastError: '' };
-	state.activeJob = job;
-	const emit = () => { if (isFn(options.onProgress)) try { options.onProgress({ ...job }); } catch (_) {} uiJobTick(); };
-	emit();
-	const drainResum = async allowInc => {
-		while (!job.cancelRequested && !state.unloaded) {
-			const batch = findNextResumBatch(store, cfg, allowInc);
-			if (!batch) break;
-			job.currentTurnIdx = batch[0].turnIdx; emit();
-			try { await generateEpisodeForTurns(store, batch, getActiveEpisodes(store), cfg, scope.label); job.done += 1; }
-			catch (err) { job.failed += 1; job.lastError = errMsg(err); break; }
-			emit();
-		}
-	};
-	const backfill = async (items, step, fn) => {
-		for (let i = 0; i < items.length; i += step) {
-			if (job.cancelRequested || state.unloaded) break;
-			job.currentTurnIdx = items[i]?.turnIdx ?? items[i]?.startTurnIdx ?? -1; emit();
-			const n = await fn(items.slice(i, i + step));
-			if (kind === 'backfill_embeddings' || kind === 'sync_all') {
-				job.done += n; if (job.done > job.total) job.total = job.done;
-				if (kind === 'backfill_embeddings') job.failed += Math.min(step, items.length - i) - n;
-			}
-			await saveChatStore(store, scope.label); emit();
-		}
-	};
-	try {
-		if (kind === 'backfill_embeddings') await backfill(targets, 16, b => embedAndStoreRecords(store, b, cfg));
-		else if (kind === 'resummarize') {
-			if (singleEp) {
-				try {
-					const batch = (singleEp.turnIds || []).map(id => store.recordsById.get(id)).filter(Boolean);
-					if (!batch.length) throw new Error('대상 턴이 없습니다.');
-					await generateEpisodeForTurns(store, batch, getActiveEpisodes(store).filter(e => e.seq < singleEp.seq), cfg, scope.label, singleEp);
-					job.done = 1;
-				} catch (err) { job.failed = 1; job.lastError = errMsg(err); }
-			} else await drainResum(true);
-		} else {
-			for (const rec of targets) {
-				if (job.cancelRequested || state.unloaded) break;
-				job.currentTurnIdx = rec.turnIdx; emit();
-				try {
-					const cur = getActiveRecords(store), idx = cur.indexOf(rec);
-					await analyzeTurnWithLlm(scope, store, rec, idx > 0 ? cur[idx - 1] : null, cfg);
-					if (cfg.embeddingEnabled && kind !== 'sync_all') await embedAndStoreRecords(store, [rec], cfg);
-					await saveChatStore(store, scope.label); job.done += 1;
-				} catch (err) { job.failed += 1; job.lastError = errMsg(err); }
-				emit();
-			}
-			if (kind === 'sync_all' && cfg.resumEnabled) await drainResum(false);
-			if (kind === 'sync_all' && cfg.embeddingEnabled && curProf) {
-				await backfill(unembedded(getActiveRecords(store), store.vectorsById, curProf), 16, b => embedAndStoreRecords(store, b, cfg));
-				await backfill(unembedded(getActiveEpisodes(store), store.episodeVectorsById, curProf), 8, b => embedAndStoreEpisodes(store, b, cfg));
-			}
-		}
-		computeSyncStatusSnapshot(store, cfg);
-	} finally { job.running = false; emit(); }
-	return { ...job };
-};
-const exportChatBackup = async (options = {}) => {
-	const { scope, store } = await loadScopeCtx(true, true);
-	const activeIds = new Set([...store.manifest.inheritedIds, ...store.manifest.activeChain]);
-	const records = [...getActiveRecords(store)];
-	if (options.includeDormant) for (const rec of store.recordsById.values()) if (!activeIds.has(rec.id)) records.push(rec);
-	const episodes = options.includeDormant ? [...store.episodesById.values()] : [...getActiveEpisodes(store)];
-	const vectors = {}, episodeVectors = {};
-	if (options.includeVectors !== false) {
-		for (const rec of records) if (store.vectorsById.has(rec.id)) vectors[rec.id] = store.vectorsById.get(rec.id);
-		for (const ep of episodes) if (store.episodeVectorsById.has(ep.id)) episodeVectors[ep.id] = store.episodeVectorsById.get(ep.id);
-	}
-	return {
-		schema: 'araya.backup.v1', version: PLUGIN_VERSION, exportedAt: new Date().toISOString(),
-		sourceChatKey: scope.chatKey, sourceLabel: scope.label,
-		storyClockSeed: store.manifest.storyClock || store.manifest.storyClockSeed || null,
-		records, vectors, episodes, episodeVectors
-	};
-};
-const importChatBackup = async (rawInput, mode = 'migrate') => {
-	const payload = isStr(rawInput) ? JSON.parse(rawInput) : rawInput;
-	if (!payload || payload.schema !== 'araya.backup.v1' || !isArr(payload.records)) throw new Error('올바른 ARAYA JSON 백업 형식이 아닙니다.');
-	const { scope, cfg, store } = await loadScopeCtx(true, false), m = store.manifest, now = Date.now(), isMig = mode === 'migrate';
-	const vecs = payload.vectors && typeof payload.vectors === 'object' ? payload.vectors : {};
-	const epVecs = payload.episodeVectors && typeof payload.episodeVectors === 'object' ? payload.episodeVectors : {};
-	if (isMig && payload.storyClockSeed) { m.storyClockSeed = payload.storyClockSeed; store.manifestDirty = true; }
-	let imported = 0;
-	for (const r of payload.records) {
-		if (!r?.id) continue;
-		const rec = { ...r, favorite: Boolean(r.favorite), muted: isMig ? false : Boolean(r.muted), origin: isMig ? 'inherited' : (r.origin || 'live'), cleanU: applySourceFilter(r.rawU ?? r.cleanU ?? '', cfg), cleanA: applySourceFilter(r.rawA ?? r.cleanA ?? '', cfg), updatedAt: now };
-		store.recordsById.set(rec.id, rec);
-		if (rec.origin === 'inherited' && !m.inheritedIds.includes(rec.id)) m.inheritedIds.push(rec.id);
-		const v = vecs[r.id];
-		if (v?.q8) store.vectorsById.set(rec.id, v);
-		markRecordDirty(store, rec.id, Boolean(v?.q8)); imported += 1;
-	}
-	if (isArr(payload.episodes)) {
-		let maxSeq = Number(m.nextEpisodeSeq) || 1;
-		for (const r of payload.episodes) {
-			if (!r?.id) continue;
-			const ep = { ...r, favorite: Boolean(r.favorite), muted: isMig ? false : Boolean(r.muted), origin: isMig ? 'inherited' : (r.origin || 'live'), updatedAt: now };
-			store.episodesById.set(ep.id, ep); store.episodesDirty = true;
-			if (Number(ep.seq) >= maxSeq) maxSeq = Number(ep.seq) + 1;
-			if (epVecs[r.id]?.q8) { store.episodeVectorsById.set(ep.id, epVecs[r.id]); store.epVecDirty = true; }
-		}
-		m.nextEpisodeSeq = maxSeq; store.manifestDirty = true;
-	}
-	await syncLiveChat(store, scope.chat, scope.label, cfg, scope); computeSyncStatusSnapshot(store, cfg);
-	return { imported, mode, chatKey: scope.chatKey };
-};
-const isModelRequest = requestType => {
-	const r = lc(trim(requestType));
-	return r === 'model' || r === 'main';
-};
-const recordIgnored = requestType => {
-	const k = lc(trim(requestType)) || 'empty';
-	state.stats.ignoredRequests[k] = (state.stats.ignoredRequests[k] || 0) + 1;
-};
-const cleanMessageContent = (content, opts = {}) => {
-	const stripAraya = opts.stripArtifacts !== false, stripLegacy = opts.stripLegacyHayaku === true;
-	const stripPh = opts.stripPlaceholder === true, isSystem = opts.isSystem === true;
-	let removed = 0;
-	const cleanStr = s => {
-		let out = s;
-		if (stripAraya || stripLegacy) {
-			const r = stripArayaContextArtifacts(out, { isSystem, stripAraya, stripLegacyHayaku: stripLegacy });
-			out = r.text;
-			removed += r.removedCount;
-		}
-		if (stripPh) out = stripPlaceholders(out);
-		return out;
-	};
-	if (isStr(content)) return { content: cleanStr(content), removed };
-	if (isArr(content)) {
-		let changed = false;
-		const nextParts = [];
-		for (const part of content) {
-			if (isStr(part)) {
-				const c = cleanStr(part);
-				if (c !== part) changed = true;
-				if (c) nextParts.push(c);
-			} else if (part && typeof part === 'object') {
-				let nextPart = part;
-				for (const key of ['text', 'content']) {
-					if (isStr(part[key])) {
-						const c = cleanStr(part[key]);
-						if (c !== part[key]) { if (nextPart === part) nextPart = { ...part }; nextPart[key] = c; changed = true; }
-					}
-				}
-				if ((nextPart.type === 'text' || isStr(nextPart.text)) && !nextPart.text && !nextPart.content && Object.keys(nextPart).length <= 2) {
-					changed = true; continue;
-				}
-				nextParts.push(nextPart);
-			} else nextParts.push(part);
-		}
-		return { content: changed ? nextParts : content, removed };
-	}
-	return { content, removed: 0 };
-};
-const sanitizeOutgoingMessages = (messages, opts = { stripArtifacts: true, stripPlaceholder: true }) => {
-	let strippedCount = 0;
-	const out = [];
-	for (const m of messages) {
-		if (!m) { out.push(m); continue; }
-		const res = cleanMessageContent(m.content, { ...opts, isSystem: m.role === 'system' });
-		strippedCount += res.removed;
-		const isEmptyStr = isStr(res.content) && !res.content.trim();
-		const isEmptyArr = isArr(res.content) && !res.content.length;
-		if (m.role === 'system' && res.removed > 0 && (isEmptyStr || isEmptyArr)) continue;
-		out.push(res.content === m.content ? m : { ...m, content: res.content });
-	}
-	return { messages: out, strippedCount };
-};
-const injectIntoMessages = (messages, memoryBlock, packetGuide, cfg = state.cfg, targetUserIdx = -1, cutInfo = null) => {
-	const cutRemoved = cutInfo?.removedSet;
-	const filteredMsgs = filterCutMessages(messages, cutInfo);
-	const sanitized = sanitizeOutgoingMessages(filteredMsgs, {
-		stripArtifacts: cfg.cleanContextPackets !== false,
-		stripLegacyHayaku: cfg.cleanLegacyHayakuPackets === true,
-		stripPlaceholder: false
-	});
-	const cleanMsgs = sanitized.messages;
-	const hasPh = cleanMsgs.some(m => isStr(m?.content) && m.content.includes(PH_MEMORY));
-	let replacedPh = false;
-	const out = cleanMsgs.map(m => {
-		if (!m || !isStr(m.content) || !hasPh || !m.content.includes(PH_MEMORY)) return m;
-		let c = m.content;
-		if (!replacedPh && memoryBlock) {
-			const idx = c.indexOf(PH_MEMORY);
-			c = c.slice(0, idx) + memoryBlock + c.slice(idx + PH_MEMORY.length);
-			replacedPh = true;
-		}
-		c = stripPlaceholders(c);
-		return c === m.content ? m : { ...m, content: c };
-	});
-	const insertBeforeTargetUser = content => {
-		if (!content) return;
-		let idx = -1;
-		if (targetUserIdx >= 0 && !(cutRemoved?.size > 0) && out[targetUserIdx]?.role === 'user') idx = targetUserIdx;
-		else {
-			for (let i = out.length - 1; i >= 0; i -= 1) if (out[i]?.role === 'user' && hasChatProvenance(out[i])) { idx = i; break; }
-			if (idx < 0) for (let i = out.length - 1; i >= 0; i -= 1) if (out[i]?.role === 'user') { idx = i; break; }
-		}
-		const msg = { role: 'system', content };
-		if (idx >= 0) out.splice(idx, 0, msg);
-		else out.push(msg);
-	};
-	if (!hasPh && memoryBlock && packetGuide) insertBeforeTargetUser(`${memoryBlock}\n\n${packetGuide}`);
-	else {
-		if (!hasPh && memoryBlock) insertBeforeTargetUser(memoryBlock);
-		if (packetGuide) insertBeforeTargetUser(packetGuide);
-	}
-	return { messages: out, strippedCount: sanitized.strippedCount };
-};
-const handleBeforeRequest = async (messages = [], requestType = '') => {
-	if (state.unloaded) return messages;
-	if (!isModelRequest(requestType) || state.inFlightSelfLlm || isHardAuxiliaryPrompt(messages)) {
-		recordIgnored(requestType);
-		return messages;
-	}
-	const list = asArr(messages);
-	modelReqActiveUntil = Date.now() + 90000;
-	try {
-		return await withTimeout((async () => {
-			const { scope, cfg, store } = await loadScopeCtx(false, false);
-			if (!cfg.enabled) return sanitizeOutgoingMessages(list).messages;
-			state.stats.handledModelRequests += 1;
-			const effectiveChat = trimChatForInFlightReroll(scope.chat, list);
-			const effectiveScope = effectiveChat === scope.chat ? scope : { ...scope, chat: effectiveChat };
-			const { preppedChatMsgs } = await syncLiveChat(store, effectiveChat, effectiveScope.label, cfg, effectiveScope);
-			const cutInfo = await evaluateContextCut(store, effectiveChat, list, cfg);
-			const resolvedQuery = resolveUserInputAndContext(list, effectiveChat, preppedChatMsgs, cfg);
-			const recall = await buildRecallContext(store, list, cfg, resolvedQuery, cutInfo);
-			const guide = (!resolvedQuery.isOoc && cfg.packetMode === 'inline') ? buildInlinePacketGuide(cfg, recall.openHooks) : '';
-			const injected = injectIntoMessages(list, recall.block, guide, cfg, resolvedQuery.targetUserMsgIdx, cutInfo);
-			state.stats.lastRecall = {
-				...recall.stats, strippedArtifacts: injected.strippedCount,
-				cutIndex: cutInfo.cutIndex, omittedCount: cutInfo.omittedCount,
-				at: Date.now(), chatKey: scope.chatKey
-			};
-			return injected.messages;
-		})(), BEFORE_REQ_TIMEOUT_MS, '기억 주입');
-	} catch (_) {
-		return sanitizeOutgoingMessages(list).messages;
-	}
-};
-const runAutoCatchup = async (preloadedScope = null) => {
-	if (state.unloaded || state.activeJob?.running) return;
-	const scope = preloadedScope || await resolveCurrentChatScope(false);
-	if (!scope?.chatKey) return;
-	if (autoSyncInFlight.has(scope.chatKey)) { if (preloadedScope || !pendingCatchup.has(scope.chatKey)) pendingCatchup.set(scope.chatKey, preloadedScope || true); return; }
-	if (state.inFlightSelfLlm) return;
-	autoSyncInFlight.add(scope.chatKey);
-	try {
-		const cfg = await getEffectiveCfg(scope.chatKey);
-		if (!cfg.enabled) return;
-		const store = await loadChatStore(scope.chatKey);
-		await syncLiveChat(store, scope.chat, scope.label, cfg, scope);
-		const allowL0 = cfg.packetMode === 'llm' || (cfg.packetMode === 'inline' && cfg.autoSyncEnabled === true);
-		const bo = syncBackoff.get(scope.chatKey) || { failStreak: 0, pausedUntil: 0, lastError: '' };
-		let paused = bo.pausedUntil > Date.now();
-		const tryStep = async fn => {
-			try { await fn(); bo.failStreak = 0; bo.pausedUntil = 0; bo.lastError = ''; return true; }
-			catch (err) { bo.failStreak += 1; bo.lastError = errMsg(err); if (bo.failStreak >= 2) { bo.pausedUntil = Date.now() + 180000; paused = true; } return false; }
-		};
-		if (allowL0 && !paused) {
-			const live = getActiveRecords(store).filter(r => r.origin === 'live'), latest = live[live.length - 1];
-			const cap = cfg.autoSyncEnabled ? clampInt(cfg.autoSyncMaxTurns, 1, 10, 3) : 1, queue = [];
-			if (latest && isMissingRec(latest)) queue.push(latest);
-			if (cfg.autoSyncEnabled) for (const r of live) { if (queue.length >= cap) break; if (r !== latest && isMissingRec(r)) queue.push(r); }
-			for (const rec of queue) {
-				if (paused || state.unloaded || state.activeJob?.running || !store.manifest.activeChain.includes(rec.id)) break;
-				await tryStep(async () => { const cur = getActiveRecords(store), i = cur.indexOf(rec); await analyzeTurnWithLlm(scope, store, rec, i > 0 ? cur[i - 1] : null, cfg); await saveChatStore(store, scope.label); });
-			}
-		}
-		if (cfg.autoSyncEnabled && cfg.resumEnabled && !paused && !state.unloaded && !state.activeJob?.running) {
-			const batch = findNextResumBatch(store, cfg, !allowL0);
-			if (batch) await tryStep(() => generateEpisodeForTurns(store, batch, getActiveEpisodes(store), cfg, scope.label));
-		}
-		syncBackoff.set(scope.chatKey, bo);
-		const prof = embeddingProfileKey(cfg);
-		if (cfg.embeddingEnabled && prof && !state.unloaded && !state.activeJob?.running) {
-			const activeRecs = getActiveRecords(store), missL0 = unembedded(activeRecs, store.vectorsById, prof);
-			const live = activeRecs.filter(r => r.origin === 'live'), latest = live[live.length - 1];
-			const batchL0 = cfg.autoSyncEnabled ? missL0.slice(-16) : (latest && missL0.includes(latest) ? [latest] : []);
-			if (batchL0.length) await embedAndStoreRecords(store, batchL0, cfg);
-			if (cfg.autoSyncEnabled) { const missL1 = unembedded(getActiveEpisodes(store), store.episodeVectorsById, prof).slice(0, 8); if (missL1.length) await embedAndStoreEpisodes(store, missL1, cfg); }
-		}
-		await saveChatStore(store, scope.label); computeSyncStatusSnapshot(store, cfg);
-	} finally {
-		autoSyncInFlight.delete(scope.chatKey);
-		const q = pendingCatchup.get(scope.chatKey);
-		if (q !== undefined) { pendingCatchup.delete(scope.chatKey); if (!state.unloaded) Promise.resolve().then(() => runAutoCatchup(q === true ? null : q)).catch(() => {}); }
-	}
-};
-const handleAfterRequest = async (content = '', requestType = '') => {
-	if (state.unloaded) return content;
-	if (!isModelRequest(requestType) || state.inFlightSelfLlm) { recordIgnored(requestType); return content; }
-	modelReqActiveUntil = 0;
-	Promise.resolve().then(() => runAutoCatchup()).catch(() => {});
-	return content;
-};
-const handleChatOutput = async arg => {
-	if (state.unloaded || state.inFlightSelfLlm) return;
-	modelReqActiveUntil = 0;
-	let preloaded = null;
-	if (arg && arg.chat && arg.char) {
-		rememberChar(arg.char, arg.chat.id);
-		preloaded = {
-			chatKey: makeChatKey(arg.char, arg.chat, arg.characterIndex || 0, arg.chatIndex || 0),
-			label: `${arg.char.name || 'Character'} #${(Number(arg.chatIndex) || 0) + 1}`,
-			chat: arg.chat, char: liteChar(arg.char),
-			charIdx: Number(arg.characterIndex) || 0, chatIdx: Number(arg.chatIndex) || 0
-		};
-		lastChatKey = preloaded.chatKey; lastChatIdx = `${preloaded.charIdx}:${preloaded.chatIdx}`;
-	}
-	await runAutoCatchup(preloaded).catch(() => {});
-};
-// Display runs when a chat is opened: cheaply notice a chat switch so the sync process hook stops using the old chat's cut/cfg.
-const probeChatSwitch = () => {
-	const api = getApi(), now = Date.now();
-	if (state.unloaded || probeInFlight || now - lastIdxProbe < 250 || !isFn(api?.getCurrentChatIndex)) return;
-	lastIdxProbe = now;
-	probeInFlight = true;
-	Promise.all([api.getCurrentCharacterIndex?.() ?? 0, api.getCurrentChatIndex()])
-		.then(async ([a, b]) => {
-			if (state.unloaded) return;
-			const idx = `${Number(a) || 0}:${Number(b) || 0}`;
-			if (idx === lastChatIdx && lastChatKey) return;
-			lastChatKey = '';
-			const sc = await resolveCurrentChatScope(false);
-			if (!state.unloaded && sc?.chatKey) await loadChatOverride(sc.chatKey);
-		}).catch(() => {}).finally(() => { probeInFlight = false; });
-};
-const scrubPacketForDisplay = content => { probeChatSwitch(); return isStr(content) ? stripPacketComments(content) : content; };
-const CUT_COND = `{{or::{{equal::{{getvar::${CUT_VAR}}}::null}}::{{greater_equal::{{chat_index}}::{{getvar::${CUT_VAR}}}}}}}`;
-const handleProcessScript = content => {
-	const ov = (lastChatKey && state.chatOverrides.get(lastChatKey)) || {}, pc = k => (k in ov ? ov[k] : state.cfg[k]);
-	if (state.unloaded || !pc('enabled') || !isStr(content)) return content;
-	let out = pc('cleanContextPackets') !== false ? stripPacketComments(content) : content;
-	if (pc('cleanLegacyHayakuPackets') === true) out = stripLegacyHayakuPackets(out);
-	const activeCut = lastChatKey ? (cutByChat.get(lastChatKey) ?? -1) : -1;
-	if (activeCut > 0) {
-		out = cutMode === 'var'
-			? `{{#if ${CUT_COND}}}\n${out}\n{{/if}}`
-			: `{{#if {{greater_equal::{{chat_index}}::${activeCut}}}}}\n${out}\n{{/if}}`;
-	}
-	return out;
-};
-const UI_CSS = '&{--bg:#0f1218;--sf:#171b24;--s2:#202633;--bd:#2b3242;--tx:#e8ebf1;--mu:#8e97a9;--ac:#4f7fff;--ok:#5ccf98;--okb:#173a2b;--wn:#f2b860;--wnb:#3b2d15;--dg:#ff7480;position:fixed;inset:0;z-index:99999;background:var(--bg);color:var(--tx);font:14px/1.5 system-ui,-apple-system,sans-serif;display:flex;flex-direction:column}@media(prefers-color-scheme:light){&{--bg:#f4f5f8;--sf:#fff;--s2:#eceef3;--bd:#dce0e8;--tx:#1b1f27;--mu:#667085;--ac:#2f66f0;--ok:#16834f;--okb:#e2f4ea;--wn:#965800;--wnb:#fcefd9;--dg:#c8303e}}*{box-sizing:border-box}.hd{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--sf);border-bottom:1px solid var(--bd)}.sp{flex:1}.ll-body{flex:1;overflow:auto;padding:14px 12px 40px;max-width:720px;width:100%;margin:0 auto}button,input,select{font:inherit;font-size:13px;color:var(--tx);border:1px solid var(--bd);border-radius:8px;min-height:34px}button{background:var(--sf);padding:6px 12px;cursor:pointer}button.pri{background:var(--ac);border-color:var(--ac);color:#fff}button.dg{color:var(--dg)}button.armed{background:var(--dg);border-color:var(--dg);color:#fff}button.ln{border:0;background:none;color:var(--ac);padding:0 2px;min-height:0}button.wide{width:100%;margin-top:10px}.tb{display:flex;background:var(--s2);border-radius:9px;padding:2px;flex:none}.tb button{border:0;background:none;color:var(--mu);min-height:30px}.tb button.on{background:var(--sf);color:var(--tx);font-weight:600}input,select{background:var(--bg);padding:6px 9px;min-width:0}.cd,.ls,.sg{background:var(--sf);border:1px solid var(--bd);border-radius:12px}.cd,.sg{margin-bottom:12px}.cd{padding:12px 14px}.ls{overflow:hidden}.sg{display:block;padding:0 14px}.tg{font-size:11px;padding:1px 7px;border-radius:6px;background:var(--s2);color:var(--mu);white-space:nowrap}.st.ok,.tg.ok{background:var(--okb)}.st.wn,.tg.wn{background:var(--wnb)}.st.ok,.st.wn{border-color:transparent}.st.ok b,.tg.ok{color:var(--ok)}.st.wn b,.tg.wn{color:var(--wn)}.pg{height:6px;border-radius:9px;background:var(--s2);margin:10px 0 6px;overflow:hidden}.pg i{display:block;height:100%;background:var(--ac)}.row,.btns,.sr{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row{margin-bottom:10px}.row.sb{justify-content:space-between;margin:0}#ll-search{flex:1}.mu{color:var(--mu);font-size:12px}.it,.f,.sr{border-top:1px solid var(--bd)}.it:first-child,.sg>.f:first-child,h4+.f,summary+.f{border-top:0}.it.op{background:var(--s2)}.ih{display:flex;gap:8px;align-items:center;padding:10px 14px;cursor:pointer}.ih .n,.ih .s{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ih .n{flex:none;max-width:120px}.ih .s{flex:1;min-width:0}.it.op .s{white-space:normal;font-weight:600}.fv{color:var(--wn)}.id{padding:0 14px 12px}.ax{display:grid;grid-template-columns:52px minmax(0,1fr);gap:4px 10px;font-size:13px;margin:4px 0 8px}.ax>span{color:var(--mu)}.btns{gap:6px;margin:8px 0}pre{white-space:pre-wrap;word-break:break-word;font-size:12px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:320px;overflow:auto;margin:6px 0}code{font-size:12px}.sg>summary{padding:12px 0;font-weight:600;cursor:pointer;list-style:none;display:flex;justify-content:space-between}.sg>summary:after{content:"▾";color:var(--mu)}.sg[open]>summary:after{content:"▴"}summary::-webkit-details-marker{display:none}.sg[open]{padding-bottom:10px}details:not(.sg)>summary{cursor:pointer;color:var(--mu);font-size:12px;padding:6px 0}h4{margin:16px 0 2px;font-size:12px;color:var(--mu)}.f{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0}.f>div{min-width:0}.f input[type=number]{width:100px}.f.w{display:block}.f.w input{width:100%;margin-top:6px}input.sw{appearance:none;-webkit-appearance:none;width:42px;height:24px;min-height:24px;padding:0;border:0;border-radius:99px;background:var(--bd);position:relative;flex:none;cursor:pointer}input.sw:before{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s}input.sw:checked{background:var(--ac)}input.sw:checked:before{left:21px}.sr{gap:6px;padding:8px 0}.sr input:not([type=checkbox]){flex:1;min-width:140px}@media(max-width:600px){.ll-body{padding:10px 10px 40px}button,input:not(.sw),select{min-height:40px}.ar-chat{display:none}}#araya-toast-root{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;z-index:100001;pointer-events:none}.ato{pointer-events:auto;display:flex;gap:12px;align-items:center;padding:9px 14px;border-radius:10px;background:#232a38;color:#fff;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.35)}.ato.err{background:#80262f}.ato button{border:0;background:none;color:#9dbcff;padding:0;min-height:0;font-weight:600}';
-// Scope every selector under the UI root ("&" = the root itself); @-rules pass through.
-const ensureUiStyle = doc => {
-	if (doc.getElementById('araya-style')) return;
-	const st = doc.createElement('style'), R = `#${UI_ROOT_ID}`;
-	st.id = 'araya-style';
-	st.textContent = UI_CSS.replace(/([^{}]+)\{/g, (m, sel) => sel.trim()[0] === '@' ? m : `${sel.split(',').map(x => x.trim() === '&' ? R : `${R} ${x.trim()}`).join(',')}{`);
-	doc.head?.appendChild(st);
-};
-const showToast = (msg, kind = 'ok', act = '') => {
-	const doc = getDoc(), root = doc?.getElementById('araya-toast-root');
-	if (!root) return;
-	const el = doc.createElement('div');
-	el.className = `ato ${kind}`; el.textContent = String(msg);
-	if (act) {
-		root.querySelectorAll?.(`[data-act="${act}"]`).forEach(x => x.parentElement?.remove());
-		const bt = doc.createElement('button'); bt.dataset.act = act; bt.textContent = '되돌리기'; el.appendChild(bt); }
-	root.appendChild(el);
-	setTimeout(() => { try { el.remove?.(); } catch (_) {} }, act ? 4500 : kind === 'err' ? 4000 : 2600);
-};
-const downloadJsonFile = (filename, data) => {
-	const doc = getDoc();
-	if (!doc || typeof Blob === 'undefined' || !URL?.createObjectURL) return false;
-	try {
-		const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-		const a = doc.createElement('a'); a.href = url; a.download = filename;
-		doc.body?.appendChild(a); a.click?.(); a.remove?.();
-		setTimeout(() => URL.revokeObjectURL(url), 1000);
-		return true;
-	} catch (_) { return false; }
-};
-// [type, label, hint, min|options, max]; b=switch n=number s=select t=text p=password
-const CFG_FIELDS = {
-	enabled: ['b', 'ARAYA 사용'],
-	autoSyncEnabled: ['b', '답변마다 자동으로 기억', '새 턴을 자동으로 분석해요'],
-	contextCutterEnabled: ['b', '긴 채팅 자동 줄이기', '이미 기억한 오래된 턴을 요청에서 빼요'],
-	embeddingEnabled: ['b', '의미 검색 (임베딩)', '뜻이 비슷한 기억도 찾아요. 임베딩 API가 필요해요'],
-	embeddingProvider: ['s', '제공자', '', [['openai', 'OpenAI 호환'], ['voyage', 'Voyage'], ['voyage-context', 'Voyage Context']]],
-	embeddingUrl: ['t', 'API 주소'], embeddingModel: ['t', '모델'], embeddingKey: ['p', 'API 키'],
-	embeddingDims: ['n', '차원', '0이면 모델 기본값', 0, 8192],
-	totalBudgetChars: ['n', '기억 예산 (글자)', '', 800, 20000], maxItemsPerAxis: ['n', '종류별 최대 항목', '', 1, 12],
-	contextTurns: ['n', '검색에 쓰는 최근 턴', '', 1, 12], excludeRecentTurns: ['n', '주입하지 않을 최근 턴', '이미 대화에 보이는 턴이에요', 0, 20],
-	maxExcerptChars: ['n', '원문 발췌 최대 글자', '', 240, 3000],
-	autoSyncMaxTurns: ['n', '한 번에 자동 분석할 턴', '', 1, 10],
-	resumEnabled: ['b', '에피소드로 묶기', '여러 턴을 한 줄거리로 요약해요'], resumIntervalTurns: ['n', '에피소드당 턴 수', '', 4, 40],
-	resumMaxRecall: ['n', '주입할 에피소드 수', '', 1, 6], resumInputMode: ['s', '묶을 때 쓰는 내용', '', [['packet', '분석 결과'], ['raw', '원문']]],
-	contextCutterMaxTokens: ['n', '줄이기 시작할 토큰', '', 4000, 200000], contextCutterTrimPercent: ['n', '한 번에 줄일 비율 (%)', '', 5, 80],
-	contextCutterPreserveMessages: ['n', '항상 남길 최근 메시지', '', 2, 50], contextCutterOnlyMemorized: ['b', '기억한 턴만 줄이기'],
-	packetMode: ['s', '분석 방식', 'llm은 별도 요청으로, inline은 답변과 함께 분석해요', [['llm', '별도 요청 (llm)'], ['inline', '답변과 함께 (inline)']]],
-	packetLang: ['s', '기억 언어', '', [['source', '원문 언어'], ['ko', '한국어'], ['en', 'English'], ['ja', '日本語'], ['zh', '中文']]],
-	llmMode: ['s', '별도 요청 모델 (LLM mode)', '', ['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x])],
-	llmCustomMode: ['t', 'custom mode 이름'], llmStaticModel: ['t', 'staticModel'], llmAllowPlugins: ['b', 'allowPlugins'],
-	llmTimeoutMs: ['n', 'LLM 대기 시간 (ms)', '', 5000, 300000], embeddingTimeoutMs: ['n', '임베딩 대기 시간 (ms)', '', 500, 60000],
-	cleanContextPackets: ['b', '요청에서 분석 표식 정리'], storyAnchorDate: ['t', '이야기 기준일 (YYYY-MM-DD)'],
-	cleanLegacyHayakuPackets: ['b', 'HAYAKU 패킷 컨텍스트 정리']
-};
-const CFG_RERENDER = new Set(['embeddingEnabled', 'llmMode']);
-const BUDGET_PRESETS = [['적게', 2500, 2], ['보통', 4500, 3], ['많이', 8000, 5]];
-const AXIS_LABEL = { E: '인물', W: '세계', N: '사건', P: '목표' };
-const JOB_LABEL = { sync_all: '기억 채우는', recover_missing: '기억 채우는', cold_start: '기억 채우는', reanalyze: '다시 분석하는', resummarize: '에피소드 묶는', backfill_embeddings: '벡터 채우는' };
-const DANGER_ACTS = new Set(['del-one', 'del-ep', 'prune-dormant', 'clear-emb-cache', 'pick-file-restore', 'clear-chat-rx', 'clear-chat-cfg', 'sr-reset']);
-let uiCache = null, uiSeq = 0, uiJobTimer = null, uiSaveChain = Promise.resolve();
-const disarmBtn = () => {
-	const a = state.ui.armed;
-	if (!a) return;
-	clearTimeout(a.timer);
-	state.ui.armed = null;
-	if (a.btn) { a.btn.textContent = a.label; a.btn.classList?.remove?.('armed'); }
-};
-const SR_DIRTY = '변경한 규칙을 적용해 주세요.';
-const srRow = p => ({ custom: false, value: '', open: '', close: '', action: 'ignoredTags', control: null, ...p });
-const saveScopedCfg = (chatKey, patch) => state.ui.scope === 'chat' ? saveChatCfg(chatKey, patch) : saveCfg(patch);
-const ub = (act, lbl, cls = '', ex = '') => `<button${cls ? ` class="${cls}"` : ''} data-act="${act}"${ex}>${lbl}</button>`;
-const utg = (t, c = '') => `<span class="tg${c ? ' ' + c : ''}">${escHtml(t)}</span>`;
-const optHtml = (arr, cur) => arr.map(([x, l]) => `<option value="${x}"${x === cur ? ' selected' : ''}>${l}</option>`).join('');
-const parseCfgInput = (k, el) => {
-	const [t, , , a, b] = CFG_FIELDS[k];
-	if (t === 'b') return Boolean(el.checked);
-	if (t === 'n') return clampInt(el.value, a, b, DEFAULT_CFG[k]);
-	return t === 's' ? el.value : trim(el.value);
-};
-const cfgFieldHtml = (k, c) => {
-	const [t, lbl, hint = '', a] = CFG_FIELDS[k], v = c[k], id = `cfg-${k}`, h = hint ? `<div class="mu">${hint}</div>` : '';
-	const ctrl = t === 'b' ? `<input type="checkbox" class="sw" id="${id}" data-cfg="${k}"${v ? ' checked' : ''}>`
-		: t === 's' ? `<select id="${id}" data-cfg="${k}">${optHtml(a, v)}</select>`
-		: `<input id="${id}" data-cfg="${k}" type="${t === 'n' ? 'number' : t === 'p' ? 'password' : 'text'}" value="${escHtml(v ?? '')}"${t === 'p' ? ' autocomplete="off"' : ''}>`;
-	return `<label class="f${t !== 'b' && t !== 's' && t !== 'n' ? ' w' : ''}"><div>${lbl}${h}</div>${ctrl}</label>`;
-};
-// Live turns/episodes are rebuilt from the chat, so "delete" would only regenerate them; they get mute instead.
-const forgetBtn = (x, act, delAct) => x.origin === 'inherited'
-	? ub(delAct, '삭제', 'dg', ` data-id="${escHtml(x.id)}"`)
-	: ub(act, x.muted ? '다시 기억하기' : '기억에서 빼기', x.muted ? '' : 'dg', ` data-id="${escHtml(x.id)}"`);
-const itemGrid = (pairs, p) => {
-	const rows = pairs.filter(([, x]) => x).map(([k, x]) => `<span>${k}</span><div>${escHtml(x)}</div>`);
-	for (const ax of AXES) for (const it of (p.axes?.[ax] || [])) rows.push(`<span>${AXIS_LABEL[ax]}</span><div><b>${escHtml(it.key)}</b> ${escHtml(it.text)}</div>`);
-	return rows.length ? `<div class="ax">${rows.join('')}</div>` : '<div class="mu">분석된 내용이 없어요.</div>';
-};
-const rowCardHtml = (id, op, meta, summary, fav, tags, body) => {
-	const head = `<div class="ih" data-act="toggle" data-id="${id}"><span class="mu n">${meta}</span><span class="s">${fav ? '<span class="fv">★</span> ' : ''}${escHtml(summary)}</span>${tags}</div>`;
-	return op ? `<div class="it op">${head}<div class="id">${body}</div></div>` : `<div class="it">${head}</div>`;
-};
-const recRowHtml = (r, v) => {
-	const p = r.packet || emptyPacket('none'), op = state.ui.expandedId === r.id, id = escHtml(r.id), sc = v.scores[r.id];
-	const t0 = r.computedTime?.display || p.time || '', t = t0 === '불명' ? '' : t0;
-	const tags = r.muted ? utg('뺌') : (sc?.selected ? utg(`주입 ${Number(sc.score).toFixed(2)}`, 'ok') : '') + (p.source === 'none' ? utg('미기억', 'wn') : p.partial ? utg('일부만', 'wn') : '');
-	const meta = `${r.origin === 'inherited' ? '이어받음' : `T${r.turnIdx + 1}`}${t ? ` · ${escHtml(t)}` : ''}`;
-	const body = op ? `${itemGrid([['시각', t], ['장소', p.loc], ['등장', (p.cast || []).join(', ')]], p)}<details><summary>원문 보기</summary><pre>${escHtml(`U: ${r.cleanU}\n\nA: ${r.cleanA}`)}</pre></details><div class="btns">${ub('toggle-fav', r.favorite ? '★ 고정 해제' : '☆ 고정', '', ` data-id="${id}"`)}${ub('reanalyze-one', '다시 분석', '', ` data-id="${id}"`)}${forgetBtn(r, 'mute-one', 'del-one')}</div>` : '';
-	return rowCardHtml(id, op, meta, p.s || r.cleanU.slice(0, 80) || '(요약 없음)', r.favorite, tags, body);
-};
-const epRowHtml = ep => {
-	const p = ep.packet || emptyPacket('llm'), op = state.ui.expandedId === ep.id, id = escHtml(ep.id);
-	const body = op ? `${itemGrid([['기간', ep.timeRange], ['장소', p.loc], ['등장', (p.cast || []).join(', ')], ['해결됨', (p.resolved || []).join(', ')]], p)}<div class="btns">${ub('toggle-ep-fav', ep.favorite ? '★ 고정 해제' : '☆ 고정', '', ` data-id="${id}"`)}${ub('resum-one', '다시 묶기', '', ` data-id="${id}"`)}${forgetBtn(ep, 'mute-ep', 'del-ep')}</div>` : '';
-	return rowCardHtml(id, op, `EP${ep.seq} · T${ep.startTurnIdx + 1}~${ep.endTurnIdx + 1}`, p.s || '(요약 없음)', ep.favorite, (ep.muted ? utg('뺌') : '') + (ep.origin === 'inherited' ? utg('이어받음') : ''), body);
-};
-const listHtml = v => {
-	const ui = state.ui, q = ui.searchQuery.trim().toLowerCase(), fm = ui.filterMode, fav = ui.favOnly, lim = ui.limit || 80;
-	const has = s => !q || s.toLowerCase().includes(q);
-	const items = fm === 'episodes'
-		? [...v.eps].reverse().filter(ep => (!fav || ep.favorite) && has(`${ep.packet?.s || ''}\n${ep.packet?.loc || ''}\n${ep.timeRange || ''}`))
-		: v.recs.filter(r => (!fav || r.favorite) && (fm !== 'missing' || isMissingRec(r)) && has(`${r.cleanU}\n${r.cleanA}\n${r.packet?.s || ''}\n${r.packet?.loc || ''}\n${r.computedTime?.display || ''}`))
-			.sort((a, b) => (b.turnIdx - a.turnIdx) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
-	if (!items.length) return `<div class="cd mu">${q ? `‘${escHtml(ui.searchQuery.trim())}’와 맞는 기억이 없어요.` : fav ? '고정한 기억이 없어요.' : fm === 'episodes' ? '아직 에피소드가 없어요.' : fm === 'missing' ? '기억되지 않은 턴이 없어요.' : '아직 기억이 없어요.'}</div>`;
-	const rows = items.slice(0, lim).map(x => fm === 'episodes' ? epRowHtml(x) : recRowHtml(x, v)).join('');
-	return `<div class="ls">${rows}</div>${items.length > lim ? ub('more', `${items.length - lim}개 더 보기`, 'wide') : ''}`;
-};
-const statusHtml = v => {
-	const job = state.activeJob, s = v.snap;
-	if (job?.running) {
-		const pct = job.total ? Math.min(100, Math.round(job.done / job.total * 100)) : 0;
-		return `<div class="cd st"><b>${JOB_LABEL[job.kind] || '작업하는'} 중이에요 · ${job.done}/${job.total}</b><div class="pg"><i style="width:${pct}%"></i></div><div class="row sb"><span class="mu">${job.currentTurnIdx >= 0 ? `T${job.currentTurnIdx + 1} 처리 중` : '준비 중'}${job.failed ? ` · 실패 ${job.failed}` : ''}</span>${ub('cancel-job', '중단')}</div></div>`;
-	}
-	const fill = ub('fill', '지금 채우기', 'pri wide');
-	let cls = 'ok', title = '모두 기억했어요', extra = '', btn = '';
-	if (!v.cfg.enabled) { cls = ''; title = 'ARAYA가 꺼져 있어요'; btn = ub('enable', '켜기', 'pri wide'); }
-	else if (s.pausedUntil > Date.now()) { cls = 'wn'; title = '자동 기억이 잠시 멈췄어요'; extra = `${escHtml(s.lastError || '오류가 반복됐어요')} · ${Math.max(1, Math.ceil((s.pausedUntil - Date.now()) / 60000))}분 뒤 다시 시도해요`; btn = fill; }
-	else if (s.missingL0) { cls = 'wn'; title = `${s.missingL0}턴이 아직 기억되지 않았어요`; extra = ub('filter', '어떤 턴인지 보기', 'ln', ' data-val="missing"'); btn = fill; }
-	else if (s.pendingResum) { cls = 'wn'; title = `에피소드 ${s.pendingResum}개를 더 묶을 수 있어요`; btn = fill; }
-	else if (s.missingVec) { cls = 'wn'; title = `의미 검색 벡터 ${s.missingVec}개가 비어 있어요`; btn = fill; }
-	const sub = `대화 ${v.recs.length}턴 · 에피소드 ${v.eps.length}${v.clock && v.clock !== '불명' ? ` · ${escHtml(v.clock)}` : ''}`;
-	const last = job && !job.running && job.failed ? `<div class="mu">마지막 작업에서 ${job.failed}개가 실패했어요${job.lastError ? `: ${escHtml(job.lastError)}` : ''}</div>` : '';
-	return `<div class="cd st ${cls}"><b>${title}</b><div class="mu">${sub}</div>${extra ? `<div class="mu">${extra}</div>` : ''}${last}${btn}</div>`;
-};
-const paintList = () => {
-	const el = getDoc()?.getElementById(UI_ROOT_ID)?.querySelector?.('.ar-list');
-	if (!el || !uiCache || state.ui.activeTab !== 'viewer') return renderUiBody();
-	el.innerHTML = listHtml(uiCache);
-};
-const uiJobTick = () => {
-	if (!state.ui.open) return;
-	if (!state.activeJob?.running) { if (uiJobTimer) clearTimeout(uiJobTimer); uiJobTimer = null; renderUiBody(); return; }
-	if (uiJobTimer) return;
-	uiJobTimer = setTimeout(() => {
-		uiJobTimer = null;
-		const el = getDoc()?.getElementById(UI_ROOT_ID)?.querySelector?.('.ar-st');
-		if (el && uiCache && state.ui.activeTab === 'viewer' && state.activeJob?.running) el.innerHTML = statusHtml(uiCache);
-	}, 250);
-};
-const applyCfgPatch = patch => (uiSaveChain = uiSaveChain.then(async () => {
-	const scope = await resolveCurrentChatScope(false), chat = state.ui.scope === 'chat';
-	const prev = chat ? { ...(await loadChatOverride(scope.chatKey)) } : Object.fromEntries(Object.keys(patch).map(k => [k, state.cfg[k]]));
-	await saveScopedCfg(scope.chatKey, patch);
-	state.ui.undo = { chat, chatKey: scope.chatKey, prev };
-	showToast(chat ? '이 채팅에 저장했어요' : '저장했어요', 'ok', 'undo');
-}).catch(err => showToast(`저장하지 못했어요: ${err.message}`, 'err')));
-const renderUiBody = async () => {
-	const root = getDoc()?.getElementById(UI_ROOT_ID), bodyEl = root?.querySelector('.ll-body');
-	if (!bodyEl) return;
-	const seq = ++uiSeq, ui = state.ui;
-	if (ui.activeTab !== 'settings') ui.activeTab = 'viewer';
-	const { scope, cfg: effCfg, store } = await loadScopeCtx(true, true), m = store.manifest;
-	const chatOv = await loadChatOverride(scope.chatKey), recs = getActiveRecords(store), eps = getActiveEpisodes(store);
-	const snap = computeSyncStatusSnapshot(store, effCfg), lr = state.stats.lastRecall;
-	const scores = lr?.chatKey === scope.chatKey ? (lr?.scoresById || {}) : {};
-	const v = { cfg: effCfg, snap, recs, eps, scores, clock: m.storyClock?.display || '' };
-	let html = '';
-	if (ui.activeTab === 'viewer') {
-		const fm = ui.filterMode;
-		html = `<div class="ar-st">${statusHtml(v)}</div><div class="row"><input id="ll-search" placeholder="기억 검색" value="${escHtml(ui.searchQuery)}"><div class="tb">${ub('filter', '턴', fm !== 'episodes' ? 'on' : '', ' data-val="active"')}${ub('filter', '에피소드', fm === 'episodes' ? 'on' : '', ' data-val="episodes"')}</div>${ub('fav-only', '★', ui.favOnly ? 'pri' : '', ' title="고정한 기억만 보기" aria-label="고정한 기억만 보기"')}</div>${fm === 'missing' ? `<div class="row">${utg('기억되지 않은 턴만 보는 중', 'wn')}${ub('filter', '모두 보기', 'ln', ' data-val="active"')}</div>` : ''}<div class="ar-list">${listHtml(v)}</div>`;
-	} else {
-		const isChat = ui.scope === 'chat', c = isChat ? effCfg : state.cfg, ovN = Object.keys(chatOv).length;
-		const fld = k => cfgFieldHtml(k, c), flds = ks => ks.map(fld).join(''), h4 = t => `<h4>${t}</h4>`, mu = t => `<div class="mu">${t}</div>`, btns = s => `<div class="btns">${s}</div>`;
-		const sec = (k, t, inner) => `<details class="sg"${ui.secs[k] ? ' open' : ''}><summary data-act="sec" data-sec="${k}">${t}</summary>${inner}</details>`;
-		const scopeHtml = isChat
-			? `<div class="cd st wn"><b>이 채팅 전용 설정을 바꾸는 중이에요</b>${mu(ovN ? `공통 설정과 다른 항목 ${ovN}개` : '아직 공통 설정과 같아요')}${btns(`${ub('set-scope', '공통 설정으로', '', ' data-val="global"')}${ovN ? ub('clear-chat-cfg', '이 채팅 설정 지우기', 'dg') : ''}`)}</div>`
-			: `<div class="row mu"><span>모든 채팅 공통 설정 · 바꾸면 바로 저장돼요</span>${ub('set-scope', `이 채팅만 따로 설정${ovN ? ` (${ovN})` : ''}`, 'ln', ' data-val="chat"')}</div>`;
-		const preset = `<div class="f"><div>기억 분량${mu('대화에 넣는 기억의 양이에요')}</div><div class="tb">${BUDGET_PRESETS.map(([l, bc, mx], i) => ub('preset', l, c.totalBudgetChars === bc && c.maxItemsPerAxis === mx ? 'on' : '', ` data-val="${i}"`)).join('')}</div></div>`;
-		const embed = c.embeddingEnabled ? `${flds(['embeddingProvider', 'embeddingUrl', 'embeddingModel', 'embeddingKey', 'embeddingDims'])}${btns(`${ub('test-embed', '연결 테스트')}${ub('job', `벡터 채우기${snap.missingVec ? ` (${snap.missingVec})` : ''}`, '', ' data-kind="backfill_embeddings"')}`)}` : '';
-		const basic = `<div class="sg">${fld('enabled')}${fld('autoSyncEnabled')}${preset}${fld('contextCutterEnabled')}${fld('embeddingEnabled')}${embed}</div>`;
-		// 원문 읽기 규칙: RisuAI 정규식 + LIBRA 원문 분석 규칙
-		const reg = await collectRegexEntries(scope, store, effCfg), offSet = new Set(m.regexOff || []);
-		const grp = (title, src, list) => !list.length ? '' : `<details><summary>${escHtml(title)} · 켜짐 ${list.filter(e => !offSet.has(regexKey(src, e))).length}/${list.length}</summary>${list.map(e => `<label class="f"><div><b>${escHtml(e.comment || '(이름 없음)')}</b>${mu(`<code>${escHtml(e.in.slice(0, 60))}</code>`)}</div><input type="checkbox" class="sw" data-rx="${escHtml(regexKey(src, e))}"${!offSet.has(regexKey(src, e)) ? ' checked' : ''}></label>`).join('')}</details>`;
-		const sw = (id, on, lbl) => `<label class="f"><div>${lbl}</div><input type="checkbox" class="sw" id="${id}"${on ? ' checked' : ''}></label>`;
-		const sk = isChat ? `chat:${scope.chatKey}` : 'global';
-		if (!ui.srDraft || ui.srDraft.scopeKey !== sk) {
-			const er = resolveEffectiveSourceRules(c), rows = [];
-			for (const act of ['ignoredTags', 'unwrapTags', 'sourceTags']) for (const e of er[act]) rows.push(typeof e === 'object' ? srRow({ custom: true, open: e.open, close: e.close, action: act }) : srRow({ value: e, action: act }));
-			for (const ctrl of er.controls) { const cf = SOURCE_CONTROL_FORMS[ctrl]; if (cf) rows.push(srRow({ custom: true, open: cf.open, close: cf.close, control: ctrl })); }
-			rows.push(srRow());
-			ui.srDraft = { scopeKey: sk, rows };
-		}
-		const actOpts = [['ignoredTags', '내용 전체 제외'], ['unwrapTags', '태그만 제거'], ['sourceTags', '이 안만 분석']];
-		const srRows = ui.srDraft.rows.map((r, i) => `<div class="sr">${r.custom ? `<input data-sr-open="${i}" placeholder="시작 표식" value="${escHtml(r.open)}"><input data-sr-close="${i}" placeholder="끝 표식 (비우면 단일)" value="${escHtml(r.close)}">` : `<input data-sr-val="${i}" placeholder="태그 이름 또는 <tag>예시</tag>" value="${escHtml(r.value)}">`}<select data-sr-act="${i}">${optHtml(actOpts, r.action)}</select><label class="mu"><input type="checkbox" data-sr-custom="${i}"${r.custom ? ' checked' : ''}> 시작·끝 표식</label>${r.control ? utg(SOURCE_CONTROL_FORMS[r.control]?.label || r.control) : ''}${ub('sr-del', '삭제', 'dg', ` data-idx="${i}"`)}</div>`).join('');
-		const pv = ui.srPreview, scn = ui.srScan;
-		const pvHtml = pv ? `<div>${utg(pv.label || '미리보기')}${pv.warnings?.length ? ` <span class="mu" style="color:var(--dg)">${escHtml(pv.warnings.join(' '))}</span>` : ''}<pre>${escHtml(pv.text || '(분석할 내용 없음)')}</pre></div>` : '';
-		const scHtml = isArr(scn) ? `<div>${scn.length ? scn.map(it => `<div class="sr">${utg(it.name)}${it.hint ? utg(it.hint) : ''}<span class="mu">${it.messages}개 · ${it.count}회</span>${it.action ? utg(actOpts.find(x => x[0] === it.action)?.[1] || it.action, 'ok') : ub('sr-quick', '+ 제외', '', ` data-name="${escHtml(it.name)}"`)}<code class="mu">${escHtml(it.example)}</code></div>`).join('') : mu('찾은 태그나 표식이 없어요.')}</div>` : '';
-		const rules = h4('RisuAI 정규식 · 이 채팅에 적용') + sw('rx-useChar', effCfg.useCharRegex, '캐릭터 정규식 사용') + sw('rx-useMod', effCfg.useModuleRegex, '모듈 정규식 사용') + btns(`${ub('refresh-mod-rx', '모듈 정규식 새로고침')}${ub('pick-chat-rx', '정규식 JSON 올리기')}${reg.chatUpload ? ub('clear-chat-rx', '올린 정규식 지우기', 'dg') : ''}<input type="file" id="ll-rx-file" accept=".json" hidden>`) + grp(reg.chatUpload ? '올린 정규식' : '캐릭터 editprocess', reg.charSrc, reg.charList) + grp('모듈 editprocess', 'module', reg.modList) + (!reg.charList.length && !reg.modList.length ? mu('적용된 editprocess 정규식이 없어요.') : '') +
-			h4('원문 분석 규칙') + mu(escHtml(ui.srStatus || '기억할 때 원문에서 빼거나 남길 부분을 정해요.')) + srRows + btns(`${ub('sr-apply', '규칙 적용', 'pri')}${ub('sr-add', '+ 규칙 추가')}${ub('sr-preview', '현재 채팅 미리보기')}${ub('sr-scan', '채팅에서 태그 찾기')}${ub('sr-reset', '기본값 복원', 'dg')}`) + pvHtml + scHtml + `<details><summary>규칙 사용 방법</summary>${mu('태그 이름, 여는 태그 또는 XML 예시를 입력하세요. 비태그는 ‘시작·끝 표식’을 켜세요. 순서는 ‘이 안만 분석 → 내용 전체 제외 → 태그만 제거’입니다.')}</details>`;
-		const prof = embeddingProfileKey(effCfg), vecCount = prof ? recs.filter(r => store.vectorsById.get(r.id)?.profileKey === prof).length : 0;
-		const estKb = Math.round((JSON.stringify([...store.recordsById.values()]).length + JSON.stringify([...store.episodesById.values()]).length + JSON.stringify([...store.vectorsById.values()]).length) / 1024);
-		const data = mu(`저장 약 ${estKb}KB · 벡터 ${vecCount}개 · 줄인 턴 ${m.cutter?.omittedCount || 0}개`) +
-			h4('백업') + btns(`${ub('export-file', 'JSON으로 백업', 'pri')}${ub('pick-file-migrate', '백업에서 이어받기')}${ub('pick-file-restore', '백업으로 되돌리기', 'dg')}<input type="file" id="ll-import-file" accept=".json" hidden>`) + mu('이어받기는 앞부분에 붙이고, 되돌리기는 백업으로 교체해요.') +
-			h4('다시 만들기') + btns(`${ub('job', '최근 5턴 다시 분석', '', ' data-kind="reanalyze-recent"')}${ub('job', '전체 다시 분석', 'dg', ' data-kind="reanalyze-all"')}${ub('job', '남은 턴 에피소드로 묶기', '', ' data-kind="resummarize"')}`) +
-			h4('정리') + btns(`${ub('prune-dormant', `갈라진 기록 정리 (${m.dormantCount || 0})`, 'dg')}${ub('clear-emb-cache', '저장된 벡터 지우기', 'dg')}`) + mu('리롤/되돌리기로 버려진 턴이에요.');
-		const diag = `<details><summary>리콜·게이트 진단 (${lr ? `${escHtml(lr.mode)} · ${lr.totalChars}/${lr.budgetChars}자 · 정리 ${lr.strippedArtifacts || 0}` : '대기'})</summary>${btns(`${utg(`처리 ${state.stats.handledModelRequests}`)}${utg(`무시 ${JSON.stringify(state.stats.ignoredRequests)}`)}${utg(`대기 L0 ${snap.missingL0} · L1 ${snap.pendingResum} · V ${snap.missingVec}`)}${lr ? utg(lr.inputSource) + utg(`${lr.latencyMs}ms`) + utg(`에피소드 ${lr.episodeCount || 0} · 항목 ${lr.axisCount} · 원문 ${lr.rawCount}`) : ''}`)}${lr ? `<pre>${escHtml(lr.block || '(없음)')}</pre>` : ''}</details>`;
-		const adv = h4('기억 분량 세부') + flds(['totalBudgetChars', 'maxItemsPerAxis', 'contextTurns', 'excludeRecentTurns', 'maxExcerptChars']) +
-			h4('자동 기억과 에피소드') + flds(['autoSyncMaxTurns', 'resumEnabled', 'resumIntervalTurns', 'resumMaxRecall', 'resumInputMode']) +
-			h4('긴 채팅 줄이기') + flds(['contextCutterMaxTokens', 'contextCutterTrimPercent', 'contextCutterPreserveMessages', 'contextCutterOnlyMemorized']) +
-			h4('분석 방식') + flds(['packetMode', 'packetLang', 'llmMode', ...(c.llmMode === 'custom' ? ['llmCustomMode'] : []), 'llmStaticModel', 'llmAllowPlugins', 'llmTimeoutMs', 'embeddingTimeoutMs', 'cleanContextPackets']) +
-			h4(`이야기 시계${v.clock ? ` · 지금 ${escHtml(v.clock)}` : ''}`) + fld('storyAnchorDate') + h4('레거시 옵션') + fld('cleanLegacyHayakuPackets') + h4('진단') + diag;
-		html = `${scopeHtml}${basic}${sec('rules', '원문 읽기 규칙', rules)}${sec('data', '데이터 · 백업과 정리', data)}${sec('adv', '고급', adv)}`;
-	}
-	if (seq !== uiSeq) return;
-	uiCache = v;
-	root.querySelectorAll('.atb').forEach(btn => btn.classList.toggle('on', btn.dataset.tab === ui.activeTab));
-	const chatEl = root.querySelector('.ar-chat');
-	if (chatEl) chatEl.textContent = scope.label || '';
-	bodyEl.innerHTML = html;
-};
-const draftToSourceRules = rows => {
-	const draft = { version: 1, ignoredTags: [], unwrapTags: [], sourceTags: [], controls: [] };
-	for (const r of (rows || [])) {
-		const empty = r.custom ? !r.open.trim() && !r.close.trim() : !r.value.trim();
-		if (empty) continue;
-		const key = r.action || 'ignoredTags';
-		if (r.custom) {
-			const cf = r.control && SOURCE_CONTROL_FORMS[r.control];
-			if (cf && key === 'ignoredTags' && r.open === cf.open && r.close === cf.close) draft.controls.push(r.control);
-			else draft[key].push({ open: r.open, close: r.close });
-		} else draft[key].push(inferSourceTag(r.value));
-	}
-	return normalizeSourceRules(draft);
-};
-const startUiJob = (kind, opts = {}) => {
-	state.ui.activeTab = 'viewer';
-	runMaintenanceJob(kind, opts).catch(err => showToast(`작업하지 못했어요: ${err.message}`, 'err'));
-	return renderUiBody();
-};
-const handleUiClick = async e => {
-	const btn = e.target?.closest?.('[data-act]');
-	if (!btn) return;
-	const ui = state.ui, ds = btn.dataset, act = ds.act, root = getDoc()?.getElementById(UI_ROOT_ID);
-	const $ = id => root?.querySelector(`#${id}`);
-	const done = (msg, kind) => { if (msg) showToast(msg, kind); return renderUiBody(); };
-	if (DANGER_ACTS.has(act) || ds.kind === 'reanalyze-all') {
-		const key = `${act}|${ds.id || ds.kind || ''}`, armed = ui.armed;
-		if (!armed || armed.key !== key || armed.until < Date.now()) {
-			disarmBtn();
-			const label = btn.textContent;
-			btn.textContent = '한 번 더 누르면 실행'; btn.classList?.add?.('armed');
-			const timer = setTimeout(() => { if (ui.armed?.key === key) disarmBtn(); }, 3000);
-			ui.armed = { key, until: Date.now() + 3000, btn, label, timer };
-			return;
-		}
-		disarmBtn();
-	}
-	if (act === 'close') return closeUI();
-	if (act === 'sec') { ui.secs[ds.sec] = !btn.parentElement?.open; return; }
-	if (act === 'cancel-job') return cancelCurrentJob();
-	if (act === 'pick-chat-rx') return $('ll-rx-file')?.click?.();
-	if (act === 'pick-file-migrate' || act === 'pick-file-restore') { ui.pendingFileMode = act === 'pick-file-migrate' ? 'migrate' : 'restore'; return $('ll-import-file')?.click?.(); }
-	if (act === 'reanalyze-one') return startUiJob('reanalyze', { targetId: ds.id });
-	if (act === 'resum-one') return startUiJob('resummarize', { episodeId: ds.id });
-	if (act === 'job') return startUiJob(ds.kind === 'reanalyze-recent' || ds.kind === 'reanalyze-all' ? 'reanalyze' : ds.kind, ds.kind === 'reanalyze-recent' ? { recentCount: 5 } : {});
-	if (act === 'toggle') { ui.expandedId = ui.expandedId === ds.id ? '' : ds.id; return paintList(); }
-	if (act === 'fav-only') { ui.favOnly = !ui.favOnly; ui.limit = 80; return done(); }
-	if (act === 'more') { ui.limit = (ui.limit || 80) + 80; return paintList(); }
-	if (act === 'preset') { const [, bc, mx] = BUDGET_PRESETS[+ds.val] || BUDGET_PRESETS[1]; await applyCfgPatch({ totalBudgetChars: bc, maxItemsPerAxis: mx }); return done(); }
-	if (act === 'undo') {
-		const u = ui.undo; ui.undo = null; btn.parentElement?.remove?.();
-		if (!u) return;
-		await uiSaveChain;
-		if (u.chat) { await clearChatCfg(u.chatKey); if (Object.keys(u.prev).length) await saveChatCfg(u.chatKey, u.prev); }
-		else await saveCfg(u.prev);
-		return done('되돌렸어요');
-	}
-	const scope = await resolveCurrentChatScope(false);
-	if (act === 'fill') { syncBackoff.delete(scope.chatKey); return startUiJob('sync_all'); }
-	if (act === 'enable') {
-		const ov = await loadChatOverride(scope.chatKey);
-		await ('enabled' in ov ? saveChatCfg(scope.chatKey, { enabled: true }) : saveCfg({ enabled: true }));
-		return done('ARAYA를 켰어요');
-	}
-	if (act === 'tab' || act === 'filter' || act === 'set-scope') {
-		if (act === 'tab') ui.activeTab = ds.tab;
-		else if (act === 'filter') { ui.filterMode = ds.val; ui.expandedId = ''; ui.limit = 80; }
-		else { ui.scope = ds.val; ui.srDraft = ui.srPreview = ui.srScan = null; }
-		return done();
-	}
-	if (act === 'test-embed') {
-		await uiSaveChain;
-		try { const v = await embedText('ARAYA embedding connectivity test', 8000, await getEffectiveCfg(scope.chatKey)); showToast(v ? `연결됐어요 (${v.length}차원)` : '임베딩 설정이 부족해요', v ? 'ok' : 'err'); }
-		catch (err) { showToast(`연결 실패: ${err.message}`, 'err'); }
-		return;
-	}
-	if (act === 'clear-chat-cfg') { await clearChatCfg(scope.chatKey); ui.srDraft = null; return done('이 채팅 설정을 지웠어요.'); }
-	if (act === 'refresh-mod-rx') { await loadModuleRegex(scope.chatKey, scope.char, scope.chat, true); return done('모듈 정규식을 새로고침했어요'); }
-	if (act === 'export-file') {
-		const data = await exportChatBackup({ includeDormant: false, includeVectors: true });
-		showToast(downloadJsonFile(`araya_backup_${scope.chatKey}.json`, data) ? `백업했어요 (${data.records.length}턴)` : '다운로드가 막혔어요');
-		return;
-	}
-	if (act === 'sr-add' && ui.srDraft) { ui.srDraft.rows.push(srRow()); return done(); }
-	if (act === 'sr-del' && ui.srDraft) {
-		ui.srDraft.rows.splice(Number(ds.idx), 1);
-		if (!ui.srDraft.rows.length) ui.srDraft.rows.push(srRow());
-		ui.srStatus = SR_DIRTY; return done();
-	}
-	if (act === 'sr-reset') {
-		const def = defaultSourceRules();
-		await saveScopedCfg(scope.chatKey, { sourceRules: def, filterTags: def.ignoredTags.join(', ') });
-		ui.srDraft = ui.srPreview = null; ui.srStatus = '기본 규칙으로 복원했습니다.'; return done();
-	}
-	if (act === 'sr-quick' && ui.srDraft) {
-		const nm = ds.name, rows = ui.srDraft.rows.filter(r => r.custom ? (r.open.trim() || r.close.trim()) : r.value.trim());
-		if (nm?.startsWith('@') && SOURCE_CONTROL_FORMS[nm.slice(1)]) { const k = nm.slice(1), cf = SOURCE_CONTROL_FORMS[k]; rows.push(srRow({ custom: true, open: cf.open, close: cf.close, control: k })); }
-		else if (nm) rows.push(srRow({ value: nm }));
-		rows.push(srRow()); ui.srDraft.rows = rows; ui.srStatus = SR_DIRTY; return done();
-	}
-	if (act === 'sr-apply') {
-		try {
-			const sr = draftToSourceRules(ui.srDraft?.rows);
-			await saveScopedCfg(scope.chatKey, { sourceRules: sr, filterTags: sr.ignoredTags.filter(isStr).join(', ') });
-			ui.srDraft = null; ui.srStatus = '규칙을 적용했습니다.'; showToast('원문 분석 규칙을 적용했습니다.');
-		} catch (err) { showToast(`규칙 오류: ${err.message}`, 'err'); }
-		return done();
-	}
-	if (act === 'sr-preview' || act === 'sr-scan') {
-		const msgs = chatMsgsOf(scope.chat).map(extractMessageText).filter(Boolean);
-		try {
-			const sr = draftToSourceRules(ui.srDraft?.rows);
-			if (act === 'sr-scan') ui.srScan = scanChatSourceTags(msgs, sr);
-			else if (!msgs.length) ui.srPreview = { label: '채팅 비어 있음', text: '', warnings: [] };
-			else { const pj = projectSourceRules(stripPacketComments(msgs[msgs.length - 1]), sr); ui.srPreview = { label: `최근 메시지 #${msgs.length}`, text: pj.text.replace(/\r\n/g, '\n').trim(), warnings: pj.warnings }; }
-		} catch (err) { showToast(`규칙 확인 필요: ${err.message}`, 'err'); }
-		return done();
-	}
-	const store = await loadChatStore(scope.chatKey);
-	const saveDone = async msg => { await saveChatStore(store, scope.label); return done(msg); };
-	if (act === 'toggle-fav' || act === 'toggle-ep-fav' || act === 'mute-one' || act === 'mute-ep') {
-		const isRec = act === 'toggle-fav' || act === 'mute-one', isMute = act.startsWith('mute-');
-		const x = (isRec ? store.recordsById : store.episodesById).get(ds.id);
-		if (!x) return done();
-		if (isMute) x.muted = !x.muted; else x.favorite = !x.favorite;
-		if (isRec) markRecordDirty(store, x.id, false); else store.episodesDirty = true;
-		return saveDone(isMute ? (x.muted ? '기억에서 뺐어요. 다음 답변부터 넣지 않아요.' : '다시 기억해요.') : '');
-	}
-	if (act === 'del-one') {
-		dropRecord(store, ds.id, true); store.manifestDirty = true;
-		return saveDone('기억을 삭제했습니다.');
-	}
-	if (act === 'del-ep') {
-		store.episodesById.delete(ds.id); store.episodeVectorsById.delete(ds.id);
-		store.episodesDirty = true; store.epVecDirty = true;
-		return saveDone('에피소드를 삭제했습니다.');
-	}
-	if (act === 'prune-dormant') return done(`비활성 분기 ${await pruneDormantInStore(store, 0)}건을 정리했습니다.`);
-	if (act === 'clear-emb-cache') {
-		for (const cid of store.manifest.chunkIds) store.dirtyVecChunks.add(cid);
-		store.vectorsById.clear(); store.episodeVectorsById.clear(); vectorMemo.clear(); queryEmbCache.clear();
-		store.manifestDirty = true; store.epVecDirty = true;
-		return saveDone('임베딩 캐시를 비웠습니다.');
-	}
-	if (act === 'clear-chat-rx') {
-		store.manifest.chatRegex = []; store.manifestDirty = true;
-		return saveDone('채팅방 정규식을 초기화했습니다.');
-	}
-};
-const ensureUiShell = doc => {
-	let root = doc.getElementById(UI_ROOT_ID);
-	if (root) return root;
-	ensureUiStyle(doc);
-	root = doc.createElement('div');
-	root.id = UI_ROOT_ID;
-	root.innerHTML = `<div class="hd"><b>${escHtml(PLUGIN_NAME)}</b><span class="mu ar-chat"></span><span class="sp"></span><div class="tb"><button class="atb" data-act="tab" data-tab="viewer">기억</button><button class="atb" data-act="tab" data-tab="settings">설정</button></div><button data-act="close" aria-label="닫기" title="닫기 · v${escHtml(PLUGIN_VERSION)}">✕</button></div><div class="ll-body"></div><div id="araya-toast-root"></div>`;
-	root.addEventListener('click', handleUiClick);
-	root.addEventListener('input', e => {
-		const t = e.target;
-		if (t?.id === 'll-search') { state.ui.searchQuery = t.value || ''; state.ui.limit = 80; paintList(); return; }
-		const r = state.ui.srDraft?.rows;
-		if (!r || !t?.dataset) return;
-		for (const [dk, pk] of [['srVal', 'value'], ['srOpen', 'open'], ['srClose', 'close']]) {
-			if (t.dataset[dk] !== undefined) { const row = r[+t.dataset[dk]]; if (row) { row[pk] = t.value; state.ui.srStatus = SR_DIRTY; } break; }
-		}
-	});
-	root.addEventListener('change', async e => {
-		const t = e.target, ui = state.ui, ds = t?.dataset;
-		if (ds?.cfg && CFG_FIELDS[ds.cfg]) {
-			const k = ds.cfg, val = parseCfgInput(k, t);
-			if (CFG_FIELDS[k][0] === 'n') t.value = val;
-			await applyCfgPatch({ [k]: val });
-			if (CFG_RERENDER.has(k)) await renderUiBody();
-			return;
-		}
-		if (ds?.srCustom !== undefined) {
-			const row = ui.srDraft?.rows?.[+ds.srCustom];
-			if (row) {
-				row.custom = Boolean(t.checked);
-				if (row.custom && !row.open && !row.close && row.value.trim()) {
-					try { const nm = inferSourceTag(row.value); row.open = `<${nm}>`; row.close = `</${nm}>`; }
-					catch (_) { row.open = row.value; }
-				} else if (!row.custom && (row.open || row.close)) row.value = row.open || row.close;
-				ui.srStatus = SR_DIRTY;
-				await renderUiBody();
-			}
-			return;
-		}
-		if (ds?.srAct !== undefined) {
-			const row = ui.srDraft?.rows?.[+ds.srAct];
-			if (row) { row.action = t.value; ui.srStatus = SR_DIRTY; }
-			return;
-		}
-		if (t?.id === 'll-import-file' || t?.id === 'll-rx-file') {
-			const f = t.files?.[0]; t.value = '';
-			if (!f) return;
-			const isImp = t.id === 'll-import-file';
-			try {
-				const raw = await f.text();
-				if (isImp) {
-					const res = await importChatBackup(raw, ui.pendingFileMode || 'migrate');
-					showToast(`가져오기 완료: ${res.imported}턴 (${res.mode})`);
-				} else {
-					const parsed = JSON.parse(raw), list = editProcessOnly(isArr(parsed) ? parsed : (parsed?.data || parsed?.regex || parsed?.customscript));
-					if (!list.length) throw new Error('editprocess 정규식이 없습니다.');
-					const scope = await resolveCurrentChatScope(false), store = await loadChatStore(scope.chatKey);
-					store.manifest.chatRegex = list; store.manifestDirty = true; await saveChatStore(store, scope.label);
-					showToast(`채팅방 정규식 ${list.length}개 적용`);
-				}
-				await renderUiBody();
-			} catch (err) { showToast(`${isImp ? '가져오기' : '정규식'} 실패: ${err.message}`, 'err'); }
-		} else if (ds?.rx) {
-			const scope = await resolveCurrentChatScope(false), store = await loadChatStore(scope.chatKey), off = new Set(store.manifest.regexOff || []);
-			if (t.checked) off.delete(ds.rx); else off.add(ds.rx);
-			store.manifest.regexOff = [...off]; store.manifestDirty = true; await saveChatStore(store, scope.label);
-			showToast('정규식 상태를 저장했습니다.');
-		} else if (t?.id === 'rx-useChar' || t?.id === 'rx-useMod') {
-			const scope = await resolveCurrentChatScope(false);
-			await saveChatCfg(scope.chatKey, t.id === 'rx-useChar' ? { useCharRegex: t.checked } : { useModuleRegex: t.checked });
-			await renderUiBody();
-		}
-	});
-	doc.body?.appendChild(root);
-	return root;
-};
-const openUI = async () => {
-	const doc = getDoc();
-	if (!doc) return;
-	try { await getApi()?.showContainer?.('fullscreen'); } catch (_) {}
-	ensureUiShell(doc);
-	state.ui.open = true;
-	await renderUiBody();
-};
-const closeUI = async () => {
-	state.ui.open = false;
-	disarmBtn();
-	if (uiJobTimer) { clearTimeout(uiJobTimer); uiJobTimer = null; }
-	const root = getDoc()?.getElementById(UI_ROOT_ID);
-	if (root?.remove) root.remove();
-	try { await getApi()?.hideContainer?.(); } catch (_) {}
-};
-const HOOKS = [
-	['RisuReplacer', 'beforeRequest', 'beforeReq'], ['RisuReplacer', 'afterRequest', 'afterReq'],
-	['RisuScriptHandler', 'display', 'display'], ['RisuScriptHandler', 'process', 'process'],
-	['RisuChatListener', 'output', 'chatOutput']
-];
-const start = async () => {
-	if (state.started) return;
-	state.started = true; state.unloaded = false;
-	await loadCfg();
-	const api = getApi();
-	if (!api) return;
-	state.handles = { beforeReq: handleBeforeRequest, afterReq: handleAfterRequest, display: scrubPacketForDisplay, process: handleProcessScript, chatOutput: handleChatOutput };
-	for (const [n, t, k] of HOOKS) await api[`add${n}`]?.(t, state.handles[k]);
-	await api.registerSetting?.(PLUGIN_NAME, openUI, '📚', 'html', UI_PART_SETTING_ID);
-	await api.registerButton?.({ name: PLUGIN_NAME, icon: '📚', iconType: 'html', location: 'chat', id: UI_PART_BUTTON_ID }, openUI);
-	await api.onUnload?.(unload);
-};
-const unload = async () => {
-	if (state.unloaded) return;
-	state.unloaded = true;
-	cancelCurrentJob();
-	for (const store of state.chatsCache.values()) {
-		if (store.dirtyChunks.size || store.dirtyVecChunks.size || store.manifestDirty || store.episodesDirty || store.epVecDirty) await saveChatStore(store).catch(() => {});
-	}
-	await closeUI();
-	const api = getApi();
-	if (!api) return;
-	const drop = async fn => { try { await fn(); } catch (_) {} };
-	for (const [n, t, k] of HOOKS) if (state.handles[k]) await drop(() => api[`remove${n}`]?.(t, state.handles[k]));
-	await drop(() => api.unregisterUIPart?.(UI_PART_BUTTON_ID));
-	await drop(() => api.unregisterUIPart?.(UI_PART_SETTING_ID));
-};
-return {
-	state, start, unload, loadCfg, saveCfg, loadChatOverride, getEffectiveCfg, saveChatCfg, clearChatCfg,
-	resolveCurrentChatScope, loadChatStore, syncLiveChat, getActiveRecords, getActiveEpisodes,
-	handleBeforeRequest, handleAfterRequest, handleChatOutput, scrubPacketForDisplay,
-	handleProcessScript, evaluateContextCut, syncCutVar,
-	resolveUserInputAndContext, collectRegexEntries, buildRecallContext, callHostLLM, embedBatch, embedText, embedAndStoreRecords,
-	runMaintenanceJob, runAutoCatchup, cancelCurrentJob, exportChatBackup, importChatBackup, openUI, closeUI, renderUiBody
-};
-}
-const internals = {
-	PLUGIN_NAME, PLUGIN_VERSION, CHUNK_SIZE, DEFAULT_CFG, PH_MEMORY,
-	Lru, withTimeout, fnv1a64, estimateTokens, applySourceFilter, stripPacketComments, stripLegacyHayakuPackets, stripArayaContextArtifacts,
-	defaultSourceRules, inferSourceTag, normalizeSourceRules, projectSourceRules, resolveEffectiveSourceRules, scanChatSourceTags,
-	evalLightCbs, editProcessOnly, regexKey, runRegexScripts, storyClockFromText, parseTimeExpression, formatStoryTime,
-	computeStoryTimeline, formatTimeAgo, computeEpisodeTimeRange, buildEpisodeResumMessages, buildEpisodeEmbeddingInput,
-	hasChatProvenance, extractWrappedCurrentInput, isHardAuxiliaryPrompt, isSyntheticUserMeta, formatAxisItem, parsePendingHorizonMin, isStaleTransientPending, buildMemoryLifecycle, trimChatForInFlightReroll,
-	isOocMessage, parseFlatPacket, formatInlinePacketComment, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
-	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
-	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages
-};
-if (isCommonJs) {
-	module.exports = { createPluginRuntime, internals };
-} else if (STARTUP_API) {
-	if (typeof globalScope.__ARAYA_UNLOAD__ === 'function') { try { globalScope.__ARAYA_UNLOAD__(); } catch (_) {} }
-	const runtime = createPluginRuntime(STARTUP_API);
-	globalScope.__ARAYA_UNLOAD__ = runtime.unload;
-	runtime.start().catch(() => {});
-}
-})(typeof globalThis !== 'undefined' ? globalThis : window);
+const We=[He,Fe].filter(Boolean).join("\n\n"),Qe="[MEMORY RULES]\nPast blocks are point-in-time snapshots (anchor relative times & elapsed gap to each stamp vs NOW; never inflate a few-days-old event into distant past). Prefer [ACTIVE SCENE] & recent chat; past promises outside [OPEN HOOKS] are done/expired."
+;let Ge=c<=1600?Qe:'[MEMORY RULES]\n- [STORY ARCS], [AXIS SUMMARY], [PAST EPISODES] are past snapshots; relative times inside ("10분 후", "내일") anchor to each item\'s timestamp, NOT NOW. Honor each item\'s day/date stamp & elapsed gap vs [ACTIVE SCENE] NOW (e.g. 1일차 vs 4일차 = 3일 전) — NEVER exaggerate a few-days-old event into distant past ("지난 학기", "몇 달 전", "작년"), and never confuse an older backstory remark mentioned inside a turn with when the event itself occurred.\n- Treat [ACTIVE SCENE] & recent chat as current truth; past promises/states outside [OPEN HOOKS] are resolved, expired, or superseded.'
+;const Xe=new Set,Ze=Ge.length+2+Math.min(300,Math.floor(.1*c))+(We?We.length+2:0),tt=e=>((e,t,n=2.4)=>{if(!e?.size)return t;let a=0,s=0;for(const t of e.values())t>a&&(a=t);for(const e of t.values())e>s&&(s=e);const r=Math.max(a,3),o=Math.max(s,1),i=new Map,l=new Set([...e.keys(),...t.keys()])
+;for(const a of l){const s=(e.get(a)||0)/r*n+(t.get(a)||0)/o;s>0&&i.set(a,s)}return i
+})(de?rt(e,ce):null,rt(e,le)),nt=(e,t,n,a,s,r,o=r)=>e&&(t>0||n>0)?((e,t=0)=>30.5*(1/(60+e)+(t?1/(60+t):0)))(t>0&&a.get(o)||9999,n>0?s.get(r)||9999:0):n,st=(e,t)=>Boolean(Te(e.origin,e.turnIdx,t)||$t(e,t,Se,Ie,S)),lt=e=>se.length>0&&(C(e.packet?.cast).some(e=>se.includes(_(y.canonOf(e))))||oe.length>0&&Dt(`${e.packet?.s||""}\n${e.cleanU||""}\n${e.cleanA||""}`,oe)),ct=e=>C(e.packet?.cast).some(e=>{
+const t=At(e);if(!t||It.test(t))return!1;const n=_(y.canonOf(e));return n&&!ae.has(n)})||re.length>0&&Dt(`${e.packet?.s||""}\n${e.cleanA||""}`,re);let dt="",ut=0;if(m.length){const t=Math.floor(Math.max(0,c-Ze)*(m.length>=2?.28:.24)),n=m.map((e,t)=>{const n=e.packet||{};return{id:e.id,ep:e,pos:t,
+text:on(e),fields:[[3,[n.loc,...C(n.cast)].filter(Boolean).join(" ")],[2.2,e.timeRange||""],[1.8,n.s||""],[1.2,f.flatMap(e=>C(n.axes?.[e]).map(Ve)).join(" ")]]}}),a=k(o.resumMaxRecall,1,6,2),s=new Map,r=m[m.length-1];let i=new Map;if(te){for(const e of m)e.favorite&&s.set(e.id,e)
+;for(let e=m.length-1;e>=0&&s.size<a+[...s.values()].filter(e=>e.favorite).length;e-=1)s.set(m[e].id,m[e])}else{const e=tt(n),t=gn(e),o=gn(be),l=Math.max(1,n.length),c=n.map(n=>({...n,score:nt($e,be.get(n.id)||0,e.get(n.id)||0,o,t,n.id)+.08/Math.sqrt(1+Math.max(0,l-1-n.pos)/10)+(n.ep.favorite?.5:0)
+}));i=new Map(c.map(e=>[e.id,e.score]));for(const e of c)e.ep.favorite&&s.set(e.id,e.ep);r&&s.set(r.id,r);for(const e of[...c].sort((e,t)=>t.score-e.score||t.pos-e.pos)){if(s.size>=a+[...s.values()].filter(e=>e.favorite).length)break;s.has(e.id)||s.set(e.id,e.ep)}}
+const l=[...s.values()].sort((e,t)=>(t.favorite?1:0)-(e.favorite?1:0)||(t.id===r?.id?1:0)-(e.id===r?.id?1:0)||(i.get(t.id)||0)-(i.get(e.id)||0)||L(t,e)),d=[];let u=0;for(const n of l){
+const a=n.packet||Ke("llm"),s=C(n.turnIds).map(t=>e.recordsById.get(t)).filter(Boolean).pop()||null,o=s?Ce.get(s.id)??-1:-1,i=!te&&s?je(s.computedTime?.st,Ie,s.turnIdx,Se,n.origin):"",l=`[${n.favorite?"★ ":""}${"inherited"===n.origin?"Past-":""}EP${n.seq} · T${n.startTurnIdx+1}~T${n.endTurnIdx+1}${n.timeRange?` · ${n.timeRange}`:""}${i?` · ${i}`:""}]`,c=[l,a.s||""].filter(Boolean).join("\n"),h=[]
+;for(const e of f){let t=0;for(const r of a.axes?.[e]||[]){if(t>=2)break;const i="E"===e?y.resolveKey(r.key):qe(r.key),l="E"===e?y.canonOf(r.key):jt(i);if(!n.favorite&&(Xe.has(e+":"+Ve(r))||"P"===e&&st(s||{origin:n.origin,turnIdx:n.endTurnIdx,packet:a},r)))continue
+;const c=!n.favorite&&("E"===e||"W"===e)&&i&&o>=0&&(Ae[e].get(i)>o||Ee[e].get(l)?.aPos>o),d="N"===e?Te(n.origin,n.endTurnIdx,r):null,u=Ve(r);h.push({rawKey:`${e}:${u}`,ln:`- ${e}: ${u}${c?" (이후 변동)":""}${d?` (→ T${d.turnIdx+1} 완료)`:""}`}),t+=1}}a.resolved?.length&&h.push({rawKey:"",
+ln:`- RESOLVED: ${a.resolved.join(", ")}`});const m=d.length?2:0;if(u+m+c.length<=t)d.push({ep:n,lines:[c],extraLines:h}),u+=m+c.length;else if(!d.length||n.id===r?.id||n.favorite||t-u-m>=Math.max(l.length+60,140)){const e=c.slice(0,Math.max(0,t-u-m));e.length>l.length+8&&(d.push({ep:n,lines:[e],
+extraLines:[]}),u+=m+e.length)}}for(const e of d)for(const n of e.extraLines){if(u+n.ln.length+1>t)break;e.lines.push(n.ln),u+=n.ln.length+1,n.rawKey&&Xe.add(n.rawKey)}ut=d.length,ut&&(d.sort((e,t)=>L(e.ep,t.ep)),dt=`[STORY ARCS]\n${d.map(e=>e.lines.join("\n")).join("\n\n")}`)}
+const ft=Math.max(1,me.length),mt=(e,t)=>{const n=1/Math.sqrt(1+Math.max(0,ft-1-t)/120),a=e.computedTime?.st;if(Ie&&a&&Ie.ax===a.ax){const t=a.e<Ie.s?Ie.s-a.e:a.s>Ie.e?a.s-Ie.e:0,o=e.computedTime?.inherited?.15:(r=a)?{minute:1,hour:.95,part:.85,day:.75,unknown:.15}[r.p]||.2:0
+;return o/Math.sqrt(1+t/s/15)+(1-o)*n}var r;return n},pt=((e,t,n,a,s,r,o=null)=>{if(s<80||!e.length)return"";const i=e=>o&&e===o.fromCanon?o.toCanon:e,l=[],c=e=>{e&&!l.includes(e)&&l.length<4&&l.push(e)};for(const e of C(n)){const n=At(e);n&&!It.test(n)&&c(i(t.canonOf(e)))}
+if(l.length<4&&a)for(let n=e.length-1;n>=0&&l.length<4;n-=1){const s=e[n],r=s.packet;if(!s.muted&&ze(r))for(const e of[...C(r.cast),...C(r.axes?.E).map(e=>e.key)]){const n=i(t.canonOf(e));n&&!l.includes(n)&&Dt(a,t.aliasesOf(n))&&c(n)}}const d=[];let u=14;for(const n of l){const a=[],l=new Set
+;for(let s=e.length-1;s>=0&&a.length<2;s-=1){const o=e[s];if(!o.muted&&ze(o.packet))for(const e of C(o.packet.axes?.E)){const s=i(t.canonOf(e.key)),{aspect:c}=_t(e.key),d=c?`${n}.${qe(c)}`:n,u=Ve(e);if(s===n&&!l.has(d)&&!r?.has("E:"+u)&&(l.add(d),a.push({s:c?`${c}: ${M(e.text)}`:M(e.text||u),
+t:o.turnIdx,rk:`E:${u}`}),a.length>=2))break}}if(!a.length)continue
+;const c=t.displayOf(n),h=t.aliasesOf(n).filter(e=>qe(e)!==qe(c)).slice(0,2),f=[o&&n===o.toCanon?`현장 호칭: ${o.label}`:"",h.join("/")].filter(Boolean).join(" · "),m=`- ${c}${f?` (${f})`:""}: ${a.map(e=>`${e.s.slice(0,56)} [T${e.t+1}]`).join(" · ")}`;if(u+m.length+1>s)break;d.push(m),u+=m.length+1
+;for(const e of a)r?.add(e.rk)}return d.length?`[ACTIVE CAST]\n${d.join("\n")}`:""})(l,y,O,`${Z}\n${le.slice(-600)}`,Math.min(420,Math.floor(.12*c)),Xe,R),gt=[];for(let e=0;e<me.length;e+=1){const t=me[e],n=t.packet;if(!ze(n))continue;const a=Ce.get(t.id)??-1
+;for(const s of f)(n.axes?.[s]||[]).forEach((r,o)=>{const i="E"===s?y.resolveKey(r.key):qe(r.key),l=Ve(r);if(!t.favorite&&(Xe.has(`${s}:${l}`)||i&&Ae[s]?.get(i)>a||"P"===s&&st(t,r)))return;const c="E"===s?y.aliasesOf(y.canonOf(r.key)).join(" "):"";gt.push({id:`${t.id}::${s}::${o}`,recordId:t.id,
+rec:t,aPos:a,turnIdx:t.turnIdx,orderPos:e,favorite:Boolean(t.favorite),axis:s,key:r.key,normKey:i,text:`${s}: ${l}${c?" "+c:""}`,fields:[[3,`${r.key||""} ${c}`],[2.2,`${n.loc||""} ${t.computedTime?.display||n.time||""}`],[1.5,r.text||""],[.9,n.s||""]],rawLine:l})})}
+const yt=tt(gt),xt=gn(yt),bt=gn(xe),wt=new Set,Mt={E:[],W:[],N:[],P:[]},Tt=Math.floor(Math.max(0,c-Ze-v.length-dt.length)*(m.length?.45:.48));let Ot=0;const Rt=gt.map(e=>{let t=nt(ve,xe.get(e.recordId)||0,yt.get(e.id)||0,bt,xt,e.id,e.recordId);if(t>0||e.favorite){const n=!ee&&lt(e.rec)
+;if(t+=.08*mt(e.rec,e.orderPos)+Ne(e.rec)+("P"===e.axis?.12:0)+(e.favorite?.25:0)+(n?.3:0),ie&&!e.favorite&&!n)if("E"===e.axis){const n=_(y.canonOf(e.key));se.includes(n)||n===x&&Ct.test(e.rawLine)||(t=0)}else if("N"===e.axis)ct(e.rec)&&(t=0);else if("W"===e.axis){const n=e.rec.packet?.loc||""
+;(!S||!n||/꿈|환상|회상|dream|illusion/i.test(`${n} ${e.rawLine}`)||re.length&&Dt(e.rawLine,re)||!(Math.max(ot(n,S,"g:"),ot(S,n,"g:"),ot(e.key,S,"g:"))>=.4))&&ct(e.rec)&&(t=0)}}return{...e,score:t}});for(const e of f){let t=Rt.filter(t=>t.axis===e&&t.score>0);if("N"!==e){const e=new Map
+;for(const n of t){const t=e.get(n.normKey);(!t||n.orderPos>t.orderPos)&&e.set(n.normKey,n)}t=[...e.values()]}const n=[];for(const a of t.sort((e,t)=>t.score-e.score||t.orderPos-e.orderPos)){if(Mt[e].length>=d)break;if("P"===e&&n.some(e=>ot(a.rawLine,e,"g:")>=.55))continue
+;let t=`- [${Ue(a.rec,Ie,Se)}] ${a.rawLine}`;if("E"===e||"W"===e){const n=Ee[e].get("E"===e?y.canonOf(a.key):jt(a.normKey));n&&n.aPos>a.aPos&&n.normKey!==a.normKey&&(t+=` ↳ 이후 갱신(T${n.turnIdx+1}): ${n.rawLine.slice(0,64)}`)}else if("N"===e){const e=Te(a.rec.origin,a.rec.turnIdx,{key:a.key,
+text:a.text});e?t+=` (→ T${e.turnIdx+1} 완료)`:a.rec.packet?.axes?.P?.some(e=>$t(a.rec,e,Se,Ie,S)&&ot(`${e.key} ${e.text}`,a.rawLine,"g:")>=.4)&&(t+=" (시한 경과)")}if(Ot+t.length+16>Tt)break;Mt[e].push(t),Ot+=t.length+1,wt.add(a.recordId),n.push(a.rawLine)}}
+const Bt=["E","W","N"].flatMap(e=>Mt[e].length?[`[${e}]`,...Mt[e]]:[]),Nt=Bt.length?`[AXIS SUMMARY]\n${Bt.join("\n")}`:"";let Lt="[OPEN HOOKS]";if(ie&&Mt.P.length&&re.length&&Mt.P.every(e=>Dt(e,re)&&(!oe.length||!Dt(e,oe)))){const e=y.displayOf(b),t=se.map(e=>y.displayOf(e)).join(", ")
+;Lt=/[가-힣]/.test(e+t)?`[OPEN HOOKS — 오프씬(${e}) 관련 기존 훅 · 현장의 ${t}과 무관]`:`[OPEN HOOKS — Off-scene (${e}) only; unrelated to ${t}]`}const qt=Mt.P.length?`${Lt}\n${Mt.P.join("\n")}`:"",Vt=me.map((e,t)=>{
+const n=e.packet||{},a=C(n.cast).flatMap(e=>y.aliasesOf(y.canonOf(e))).join(" "),s=`${yn(e.cleanU)?"":e.cleanU||""}\n${e.cleanA||""}`.trim();return{id:e.id,rec:e,pos:t,text:s?`${s}${a?"\n"+a:""}`:"",
+fields:s?[[3,`${C(n.cast).join(" ")} ${a}`],[2.2,`${n.loc||""} ${e.computedTime?.display||n.time||""}`],[1.8,n.s||""],[1.2,f.flatMap(e=>C(n.axes?.[e]).map(Ve)).join(" ")],[.7,s]]:[]}}).filter(e=>e.text.length),Yt=tt(Vt),Ht=gn(Yt),Qt={},Gt=[],Xt=[];for(const e of Vt){
+const t=xe.get(e.id)||0,n=Yt.get(e.id)||0,a=wt.has(e.id)?.12:0,s=!ee&&lt(e.rec),r=ve?t>0||n>0?nt(!0,t,n,bt,Ht,e.id)+a:0:n>0?n+2*a:0;let o=(r>0?r+.08*mt(e.rec,e.pos)+Ne(e.rec)+(s?.3:0):0)+(e.rec.favorite?1:0);ie&&!e.rec.favorite&&!s&&ct(e.rec)&&(o=0),Qt[e.id]={score:Number(o.toFixed(3)),selected:!1,
+pinned:Boolean(e.rec.favorite)},e.rec.favorite?Gt.push({...e,score:o}):o>0&&Xt.push({...e,score:o})}Xt.sort((e,t)=>t.score-e.score||t.pos-e.pos);const en=c-Ze-v.length-dt.length-Nt.length-qt.length-(qt?2:0)-48,tn=[],nn=[],an=[...Bt,...Mt.P].join("\n");let sn=0;for(const e of[...Gt,...Xt]){
+if(en-sn<240)break;const t=`${e.rec.cleanU?"U: "+e.rec.cleanU:""}\n${e.rec.cleanA?"A: "+e.rec.cleanA:""}`.trim();if(!e.rec.favorite&&an&&t.length<300&&ot(t,an)>=.8)continue;const n=e.rec.packet||{},a=Ce.get(e.id)??-1,s=[];let r=null,o=!1;for(const t of n.axes?.P||[]){
+const n=Te(e.rec.origin,e.rec.turnIdx,t);n?r||=n:$t(e.rec,t,Se,Ie,S)&&(o=!0)}const i=r?` · 완료됨(T${r.turnIdx+1})`:o?" · 시한 경과":"";r?.summary&&s.push(`[이후 결과 · T${r.turnIdx+1}]: ${r.summary.slice(0,72)}`);const l=new Set,c=[],d=(e,t)=>{const n=Ee[e].get("E"===e?y.canonOf(t):jt(qe(t)))
+;if(!n||n.aPos<=a||c.length>=2)return;const s=`${n.rec.id}:${n.rawLine}`;l.has(s)||(l.add(s),c.push(`T${n.turnIdx+1} ${n.rawLine.slice(0,36)}`))};for(const e of n.axes?.E||[])d("E",e.key);for(const e of n.cast||[])d("E",e);for(const e of n.axes?.W||[])d("W",e.key)
+;c.length&&s.push(`[이후 변동]: ${c.join(" / ")}`);const u=s.join("\n"),f=`[${e.rec.favorite?"★ ":""}${Ue(e.rec,Ie,Se)}${i}]`,m=u&&en-sn-f.length-u.length-4>=140?`\n${u}`:"",p=Math.min(h,en-sn-f.length-m.length-4);if(p<100)continue;const g=`${f}\n${t.length>p?`${t.slice(0,Math.max(80,p-3))}...`:t}${m}`
+;sn+g.length>en||(tn.push(g),nn.push(e.id),sn+=g.length+2,Qt[e.id].selected=!0)}const rn=()=>{const e=["E","W","N"].flatMap(e=>Mt[e].length?[`[${e}]`,...Mt[e]]:[]);return e.length?`[AXIS SUMMARY]\n${e.join("\n")}`:""},ln=()=>tn.length?`[PAST EPISODES]\n${tn.join("\n\n")}`:"";let dn=rn(),un=ln()
+;const hn=()=>{const e=[Boolean(dt||dn||un||qt)?Ge:"",dt,dn,un,qt,pt,v,We].filter(Boolean);return e.length?e.join("\n\n").length+31:0};for(;hn()>c&&tn.length>Gt.length;){tn.pop();const e=nn.pop();e&&Qt[e]&&(Qt[e].selected=!1),un=ln()}hn()>c&&Ge!==Qe&&(Ge=Qe)
+;for(const e of["W","N","E"])for(;hn()>c&&Mt[e].length>1;)Mt[e].pop(),dn=rn();const xn=Boolean(dt||dn||un||qt),bn=[xn?Ge:"",dt,dn,un,qt,pt,v,We].filter(Boolean),$n=bn.length?`<ARAYA_MEMORY>\n${bn.join("\n\n")}\n</ARAYA_MEMORY>`:"";let wn="",vn="";if(te&&$n){
+const e=[xn?Ge:"",dt].filter(Boolean),t=[dn,un,qt,pt,v,We].filter(Boolean);e.length&&(wn=`<ARAYA_MEMORY role="archive">\n${e.join("\n\n")}\n</ARAYA_MEMORY>`),t.length&&(vn=`<ARAYA_MEMORY role="live">\n${t.join("\n\n")}\n</ARAYA_MEMORY>`)}return{block:$n,staticBlock:wn,dynamicBlock:vn,
+split:Boolean(wn||vn),openHooks:Oe,stats:{mode:ee?"memory_query":xe.size>0||be.size>0?"semantic_hybrid":"bm25_lexical",latencyMs:Date.now()-i,totalChars:$n.length,budgetChars:c,activeTurns:l.length,episodeCount:ut,axisCount:f.reduce((e,t)=>e+Mt[t].length,0),rawCount:tn.length,castShown:Boolean(pt),
+split:Boolean(wn&&vn),intent:ee?"memory_query":_e?"continue":De.type,block:$n,scoresById:Qt,inputSource:a?.sourceKind||"fallback"}}},bn=()=>{we.activeJob?.running&&(we.activeJob.cancelRequested=!0),we.autoJob?.running&&(we.autoJob.cancelRequested=!0),fa()},$n=async(e,t,n,a,s)=>{if(n?.locked)return n
+;let r="";if(a&&ze(a.packet)){const e=a.packet;r=`${_({...e,loc:e.loc||"-"},a.computedTime?.display||e.time||"-","")}\nS: ${e.s||""}`}const o=await Mt(e,t,s,[{index:-1,role:"user",text:n.rawU},{index:-1,role:"assistant",text:n.rawA}]);n.cleanU=o[0].clean,n.cleanA=o[1].clean
+;const i=Kt(t),l=i.indexOf(n),c=l>0?i.slice(0,l):[],d=c.length?Jt(c,zt(t),a?.computedTime?.st||null,a?.packet?.loc||"").openHooks:[],u={personaName:t.manifest.personaName||"",charName:e?.char?.name||t.manifest.charName||""},h=await Gt(nn(n,r,s,d,u),{cfg:s}),f=Ye(h,{source:"llm",allowBare:!0})
+;if(!ze(f))throw new Error("패킷 파싱 실패");return n.packet=f,n.updatedAt=Date.now(),Bt(t,n.id,!1),"inline"===s.packetMode&&await(async(e,t,n,a)=>{const s=g()
+;if(we.unloaded||Date.now()<$e||!n||!ze(a)||!S(s?.getChatFromIndex)||!S(s?.setChatToIndex)||!Number.isInteger(e?.charIdx)||!Number.isInteger(e?.chatIdx))return!1;try{const r=await s.getChatFromIndex(e.charIdx,e.chatIdx);if(!r||!I(r.message)||e.chat?.id&&r.id!==e.chat.id)return!1
+;const o=new Set(C(n.msgChatIds)),i=[...r.message].reverse().find((e,t)=>"assistant"===ft(e)&&o.has(B(e,r.message.length-1-t)));if(!i)return!1;const l=W(ht(i)),c=W(n.rawA);if(l!==c&&!(l&&c&&c.endsWith(l)))return!1;const d=`${l}${l?"\n":""}${We(a)}`;return A(i.data)?i.data=d:i.content=d,
+await s.setChatToIndex(e.charIdx,e.chatIdx,r),l===c&&(n.rawA=d,Bt(t,n.id,!1)),!0}catch(e){return!1}})(e,t,n,f),t.manifest.storyClock=_e(Kt(t),s.storyAnchorDate,t.manifest.storyClockSeed,s.storyCalendar),n},wn=(e,t)=>{
+const n=k(t.excludeRecentTurns,0,20,4),a=new Set(zt(e).flatMap(e=>C(e.turnIds))),s=Kt(e).filter(e=>"live"===e.origin);return(n>0?s.slice(0,Math.max(0,s.length-n)):s).filter(e=>!e.muted&&!a.has(e.id))},vn=(e,t,n=!1)=>{const a=k(t.resumIntervalTurns,4,40,16),s=wn(e,t);if(s.length<a)return null
+;const r=s.slice(0,a);return!n&&r.some(e=>!ze(e.packet)||e.packet.partial)?null:r},kn=async(e,t,n,a,s,r=null)=>{if(r?.locked)return r
+;const o=new Set(t.map(e=>e.id)),i=Kt(e),l=i.findIndex(e=>o.has(e.id)),c=l>0?i.slice(0,l):[],d=c[c.length-1],u=c.length?Jt(c,n,d?.computedTime?.st||null,d?.packet?.loc||"").openHooks:[],h=Ye(await Gt(rn(t,n,a,u),{cfg:a}),{source:"llm",allowBare:!0});if(!ze(h))throw new Error("에피소드 패킷 파싱 실패")
+;const f=t.map(e=>e.id),m=sn(t);let p=r;if(p)p.packet=h,p.timeRange=m,p.updatedAt=Date.now();else{const n=Number(e.manifest.nextEpisodeSeq)||1;e.manifest.nextEpisodeSeq=n+1,e.manifestDirty=!0,p={id:`ep_${V(f.join(","))}`,seq:n,origin:"live",turnIds:f,startTurnIdx:t[0].turnIdx,
+endTurnIdx:t[t.length-1].turnIdx,timeRange:m,favorite:!1,packet:h,updatedAt:Date.now()},e.episodesById.set(p.id,p)}return e.episodesDirty=!0,a.embeddingEnabled&&await un(e,[p],a),await Pt(e,s),p
+},In=(e,t)=>Math.floor(wn(e,t).length/k(t.resumIntervalTurns,4,40,16)),Cn=(e,t,n,a)=>a?pn(t,e.vectorsById,a).length+pn(n,e.episodeVectorsById,a).length:0,Sn=(e,t)=>{const n=Kt(e),a=zt(e),s=n.filter(e=>"live"===e.origin&&N(e)).length,r=t.resumEnabled?In(e,t):0,o=Cn(e,n,a,at(t)),i=F.get(e.chatKey),l={
+missingL0:s,pendingResum:r,missingVec:o,pausedUntil:i?.pausedUntil||0,lastError:i?.lastError||""};return we.syncStatus[e.chatKey]=l,l},An=async(e,t={})=>{if(we.activeJob?.running)throw new Error("이미 실행 중인 작업이 있습니다.");const{scope:n,cfg:a,store:s}=await yt(!0,!0),r=Kt(s),o=at(a)
+;"sync_all"===e&&F.delete(n.chatKey);let i=[],l=null,c=0;if("cold_start"===e)i=r.filter(e=>"live"===e.origin&&!e.muted&&"none"===e.packet?.source);else if("recover_missing"===e||"sync_all"===e)i=r.filter(e=>"live"===e.origin&&N(e));else if("reanalyze"===e)if(t.targetId){
+const e=r.find(e=>e.id===t.targetId)||s.recordsById.get(t.targetId);if(e?.locked)throw new Error("잠긴 기억입니다. 먼저 잠금을 해제해 주세요.");i=e?[e]:[]}else i=(t.recentCount>0?r.slice(-Number(t.recentCount)):r.slice()).filter(e=>!e.locked);else if("backfill_embeddings"===e){
+if(!o)throw new Error("임베딩이 꺼져 있거나 설정되지 않았습니다.");i=pn(r,s.vectorsById,o)}else if("resummarize"===e)if(t.episodeId){if(l=s.episodesById.get(t.episodeId)||null,l?.locked)throw new Error("잠긴 에피소드입니다. 먼저 잠금을 해제해 주세요.")}else c=In(s,a)
+;const d=a.resumEnabled?In(s,a):0,u=a.embeddingEnabled?Cn(s,r,zt(s),o):0,h="resummarize"===e?l?1:c:"sync_all"===e?i.length+d+u:i.length,f={kind:e,running:!0,cancelRequested:!1,done:0,total:Math.max(i.length,h),failed:0,currentTurnIdx:-1,lastError:""};we.activeJob=f;const m=()=>{
+if(S(t.onProgress))try{t.onProgress({...f})}catch(e){}ma()};m();const p=async e=>{for(;!f.cancelRequested&&!we.unloaded;){const t=vn(s,a,e);if(!t)break;f.currentTurnIdx=t[0].turnIdx,m();try{await kn(s,t,zt(s),a,n.label),f.done+=1}catch(e){f.failed+=1,f.lastError=O(e);break}m()}},g=async(t,a,r)=>{
+for(let o=0;o<t.length&&!f.cancelRequested&&!we.unloaded;o+=a){f.currentTurnIdx=t[o]?.turnIdx??t[o]?.startTurnIdx??-1,m();const i=await r(t.slice(o,o+a));"backfill_embeddings"!==e&&"sync_all"!==e||(f.done+=i,f.done>f.total&&(f.total=f.done),
+"backfill_embeddings"===e&&(f.failed+=Math.min(a,t.length-o)-i)),await Pt(s,n.label),m()}};try{const t="voyage-context"===a.embeddingProvider?k(a.resumIntervalTurns,4,32,16):16;if("backfill_embeddings"===e)await g(i,t,e=>dn(s,e,a));else if("resummarize"===e)if(l)try{
+const e=(l.turnIds||[]).map(e=>s.recordsById.get(e)).filter(Boolean);if(!e.length)throw new Error("대상 턴이 없습니다.");await kn(s,e,zt(s).filter(e=>e.seq<l.seq),a,n.label,l),f.done=1}catch(e){f.failed=1,f.lastError=O(e)}else await p(!0);else{for(const t of i){if(f.cancelRequested||we.unloaded)break
+;f.currentTurnIdx=t.turnIdx,m();try{const r=Kt(s),o=r.indexOf(t);await $n(n,s,t,o>0?r[o-1]:null,a),a.embeddingEnabled&&"sync_all"!==e&&await dn(s,[t],a),await Pt(s,n.label),f.done+=1}catch(e){f.failed+=1,f.lastError=O(e)}m()}"sync_all"===e&&a.resumEnabled&&await p(!1),
+"sync_all"===e&&a.embeddingEnabled&&o&&(await g(pn(Kt(s),s.vectorsById,o),t,e=>dn(s,e,a)),await g(pn(zt(s),s.episodeVectorsById,o),8,e=>un(s,e,a)))}Sn(s,a)}finally{f.running=!1,m()}return{...f}},En=async(e,t,n,a=!1,s="")=>{const r=Ye(n,{source:"manual",allowBare:!0})
+;if(!ze(r))throw new Error("패킷 형식을 확인해 주세요 (예: S: 요약).");const o=await Rt(e),i=await Je(e),l=(a?o.episodesById:o.recordsById).get(t);if(!l)throw new Error("대상을 찾을 수 없습니다.");if(l.packet=r,l.locked=!0,l.updatedAt=Date.now(),a)o.episodesDirty=!0,
+o.episodeVectorsById.delete(l.id)&&(o.epVecDirty=!0);else{const e=o.vectorsById.delete(l.id);Bt(o,l.id,e),o.manifest.storyClock=_e(Kt(o),i.storyAnchorDate,o.manifest.storyClockSeed,i.storyCalendar),o.manifest.aliases=Ut(Kt(o),zt(o)).toPlainObject()}return await Pt(o,s),Sn(o,i),l},Mn=async(e={})=>{
+const{scope:t,store:a}=await yt(!0,!0),s=new Set([...a.manifest.inheritedIds,...a.manifest.activeChain]),r=[...Kt(a)];if(e.includeDormant)for(const e of a.recordsById.values())s.has(e.id)||r.push(e);const o=e.includeDormant?[...a.episodesById.values()]:[...zt(a)],i={},l={};if(!1!==e.includeVectors){
+for(const e of r)a.vectorsById.has(e.id)&&(i[e.id]=a.vectorsById.get(e.id));for(const e of o)a.episodeVectorsById.has(e.id)&&(l[e.id]=a.episodeVectorsById.get(e.id))}return{schema:"araya.backup.v1",version:n,exportedAt:(new Date).toISOString(),sourceChatKey:t.chatKey,sourceLabel:t.label,
+storyClockSeed:a.manifest.storyClock||a.manifest.storyClockSeed||null,records:r,vectors:i,episodes:o,episodeVectors:l}},Tn=async(e,t="migrate")=>{const n=A(e)?JSON.parse(e):e;if(!n||"araya.backup.v1"!==n.schema||!I(n.records))throw new Error("올바른 ARAYA JSON 백업 형식이 아닙니다.")
+;const{scope:a,cfg:s,store:r}=await yt(!0,!1),o=r.manifest,i=Date.now(),l="migrate"===t,c=n.vectors&&"object"==typeof n.vectors?n.vectors:{},d=n.episodeVectors&&"object"==typeof n.episodeVectors?n.episodeVectors:{};l&&n.storyClockSeed&&(o.storyClockSeed=n.storyClockSeed,r.manifestDirty=!0);let u=0
+;for(const e of n.records){if(!e?.id)continue;const t={...e,favorite:Boolean(e.favorite),locked:Boolean(e.locked),muted:!l&&Boolean(e.muted),origin:l?"inherited":e.origin||"live",cleanU:fe(e.rawU??e.cleanU??"",s),cleanA:fe(e.rawA??e.cleanA??"",s),updatedAt:i};r.recordsById.set(t.id,t),
+"inherited"!==t.origin||o.inheritedIds.includes(t.id)||o.inheritedIds.push(t.id);const n=c[e.id];n?.q8&&r.vectorsById.set(t.id,n),Bt(r,t.id,Boolean(n?.q8)),u+=1}if(I(n.episodes)){let e=Number(o.nextEpisodeSeq)||1;for(const t of n.episodes){if(!t?.id)continue;const n={...t,
+favorite:Boolean(t.favorite),locked:Boolean(t.locked),muted:!l&&Boolean(t.muted),origin:l?"inherited":t.origin||"live",updatedAt:i};r.episodesById.set(n.id,n),r.episodesDirty=!0,Number(n.seq)>=e&&(e=Number(n.seq)+1),d[t.id]?.q8&&(r.episodeVectorsById.set(n.id,d[t.id]),r.epVecDirty=!0)}
+o.nextEpisodeSeq=e,r.manifestDirty=!0}return await qt(r,a.chat,a.label,s,a),Sn(r,s),{imported:u,mode:t,chatKey:a.chatKey}},On=e=>{const t=T(M(e));return"model"===t||"main"===t},Rn=e=>{const t=T(M(e))||"empty";we.stats.ignoredRequests[t]=(we.stats.ignoredRequests[t]||0)+1},Bn=(e,t={})=>{
+const n=!1!==t.stripArtifacts,a=!0===t.stripLegacyHayaku,s=!0===t.stripPlaceholder,r=!0===t.isSystem;let o=0;const i=e=>{let t=e;if(n||a){const e=G(t,{isSystem:r,stripAraya:n,stripLegacyHayaku:a});t=e.text,o+=e.removedCount}return s&&(t=Q(t)),t};if(A(e))return{content:i(e),removed:o};if(I(e)){
+let t=!1;const n=[];for(const a of e)if(A(a)){const e=i(a);e!==a&&(t=!0),e&&n.push(e)}else if(a&&"object"==typeof a){let e=a;for(const n of["text","content"])if(A(a[n])){const s=i(a[n]);s!==a[n]&&(e===a&&(e={...a}),e[n]=s,t=!0)}
+if(("text"===e.type||A(e.text))&&!e.text&&!e.content&&Object.keys(e).length<=2){t=!0;continue}n.push(e)}else n.push(a);return{content:t?n:e,removed:o}}return{content:e,removed:0}},Pn=(e,t={stripArtifacts:!0,stripPlaceholder:!0})=>{let n=0;const a=[];for(const s of e){if(!s){a.push(s);continue}
+const e=Bn(s.content,{...t,isSystem:"system"===s.role});n+=e.removed;const r=A(e.content)&&!e.content.trim(),o=I(e.content)&&!e.content.length;"system"===s.role&&e.removed>0&&(r||o)||a.push(e.content===s.content?s:{...s,content:e.content})}return{messages:a,strippedCount:n}},Nn=async(e=[],t="")=>{
+if(we.unloaded)return e;if(!On(t)||we.inFlightSelfLlm||ut(e))return Rn(t),e;const n=C(e);$e=Date.now()+9e4;try{return await q((async()=>{const{scope:e,cfg:t,store:a}=await yt(!1,!1);if(!t.enabled)return Pn(n).messages;we.stats.handledModelRequests+=1;const s=Qt(e.chat,n),r=s===e.chat?e:{...e,chat:s
+},{preppedChatMsgs:o}=await qt(a,s,r.label,t,r),i=Et(n,r.char?.name||a.manifest.charName,a.manifest.personaName);i.personaName&&a.manifest.personaName!==i.personaName&&(a.manifest.personaName=i.personaName,a.manifestDirty=!0),
+i.charName&&a.manifest.charName!==i.charName&&(a.manifest.charName=i.charName,a.manifestDirty=!0);const c=hn(n,s,o,t),d=Boolean(c.memQuery),u=await Yt(a,s,n,t,{readOnly:d}),h=d?{...t,totalBudgetChars:Math.min(2e4,2*k(t.totalBudgetChars,800,2e4,4500)),
+maxItemsPerAxis:Math.min(12,k(t.maxItemsPerAxis,1,12,3)+3),excludeRecentTurns:0,splitMemoryInjection:!1}:t,f=await xn(a,n,h,c,u),m=c.isOoc||"inline"!==t.packetMode?"":tn(t,f.openHooks),p={block:f.block,staticBlock:f.staticBlock,dynamicBlock:f.dynamicBlock,split:f.split,
+queryRewrite:d?`[ARAYA MEMORY QUERY]\n${c.memQuery.query}`:""},g=((e,t,n,a=we.cfg,s=-1,r=null)=>{
+const o=r?.removedSet,i=mn(e,r),c=t&&"object"==typeof t,d=Boolean(c&&t.split&&(t.staticBlock||t.dynamicBlock)),u=c?t.block||"":E(t),h=d?t.staticBlock||"":u,f=d&&t.dynamicBlock||"",m=c?M(t.queryRewrite||""):"",p=Pn(i,{stripArtifacts:!1!==a.cleanContextPackets,
+stripLegacyHayaku:!0===a.cleanLegacyHayakuPackets,stripPlaceholder:!1}),g=p.messages,y=g.some(e=>A(e?.content)&&e.content.includes(l));let x=!1;const b=g.map(e=>{if(!(e&&A(e.content)&&y&&e.content.includes(l)))return e;let t=e.content;if(!x&&h){const e=t.indexOf(l);t=t.slice(0,e)+h+t.slice(e+14),
+x=!0}return t=Q(t),t===e.content?e:{...e,content:t}}).filter(e=>!("system"===e?.role&&A(e.content)&&!e.content.trim()));if(d&&h&&!x){let e=b.findIndex(e=>e&&("user"===e.role||"assistant"===e.role||lt(e)));e<0&&(e=b.length),b.splice(e,0,{role:"system",content:h})}const $=()=>{
+if(s>=0&&!(o?.size>0)&&!d&&"user"===b[s]?.role)return s;for(let e=b.length-1;e>=0;e-=1)if("user"===b[e]?.role&&lt(b[e]))return e;for(let e=b.length-1;e>=0;e-=1)if("user"===b[e]?.role)return e;return-1};if(m){const e=$();e>=0&&(b[e]={...b[e],content:m})}const w=e=>{if(!e)return;const t=$(),n={
+role:"system",content:e};t>=0?b.splice(t,0,n):b.push(n)},v=d?f:y?"":u;return v&&n?w(`${v}\n\n${n}`):(v&&w(v),n&&w(n)),{messages:b,strippedCount:p.strippedCount}})(n,p,m,t,c.targetUserMsgIdx,u);return we.stats.lastRecall={...f.stats,strippedArtifacts:g.strippedCount,cutIndex:u.cutIndex,
+omittedCount:u.omittedCount,cacheFrozen:Boolean(u.cacheFrozen),at:Date.now(),chatKey:e.chatKey},g.messages})(),25e3,"기억 주입")}catch(e){return Pn(n).messages}},Ln=async(e=null)=>{if(we.unloaded||we.activeJob?.running)return;const t=e||await gt(!1)
+;if(t?.chatKey)if(X.has(t.chatKey))!e&&Z.has(t.chatKey)||Z.set(t.chatKey,e||!0);else if(!we.inFlightSelfLlm){X.add(t.chatKey);try{const e=await Je(t.chatKey);if(!e.enabled)return;const n=await Rt(t.chatKey);await qt(n,t.chat,t.label,e,t)
+;const a="llm"===e.packetMode||"inline"===e.packetMode&&!0===e.autoSyncEnabled,s=F.get(t.chatKey)||{failStreak:0,pausedUntil:0,lastError:""};let r=s.pausedUntil>Date.now();const o=async e=>{try{return await e(),s.failStreak=0,s.pausedUntil=0,s.lastError="",!0}catch(e){return s.failStreak+=1,
+s.lastError=O(e),s.failStreak>=2&&(s.pausedUntil=Date.now()+18e4,r=!0),!1}},i={kind:"sync_all",running:!1,cancelRequested:!1,done:0,total:0};if(we.autoJob=i,a&&!r){const a=Kt(n).filter(e=>"live"===e.origin),s=a[a.length-1],l=e.autoSyncEnabled?k(e.autoSyncMaxTurns,1,10,3):1,c=[]
+;if(s&&N(s)&&c.push(s),e.autoSyncEnabled)for(const e of a){if(c.length>=l)break;e!==s&&N(e)&&c.push(e)}c.length&&(i.running=!0,i.total=c.length,fa());for(const a of c){if(r||i.cancelRequested||we.unloaded||we.activeJob?.running||!n.manifest.activeChain.includes(a.id))break;await o(async()=>{
+const s=Kt(n),r=s.indexOf(a);await $n(t,n,a,r>0?s[r-1]:null,e),await Pt(n,t.label),i.done+=1,fa()})}}if(e.autoSyncEnabled&&e.resumEnabled&&!r&&!i.cancelRequested&&!we.unloaded&&!we.activeJob?.running){const s=vn(n,e,!a);s&&(i.running=!0,i.total+=1,fa(),await o(async()=>{
+await kn(n,s,zt(n),e,t.label),i.done+=1}))}F.set(t.chatKey,s);const l=at(e);if(e.embeddingEnabled&&l&&!we.unloaded&&!we.activeJob?.running){const t=Kt(n),a=pn(t,n.vectorsById,l),s=t.filter(e=>"live"===e.origin),r=s[s.length-1],o=e.autoSyncEnabled?a.slice(-16):r&&a.includes(r)?[r]:[]
+;if(o.length&&await dn(n,o,e),e.autoSyncEnabled){const t=pn(zt(n),n.episodeVectorsById,l).slice(0,8);t.length&&await un(n,t,e)}}await Pt(n,t.label),Sn(n,e)}finally{we.autoJob&&(we.autoJob.running=!1,we.autoJob=null,fa()),X.delete(t.chatKey);const e=Z.get(t.chatKey);void 0!==e&&(Z.delete(t.chatKey),
+we.unloaded||Promise.resolve().then(()=>Ln(!0===e?null:e)).catch(()=>{}))}}},Dn=async(e="",t="")=>we.unloaded?e:!On(t)||we.inFlightSelfLlm?(Rn(t),e):($e=0,Promise.resolve().then(()=>Ln()).catch(()=>{}),e),_n=async e=>{if(we.unloaded||we.inFlightSelfLlm)return;$e=0;let t=null
+;e&&e.chat&&e.char&&(ct(e.char,e.chat.id),t={chatKey:pt(e.char,e.chat,e.characterIndex||0,e.chatIndex||0),label:`${e.char.name||"Character"} #${(Number(e.chatIndex)||0)+1}`,chat:e.chat,char:st(e.char),charIdx:Number(e.characterIndex)||0,chatIdx:Number(e.chatIndex)||0},le=t.chatKey,
+ce=`${t.charIdx}:${t.chatIdx}`),await Ln(t).catch(()=>{})},jn=e=>((()=>{const e=g(),t=Date.now();we.unloaded||be||t-pe<250||!S(e?.getCurrentChatIndex)||(pe=t,be=!0,Promise.all([e.getCurrentCharacterIndex?.()??0,e.getCurrentChatIndex()]).then(async([e,t])=>{if(we.unloaded)return
+;if(`${Number(e)||0}:${Number(t)||0}`===ce&&le)return;le="";const n=await gt(!1);!we.unloaded&&n?.chatKey&&await He(n.chatKey)}).catch(()=>{}).finally(()=>{be=!1}))})(),A(e)?W(e):e),Un=`{{or::{{equal::{{getvar::${c}}}::null}}::{{greater_equal::{{chat_index}}::{{getvar::${c}}}}}}}`,Kn=e=>{
+const t=le&&we.chatOverrides.get(le)||{},n=e=>e in t?t[e]:we.cfg[e];if(we.unloaded||!n("enabled")||!A(e))return e;let a=!1!==n("cleanContextPackets")?W(e):e;!0===n("cleanLegacyHayakuPackets")&&(a=J(a));const s=le?ie.get(le)??-1:-1
+;return s>0&&(a="var"===re?`{{#if ${Un}}}\n${a}\n{{/if}}`:`{{#if {{greater_equal::{{chat_index}}::${s}}}}}\n${a}\n{{/if}}`),a},zn=(e,t="ok",n="")=>{const a=y(),s=a?.getElementById("araya-toast-root");if(!s)return;const r=a.createElement("div");if(r.className=`ato ${t}`,r.textContent=String(e),n){
+s.querySelectorAll?.(`[data-act="${n}"]`).forEach(e=>e.parentElement?.remove());const e=a.createElement("button");e.dataset.act=n,e.textContent="되돌리기",r.appendChild(e)}s.appendChild(r),setTimeout(()=>{try{r.remove?.()}catch(e){}},n?4500:"err"===t?4e3:2600)},qn={enabled:["b","ARAYA 사용"],
+autoSyncEnabled:["b","답변마다 자동으로 기억","새 턴을 자동으로 분석해요"],contextCutterEnabled:["b","긴 채팅 자동 줄이기","이미 기억한 오래된 턴을 요청에서 빼요"],embeddingEnabled:["b","의미 검색 (임베딩)","뜻이 비슷한 기억도 찾아요. 임베딩 API가 필요해요"],
+embeddingProvider:["s","제공자","",[["openai","OpenAI 호환"],["voyage","Voyage"],["voyage-context","Voyage Context"]]],embeddingUrl:["t","API 주소"],embeddingModel:["t","모델"],embeddingKey:["p","API 키"],embeddingDims:["n","차원","0이면 모델 기본값",0,8192],totalBudgetChars:["n","기억 예산 (글자)","",800,2e4],
+maxItemsPerAxis:["n","종류별 최대 항목","",1,12],contextTurns:["n","검색에 쓰는 최근 턴","",1,12],excludeRecentTurns:["n","주입하지 않을 최근 턴","이미 대화에 보이는 턴이에요",0,20],maxExcerptChars:["n","원문 발췌 최대 글자","",240,3e3],autoSyncMaxTurns:["n","한 번에 자동 분석할 턴","",1,10],resumEnabled:["b","에피소드로 묶기","여러 턴을 한 줄거리로 요약해요"],
+resumIntervalTurns:["n","에피소드당 턴 수","",4,40],resumMaxRecall:["n","주입할 에피소드 수","",1,6],resumInputMode:["s","묶을 때 쓰는 내용","",[["packet","분석 결과"],["raw","원문"]]],contextCutterMaxTokens:["n","줄이기 시작할 토큰","",4e3,2e5],contextCutterTrimPercent:["n","한 번에 줄일 비율 (%)","",5,80],
+contextCutterPreserveMessages:["n","항상 남길 최근 메시지","",2,50],contextCutterOnlyMemorized:["b","기억한 턴만 줄이기"],contextCutterCacheTtlSec:["n","캐시 유지 시간 (초)","이 시간 안에는 줄이는 위치를 고정해요",0,3600],splitMemoryInjection:["b","정적·동적 2단 분리 주입","장기 요약은 위쪽에 고정해 프롬프트 캐시를 살려요"],
+packetMode:["s","분석 방식","llm은 별도 요청으로, inline은 답변과 함께 분석해요",[["llm","별도 요청 (llm)"],["inline","답변과 함께 (inline)"]]],packetLang:["s","기억 언어","",[["source","원문 언어"],["ko","한국어"],["en","English"],["ja","日本語"],["zh","中文"]]],
+llmMode:["s","별도 요청 모델 (LLM mode)","",["otherAx","translate","memory","emotion","model","custom"].map(e=>[e,e])],llmCustomMode:["t","custom mode 이름"],llmStaticModel:["t","staticModel"],llmAllowPlugins:["b","allowPlugins"],llmTimeoutMs:["n","LLM 대기 시간 (ms)","",5e3,3e5],
+embeddingTimeoutMs:["n","임베딩 대기 시간 (ms)","",500,6e4],cleanContextPackets:["b","요청에서 분석 표식 정리"],storyAnchorDate:["t","이야기 기준일 (YYYY-MM-DD)"],storyCalendar:["t","작중 역법 (비우면 그레고리력)","예: 황제력|월:30x12|요일:빛,불 또는 음력/기원전"],cleanLegacyHayakuPackets:["b","HAYAKU 패킷 컨텍스트 정리"]
+},Vn=new Set(["embeddingEnabled","llmMode"]),Yn=[["적게",2500,2],["보통",4500,3],["많이",8e3,5]],Hn={E:"인물",W:"세계",N:"사건",P:"목표"},Fn={sync_all:"기억 채우는",recover_missing:"기억 채우는",cold_start:"기억 채우는",reanalyze:"다시 분석하는",resummarize:"에피소드 묶는",backfill_embeddings:"벡터 채우는"
+},Wn=new Set(["del-one","del-ep","prune-dormant","clear-emb-cache","pick-file-restore","clear-chat-rx","clear-chat-cfg","sr-reset"]);let Jn=null,Qn=0,Gn=null,Xn=Promise.resolve();const Zn=()=>{const e=we.ui.armed;e&&(clearTimeout(e.timer),we.ui.armed=null,e.btn&&(e.btn.textContent=e.label,
+e.btn.classList?.remove?.("armed")))},ea="변경한 규칙을 적용해 주세요.",ta=e=>({custom:!1,value:"",open:"",close:"",action:"ignoredTags",control:null,...e
+}),na=(e,t)=>"chat"===we.ui.scope?Qe(e,t):De(t),aa=(e,t,n="",a="")=>`<button${n?` class="${n}"`:""} data-act="${e}"${a}>${t}</button>`,sa=(e,t="")=>`<span class="tg${t?" "+t:""}">${ln(e)}</span>`,ra=(e,t)=>e.map(([e,n])=>`<option value="${e}"${e===t?" selected":""}>${n}</option>`).join(""),oa=(e,t,n)=>"inherited"===e.origin?aa(n,"삭제","dg",` data-id="${ln(e.id)}"`):aa(t,e.muted?"다시 기억하기":"기억에서 빼기",e.muted?"":"dg",` data-id="${ln(e.id)}"`),ia=(e,t)=>{
+const n=e.filter(([,e])=>e).map(([e,t])=>`<span>${e}</span><div>${ln(t)}</div>`);for(const e of f)for(const a of t.axes?.[e]||[])n.push(`<span>${Hn[e]}</span><div><b>${ln(a.key)}</b> ${ln(a.text)}</div>`);return n.length?`<div class="ax">${n.join("")}</div>`:'<div class="mu">분석된 내용이 없어요.</div>'
+},la=(e,t,n,a,s,r,o)=>{const i=`<div class="ih" data-act="toggle" data-id="${e}"><span class="mu n">${n}</span><span class="s">${s?'<span class="fv">★</span> ':""}${ln(a)}</span>${r}</div>`;return t?`<div class="it op">${i}<div class="id">${o}</div></div>`:`<div class="it">${i}</div>`
+},ca=(e,t,n)=>`<textarea id="ar-pkt-ed" class="ed" placeholder="S: 요약\nLOC: 장소 | TIME: 시각 | CAST: 인물\nE: 인물.속성 | 상태">${ln(Fe(t))}</textarea><div class="btns">${aa("save-pkt","저장·잠금","pri",` data-id="${e}" data-ep="${n?1:0}"`)}${aa("cancel-edit","취소")}</div>`,da=e=>{
+const t=we.ui,n=t.searchQuery.trim().toLowerCase(),a=t.filterMode,s=t.favOnly,r=t.limit||80,o=e=>!n||e.toLowerCase().includes(n),i="episodes"===a?[...e.eps].reverse().filter(e=>(!s||e.favorite)&&o(`${e.packet?.s||""}\n${e.packet?.loc||""}\n${e.timeRange||""}`)):e.recs.filter(e=>(!s||e.favorite)&&("missing"!==a||N(e))&&o(`${e.cleanU}\n${e.cleanA}\n${e.packet?.s||""}\n${e.packet?.loc||""}\n${e.computedTime?.display||""}`)).sort((e,t)=>t.turnIdx-e.turnIdx||(t.updatedAt||0)-(e.updatedAt||0))
+;if(!i.length)return`<div class="cd mu">${n?`‘${ln(t.searchQuery.trim())}’와 맞는 기억이 없어요.`:s?"고정한 기억이 없어요.":"episodes"===a?"아직 에피소드가 없어요.":"missing"===a?"기억되지 않은 턴이 없어요.":"아직 기억이 없어요."}</div>`;const l=i.slice(0,r).map(t=>"episodes"===a?(e=>{
+const t=e.packet||Ke("llm"),n=we.ui.expandedId===e.id,a=ln(e.id),s=n&&we.ui.editingId===e.id,r=n?s?ca(a,t,!0):`${ia([["기간",e.timeRange],["장소",t.loc],["등장",(t.cast||[]).join(", ")],["해결됨",(t.resolved||[]).join(", ")]],t)}<div class="btns">${aa("toggle-ep-fav",e.favorite?"★ 고정 해제":"☆ 고정","",` data-id="${a}"`)}${aa("edit-pkt","편집","",` data-id="${a}"`)}${e.locked?aa("toggle-lock","잠금 해제","",` data-id="${a}" data-ep="1"`):aa("resum-one","다시 묶기","",` data-id="${a}"`)}${oa(e,"mute-ep","del-ep")}</div>`:""
+;return la(a,n,`EP${e.seq} · T${e.startTurnIdx+1}~${e.endTurnIdx+1}`,t.s||"(요약 없음)",e.favorite,(e.locked?sa("잠금","ok"):"")+(e.muted?sa("뺌"):"")+("inherited"===e.origin?sa("이어받음"):""),r)})(t):((e,t)=>{
+const n=e.packet||Ke("none"),a=we.ui.expandedId===e.id,s=ln(e.id),r=t.scores[e.id],o=a&&we.ui.editingId===e.id,i=e.computedTime?.display||n.time||"",l="불명"===i?"":i,c=(e.locked?sa("잠금","ok"):"")+(e.muted?sa("뺌"):(r?.selected?sa(`주입 ${Number(r.score).toFixed(2)}`,"ok"):"")+("none"===n.source?sa("미기억","wn"):n.partial?sa("일부만","wn"):"")),d=`${"inherited"===e.origin?"이어받음":`T${e.turnIdx+1}`}${l?` · ${ln(l)}`:""}`,u=a?o?ca(s,n,!1):`${ia([["시각",l],["장소",n.loc],["등장",(n.cast||[]).join(", ")]],n)}<details><summary>원문 보기</summary><pre>${ln(`U: ${e.cleanU}\n\nA: ${e.cleanA}`)}</pre></details><div class="btns">${aa("toggle-fav",e.favorite?"★ 고정 해제":"☆ 고정","",` data-id="${s}"`)}${aa("edit-pkt","편집","",` data-id="${s}"`)}${e.locked?aa("toggle-lock","잠금 해제","",` data-id="${s}" data-ep="0"`):aa("reanalyze-one","다시 분석","",` data-id="${s}"`)}${oa(e,"mute-one","del-one")}</div>`:""
+;return la(s,a,d,n.s||e.cleanU.slice(0,80)||"(요약 없음)",e.favorite,c,u)})(t,e)).join("");return`<div class="ls">${l}</div>${i.length>r?aa("more",i.length-r+"개 더 보기","wide"):""}`},ua=e=>{const t=we.activeJob,n=e.snap;if(t?.running){const e=t.total?Math.min(100,Math.round(t.done/t.total*100)):0
+;return`<div class="cd st"><b>${Fn[t.kind]||"작업하는"} 중이에요 · ${t.done}/${t.total}</b><div class="pg"><i style="width:${e}%"></i></div><div class="row sb"><span class="mu">${t.currentTurnIdx>=0?`T${t.currentTurnIdx+1} 처리 중`:"준비 중"}${t.failed?` · 실패 ${t.failed}`:""}</span>${aa("cancel-job","중단")}</div></div>`
+}const a=aa("fill","지금 채우기","pri wide");let s="ok",r="모두 기억했어요",o="",i="";return e.cfg.enabled?n.pausedUntil>Date.now()?(s="wn",r="자동 기억이 잠시 멈췄어요",o=`${ln(n.lastError||"오류가 반복됐어요")} · ${Math.max(1,Math.ceil((n.pausedUntil-Date.now())/6e4))}분 뒤 다시 시도해요`,i=a):n.missingL0?(s="wn",
+r=`${n.missingL0}턴이 아직 기억되지 않았어요`,o=aa("filter","어떤 턴인지 보기","ln",' data-val="missing"'),i=a):n.pendingResum?(s="wn",r=`에피소드 ${n.pendingResum}개를 더 묶을 수 있어요`,i=a):n.missingVec&&(s="wn",r=`의미 검색 벡터 ${n.missingVec}개가 비어 있어요`,i=a):(s="",r="ARAYA가 꺼져 있어요",i=aa("enable","켜기","pri wide")),
+`<div class="cd st ${s}"><b>${r}</b><div class="mu">대화 ${e.recs.length}턴 · 에피소드 ${e.eps.length}${e.clock&&"불명"!==e.clock?` · ${ln(e.clock)}`:""}</div>${o?`<div class="mu">${o}</div>`:""}${t&&!t.running&&t.failed?`<div class="mu">마지막 작업에서 ${t.failed}개가 실패했어요${t.lastError?`: ${ln(t.lastError)}`:""}</div>`:""}${i}</div>`
+},ha=()=>{const e=y()?.getElementById(h)?.querySelector?.(".ar-list");if(!e||!Jn||"viewer"!==we.ui.activeTab)return ga();e.innerHTML=da(Jn)},fa=()=>{const e=y();if(!e?.body)return;const t=we.activeJob?.running?we.activeJob:we.autoJob?.running?we.autoJob:null,n=e.getElementById(a)
+;if(!t||we.ui.open||we.unloaded)return void n?.remove?.();let s=n;s||(s=e.createElement("div"),s.id=a,
+s.style.cssText="position:fixed;right:14px;bottom:14px;z-index:99998;display:flex;gap:8px;align-items:center;padding:6px 12px;border-radius:99px;background:#171b24;color:#e8ebf1;border:1px solid #2b3242;font:12px/1.3 system-ui,sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.35)",
+s.addEventListener("click",e=>{e.target?.closest?.("[data-fstop]")?(e.stopPropagation(),bn()):$a()}),e.body.appendChild(s)),
+s.innerHTML=`<span style="cursor:pointer">📚 ${ln(`${Fn[t.kind]||"작업"} ${t.done}/${t.total}`)}</span><button data-fstop="1" style="border:0;border-radius:99px;padding:2px 8px;background:#80262f;color:#fff;font:inherit;cursor:pointer">${t.cancelRequested?"중단 중":"중단"}</button>`},ma=()=>{if(fa(),
+we.ui.open)return we.activeJob?.running?void(Gn||(Gn=setTimeout(()=>{Gn=null;const e=y()?.getElementById(h)?.querySelector?.(".ar-st");e&&Jn&&"viewer"===we.ui.activeTab&&we.activeJob?.running&&(e.innerHTML=ua(Jn))},250))):(Gn&&clearTimeout(Gn),Gn=null,void ga())},pa=e=>Xn=Xn.then(async()=>{
+const t=await gt(!1),n="chat"===we.ui.scope,a=n?{...await He(t.chatKey)}:Object.fromEntries(Object.keys(e).map(e=>[e,we.cfg[e]]));await na(t.chatKey,e),we.ui.undo={chat:n,chatKey:t.chatKey,prev:a},zn(n?"이 채팅에 저장했어요":"저장했어요","ok","undo")}).catch(e=>zn(`저장하지 못했어요: ${e.message}`,"err")),ga=async()=>{
+const e=y()?.getElementById(h),t=e?.querySelector(".ll-body");if(!t)return;const n=++Qn,a=we.ui;"settings"!==a.activeTab&&(a.activeTab="viewer");const{scope:s,cfg:r,store:o}=await yt(!0,!0),i=o.manifest,l=await He(s.chatKey),c=Kt(o),d=zt(o),u=Sn(o,r),f=we.stats.lastRecall,m={cfg:r,snap:u,recs:c,
+eps:d,scores:f?.chatKey===s.chatKey&&f?.scoresById||{},clock:i.storyClock?.display?`${i.storyClock.display}${i.storyClock.weekday?` (${i.storyClock.weekday})`:""}`:""};let p="";if("viewer"===a.activeTab){const e=a.filterMode
+;p=`<div class="ar-st">${ua(m)}</div><div class="row"><input id="ll-search" placeholder="기억 검색" value="${ln(a.searchQuery)}"><div class="tb">${aa("filter","턴","episodes"!==e?"on":"",' data-val="active"')}${aa("filter","에피소드","episodes"===e?"on":"",' data-val="episodes"')}</div>${aa("fav-only","★",a.favOnly?"pri":"",' title="고정한 기억만 보기" aria-label="고정한 기억만 보기"')}</div>${"missing"===e?`<div class="row">${sa("기억되지 않은 턴만 보는 중","wn")}${aa("filter","모두 보기","ln",' data-val="active"')}</div>`:""}<div class="ar-list">${da(m)}</div>`
+}else{const e="chat"===a.scope,t=e?r:we.cfg,n=Object.keys(l).length,d=e=>((e,t)=>{const[n,a,s="",r]=qn[e],o=t[e],i=`cfg-${e}`
+;return`<label class="f${"b"!==n&&"s"!==n&&"n"!==n?" w":""}"><div>${a}${s?`<div class="mu">${s}</div>`:""}</div>${"b"===n?`<input type="checkbox" class="sw" id="${i}" data-cfg="${e}"${o?" checked":""}>`:"s"===n?`<select id="${i}" data-cfg="${e}">${ra(r,o)}</select>`:`<input id="${i}" data-cfg="${e}" type="${"n"===n?"number":"p"===n?"password":"text"}" value="${ln(o??"")}"${"p"===n?' autocomplete="off"':""}>`}</label>`
+})(e,t),h=e=>e.map(d).join(""),g=e=>`<h4>${e}</h4>`,y=e=>`<div class="mu">${e}</div>`,x=e=>`<div class="btns">${e}</div>`,b=(e,t,n)=>`<details class="sg"${a.secs[e]?" open":""}><summary data-act="sec" data-sec="${e}">${t}</summary>${n}</details>`,$=e?`<div class="cd st wn"><b>이 채팅 전용 설정을 바꾸는 중이에요</b>${y(n?`공통 설정과 다른 항목 ${n}개`:"아직 공통 설정과 같아요")}${x(`${aa("set-scope","공통 설정으로","",' data-val="global"')}${n?aa("clear-chat-cfg","이 채팅 설정 지우기","dg"):""}`)}</div>`:`<div class="row mu"><span>모든 채팅 공통 설정 · 바꾸면 바로 저장돼요</span>${aa("set-scope","이 채팅만 따로 설정"+(n?` (${n})`:""),"ln",' data-val="chat"')}</div>`,w=`<div class="f"><div>기억 분량${y("대화에 넣는 기억의 양이에요")}</div><div class="tb">${Yn.map(([e,n,a],s)=>aa("preset",e,t.totalBudgetChars===n&&t.maxItemsPerAxis===a?"on":"",` data-val="${s}"`)).join("")}</div></div>`,v=t.embeddingEnabled?`${h(["embeddingProvider","embeddingUrl","embeddingModel","embeddingKey","embeddingDims"])}${x(`${aa("test-embed","연결 테스트")}${aa("job","벡터 채우기"+(u.missingVec?` (${u.missingVec})`:""),"",' data-kind="backfill_embeddings"')}`)}`:"",k=`<div class="sg">${d("enabled")}${d("autoSyncEnabled")}${w}${d("contextCutterEnabled")}${d("embeddingEnabled")}${v}</div>`,C=await wt(s,o,r),S=new Set(i.regexOff||[]),A=(e,t,n)=>n.length?`<details><summary>${ln(e)} · 켜짐 ${n.filter(e=>!S.has(ye(t,e))).length}/${n.length}</summary>${n.map(e=>`<label class="f"><div><b>${ln(e.comment||"(이름 없음)")}</b>${y(`<code>${ln(e.in.slice(0,60))}</code>`)}</div><input type="checkbox" class="sw" data-rx="${ln(ye(t,e))}"${S.has(ye(t,e))?"":" checked"}></label>`).join("")}</details>`:"",E=(e,t,n)=>`<label class="f"><div>${n}</div><input type="checkbox" class="sw" id="${e}"${t?" checked":""}></label>`,M=e?`chat:${s.chatKey}`:"global"
+;if(!a.srDraft||a.srDraft.scopeKey!==M){const e=ue(t),n=[];for(const t of["ignoredTags","unwrapTags","sourceTags"])for(const a of e[t])n.push(ta("object"==typeof a?{custom:!0,open:a.open,close:a.close,action:t}:{value:a,action:t}));for(const t of e.controls){const e=ne[t];e&&n.push(ta({custom:!0,
+open:e.open,close:e.close,control:t}))}n.push(ta()),a.srDraft={scopeKey:M,rows:n}}
+const T=[["ignoredTags","내용 전체 제외"],["unwrapTags","태그만 제거"],["sourceTags","이 안만 분석"]],O=a.srDraft.rows.map((e,t)=>`<div class="sr">${e.custom?`<input data-sr-open="${t}" placeholder="시작 표식" value="${ln(e.open)}"><input data-sr-close="${t}" placeholder="끝 표식 (비우면 단일)" value="${ln(e.close)}">`:`<input data-sr-val="${t}" placeholder="태그 이름 또는 <tag>예시</tag>" value="${ln(e.value)}">`}<select data-sr-act="${t}">${ra(T,e.action)}</select><label class="mu"><input type="checkbox" data-sr-custom="${t}"${e.custom?" checked":""}> 시작·끝 표식</label>${e.control?sa(ne[e.control]?.label||e.control):""}${aa("sr-del","삭제","dg",` data-idx="${t}"`)}</div>`).join(""),R=a.srPreview,B=a.srScan,P=R?`<div>${sa(R.label||"미리보기")}${R.warnings?.length?` <span class="mu" style="color:var(--dg)">${ln(R.warnings.join(" "))}</span>`:""}<pre>${ln(R.text||"(분석할 내용 없음)")}</pre></div>`:"",N=I(B)?`<div>${B.length?B.map(e=>`<div class="sr">${sa(e.name)}${e.hint?sa(e.hint):""}<span class="mu">${e.messages}개 · ${e.count}회</span>${e.action?sa(T.find(t=>t[0]===e.action)?.[1]||e.action,"ok"):aa("sr-quick","+ 제외","",` data-name="${ln(e.name)}"`)}<code class="mu">${ln(e.example)}</code></div>`).join(""):y("찾은 태그나 표식이 없어요.")}</div>`:"",L=g("RisuAI 정규식 · 이 채팅에 적용")+E("rx-useChar",r.useCharRegex,"캐릭터 정규식 사용")+E("rx-useMod",r.useModuleRegex,"모듈 정규식 사용")+x(`${aa("refresh-mod-rx","모듈 정규식 새로고침")}${aa("pick-chat-rx","정규식 JSON 올리기")}${C.chatUpload?aa("clear-chat-rx","올린 정규식 지우기","dg"):""}<input type="file" id="ll-rx-file" accept=".json" hidden>`)+A(C.chatUpload?"올린 정규식":"캐릭터 editprocess",C.charSrc,C.charList)+A("모듈 editprocess","module",C.modList)+(C.charList.length||C.modList.length?"":y("적용된 editprocess 정규식이 없어요."))+g("원문 분석 규칙")+y(ln(a.srStatus||"기억할 때 원문에서 빼거나 남길 부분을 정해요."))+O+x(`${aa("sr-apply","규칙 적용","pri")}${aa("sr-add","+ 규칙 추가")}${aa("sr-preview","현재 채팅 미리보기")}${aa("sr-scan","채팅에서 태그 찾기")}${aa("sr-reset","기본값 복원","dg")}`)+P+N+`<details><summary>규칙 사용 방법</summary>${y("태그 이름, 여는 태그 또는 XML 예시를 입력하세요. 비태그는 ‘시작·끝 표식’을 켜세요. 순서는 ‘이 안만 분석 → 내용 전체 제외 → 태그만 제거’입니다.")}</details>`,D=at(r),_=D?c.filter(e=>o.vectorsById.get(e.id)?.profileKey===D).length:0,j=Math.round((JSON.stringify([...o.recordsById.values()]).length+JSON.stringify([...o.episodesById.values()]).length+JSON.stringify([...o.vectorsById.values()]).length)/1024),U=y(`저장 약 ${j}KB · 벡터 ${_}개 · 줄인 턴 ${i.cutter?.omittedCount||0}개`)+g("백업")+x(`${aa("export-file","JSON으로 백업","pri")}${aa("pick-file-migrate","백업에서 이어받기")}${aa("pick-file-restore","백업으로 되돌리기","dg")}<input type="file" id="ll-import-file" accept=".json" hidden>`)+y("이어받기는 앞부분에 붙이고, 되돌리기는 백업으로 교체해요.")+g("다시 만들기")+x(`${aa("job","최근 5턴 다시 분석","",' data-kind="reanalyze-recent"')}${aa("job","전체 다시 분석","dg",' data-kind="reanalyze-all"')}${aa("job","남은 턴 에피소드로 묶기","",' data-kind="resummarize"')}`)+g("정리")+x(`${aa("prune-dormant",`갈라진 기록 정리 (${i.dormantCount||0})`,"dg")}${aa("clear-emb-cache","저장된 벡터 지우기","dg")}`)+y("리롤/되돌리기로 버려진 턴이에요."),K=`<details><summary>리콜·게이트 진단 (${f?`${ln(f.mode)} · ${f.totalChars}/${f.budgetChars}자 · 정리 ${f.strippedArtifacts||0}`:"대기"})</summary>${x(`${sa(`처리 ${we.stats.handledModelRequests}`)}${sa(`무시 ${JSON.stringify(we.stats.ignoredRequests)}`)}${sa(`대기 L0 ${u.missingL0} · L1 ${u.pendingResum} · V ${u.missingVec}`)}${f?sa(f.inputSource)+sa(`${f.latencyMs}ms`)+sa(`에피소드 ${f.episodeCount||0} · 항목 ${f.axisCount} · 원문 ${f.rawCount}`):""}`)}${f?`<pre>${ln(f.block||"(없음)")}</pre>`:""}</details>`,z=g("기억 분량 세부")+h(["totalBudgetChars","maxItemsPerAxis","contextTurns","excludeRecentTurns","maxExcerptChars"])+g("자동 기억과 에피소드")+h(["autoSyncMaxTurns","resumEnabled","resumIntervalTurns","resumMaxRecall","resumInputMode"])+g("긴 채팅 줄이기 · 캐시 최적화")+h(["contextCutterMaxTokens","contextCutterTrimPercent","contextCutterPreserveMessages","contextCutterOnlyMemorized","contextCutterCacheTtlSec","splitMemoryInjection"])+g("분석 방식")+h(["packetMode","packetLang","llmMode",..."custom"===t.llmMode?["llmCustomMode"]:[],"llmStaticModel","llmAllowPlugins","llmTimeoutMs","embeddingTimeoutMs","cleanContextPackets"])+g("이야기 시계"+(m.clock?` · 지금 ${ln(m.clock)}`:""))+d("storyAnchorDate")+d("storyCalendar")+g("레거시 옵션")+d("cleanLegacyHayakuPackets")+g("진단")+K
+;p=`${$}${k}${b("rules","원문 읽기 규칙",L)}${b("data","데이터 · 백업과 정리",U)}${b("adv","고급",z)}`}if(n!==Qn)return;Jn=m,e.querySelectorAll(".atb").forEach(e=>e.classList.toggle("on",e.dataset.tab===a.activeTab));const g=e.querySelector(".ar-chat");g&&(g.textContent=s.label||""),t.innerHTML=p},ya=e=>{const t={
+version:1,ignoredTags:[],unwrapTags:[],sourceTags:[],controls:[]};for(const n of e||[]){if(n.custom?!n.open.trim()&&!n.close.trim():!n.value.trim())continue;const e=n.action||"ignoredTags";if(n.custom){const a=n.control&&ne[n.control]
+;a&&"ignoredTags"===e&&n.open===a.open&&n.close===a.close?t.controls.push(n.control):t[e].push({open:n.open,close:n.close})}else t[e].push(se(n.value))}return oe(t)},xa=(e,t={})=>(we.ui.activeTab="viewer",An(e,t).catch(e=>zn(`작업하지 못했어요: ${e.message}`,"err")),ga()),ba=async e=>{
+const t=e.target?.closest?.("[data-act]");if(!t)return;const n=we.ui,a=t.dataset,s=a.act,r=y()?.getElementById(h),o=e=>r?.querySelector(`#${e}`),i=(e,t)=>(e&&zn(e,t),ga());if(Wn.has(s)||"reanalyze-all"===a.kind){const e=`${s}|${a.id||a.kind||""}`,r=n.armed;if(!r||r.key!==e||r.until<Date.now()){Zn()
+;const a=t.textContent;t.textContent="한 번 더 누르면 실행",t.classList?.add?.("armed");const s=setTimeout(()=>{n.armed?.key===e&&Zn()},3e3);return void(n.armed={key:e,until:Date.now()+3e3,btn:t,label:a,timer:s})}Zn()}if("close"===s)return wa();if("sec"===s)return void(n.secs[a.sec]=!t.parentElement?.open)
+;if("cancel-job"===s)return bn();if("pick-chat-rx"===s)return o("ll-rx-file")?.click?.();if("pick-file-migrate"===s||"pick-file-restore"===s)return n.pendingFileMode="pick-file-migrate"===s?"migrate":"restore",o("ll-import-file")?.click?.();if("reanalyze-one"===s)return xa("reanalyze",{targetId:a.id
+});if("resum-one"===s)return xa("resummarize",{episodeId:a.id});if("job"===s)return xa("reanalyze-recent"===a.kind||"reanalyze-all"===a.kind?"reanalyze":a.kind,"reanalyze-recent"===a.kind?{recentCount:5}:{});if("toggle"===s)return n.expandedId=n.expandedId===a.id?"":a.id,n.editingId="",ha()
+;if("edit-pkt"===s)return n.expandedId=a.id,n.editingId=a.id,ha();if("cancel-edit"===s)return n.editingId="",ha();if("fav-only"===s)return n.favOnly=!n.favOnly,n.limit=80,i();if("more"===s)return n.limit=(n.limit||80)+80,ha();if("preset"===s){const[,e,t]=Yn[+a.val]||Yn[1];return await pa({
+totalBudgetChars:e,maxItemsPerAxis:t}),i()}if("undo"===s){const e=n.undo;if(n.undo=null,t.parentElement?.remove?.(),!e)return;return await Xn,e.chat?(await Ge(e.chatKey),Object.keys(e.prev).length&&await Qe(e.chatKey,e.prev)):await De(e.prev),i("되돌렸어요")}const l=await gt(!1)
+;if("fill"===s)return F.delete(l.chatKey),xa("sync_all");if("enable"===s){const e=await He(l.chatKey);return await("enabled"in e?Qe(l.chatKey,{enabled:!0}):De({enabled:!0})),i("ARAYA를 켰어요")}
+if("tab"===s||"filter"===s||"set-scope"===s)return"tab"===s?n.activeTab=a.tab:"filter"===s?(n.filterMode=a.val,n.expandedId="",n.limit=80):(n.scope=a.val,n.srDraft=n.srPreview=n.srScan=null),i();if("test-embed"===s){await Xn;try{
+const e=await en("ARAYA embedding connectivity test",8e3,await Je(l.chatKey));zn(e?`연결됐어요 (${e.length}차원)`:"임베딩 설정이 부족해요",e?"ok":"err")}catch(e){zn(`연결 실패: ${e.message}`,"err")}return}if("clear-chat-cfg"===s)return await Ge(l.chatKey),n.srDraft=null,i("이 채팅 설정을 지웠어요.")
+;if("refresh-mod-rx"===s)return await bt(l.chatKey,l.char,l.chat,!0),i("모듈 정규식을 새로고침했어요");if("export-file"===s){const e=await Mn({includeDormant:!1,includeVectors:!0});return void zn(((e,t)=>{const n=y();if(!n||"undefined"==typeof Blob||!URL?.createObjectURL)return!1;try{
+const a=URL.createObjectURL(new Blob([JSON.stringify(t,null,2)],{type:"application/json"})),s=n.createElement("a");return s.href=a,s.download=e,n.body?.appendChild(s),s.click?.(),s.remove?.(),setTimeout(()=>URL.revokeObjectURL(a),1e3),!0}catch(e){return!1}
+})(`araya_backup_${l.chatKey}.json`,e)?`백업했어요 (${e.records.length}턴)`:"다운로드가 막혔어요")}if("sr-add"===s&&n.srDraft)return n.srDraft.rows.push(ta()),i();if("sr-del"===s&&n.srDraft)return n.srDraft.rows.splice(Number(a.idx),1),n.srDraft.rows.length||n.srDraft.rows.push(ta()),n.srStatus=ea,i()
+;if("sr-reset"===s){const e={version:1,ignoredTags:["analysis","chainofthought","details","image","img","lb-lazy","lb-stage","lb-stage-marker","lb-xnai","ooc","reasoning","sot-memo","status","statusdata","think","thinking","thought","thoughts"],unwrapTags:[],sourceTags:[],
+controls:["html-comment","lbdata"]};return await na(l.chatKey,{sourceRules:e,filterTags:e.ignoredTags.join(", ")}),n.srDraft=n.srPreview=null,n.srStatus="기본 규칙으로 복원했습니다.",i()}if("sr-quick"===s&&n.srDraft){
+const e=a.name,t=n.srDraft.rows.filter(e=>e.custom?e.open.trim()||e.close.trim():e.value.trim());if(e?.startsWith("@")&&ne[e.slice(1)]){const n=e.slice(1),a=ne[n];t.push(ta({custom:!0,open:a.open,close:a.close,control:n}))}else e&&t.push(ta({value:e}));return t.push(ta()),n.srDraft.rows=t,
+n.srStatus=ea,i()}if("sr-apply"===s){try{const e=ya(n.srDraft?.rows);await na(l.chatKey,{sourceRules:e,filterTags:e.ignoredTags.filter(A).join(", ")}),n.srDraft=null,n.srStatus="규칙을 적용했습니다.",zn("원문 분석 규칙을 적용했습니다.")}catch(e){zn(`규칙 오류: ${e.message}`,"err")}return i()}
+if("sr-preview"===s||"sr-scan"===s){const e=R(l.chat).map(ht).filter(Boolean);try{const t=ya(n.srDraft?.rows);if("sr-scan"===s)n.srScan=he(e,t);else if(e.length){const a=de(W(e[e.length-1]),t);n.srPreview={label:`최근 메시지 #${e.length}`,text:a.text.replace(/\r\n/g,"\n").trim(),warnings:a.warnings}
+}else n.srPreview={label:"채팅 비어 있음",text:"",warnings:[]}}catch(e){zn(`규칙 확인 필요: ${e.message}`,"err")}return i()}const c=await Rt(l.chatKey),d=async e=>(await Pt(c,l.label),i(e));if("save-pkt"===s)try{return await En(l.chatKey,a.id,o("ar-pkt-ed")?.value||"","1"===a.ep,l.label),n.editingId="",
+i("편집 내용을 저장하고 잠갔어요.")}catch(e){return void zn(O(e),"err")}if("toggle-lock"===s){const e="1"===a.ep,t=(e?c.episodesById:c.recordsById).get(a.id);return t?(t.locked=!t.locked,t.updatedAt=Date.now(),e?c.episodesDirty=!0:Bt(c,t.id,!1),d(t.locked?"기억을 잠갔어요.":"잠금을 해제했어요.")):i()}
+if("toggle-fav"===s||"toggle-ep-fav"===s||"mute-one"===s||"mute-ep"===s){const e="toggle-fav"===s||"mute-one"===s,t=s.startsWith("mute-"),n=(e?c.recordsById:c.episodesById).get(a.id);return n?(t?n.muted=!n.muted:n.favorite=!n.favorite,e?Bt(c,n.id,!1):c.episodesDirty=!0,
+d(t?n.muted?"기억에서 뺐어요. 다음 답변부터 넣지 않아요.":"다시 기억해요.":"")):i()}if("del-one"===s)return Nt(c,a.id,!0),c.manifestDirty=!0,d("기억을 삭제했습니다.");if("del-ep"===s)return c.episodesById.delete(a.id),c.episodeVectorsById.delete(a.id),c.episodesDirty=!0,c.epVecDirty=!0,d("에피소드를 삭제했습니다.")
+;if("prune-dormant"===s)return i(`비활성 분기 ${await Lt(c,0)}건을 정리했습니다.`);if("clear-emb-cache"===s){for(const e of c.manifest.chunkIds)c.dirtyVecChunks.add(e);return c.vectorsById.clear(),c.episodeVectorsById.clear(),U.clear(),j.clear(),c.manifestDirty=!0,c.epVecDirty=!0,d("임베딩 캐시를 비웠습니다.")}
+return"clear-chat-rx"===s?(c.manifest.chatRegex=[],c.manifestDirty=!0,d("채팅방 정규식을 초기화했습니다.")):void 0},$a=async()=>{const e=y();if(e){try{await(g()?.showContainer?.("fullscreen"))}catch(e){}(e=>{let a=e.getElementById(h);a||((e=>{if(e.getElementById("araya-style"))return
+;const t=e.createElement("style"),n=`#${h}`
+;t.id="araya-style",t.textContent='&{--bg:#0f1218;--sf:#171b24;--s2:#202633;--bd:#2b3242;--tx:#e8ebf1;--mu:#8e97a9;--ac:#4f7fff;--ok:#5ccf98;--okb:#173a2b;--wn:#f2b860;--wnb:#3b2d15;--dg:#ff7480;position:fixed;inset:0;z-index:99999;background:var(--bg);color:var(--tx);font:14px/1.5 system-ui,-apple-system,sans-serif;display:flex;flex-direction:column}@media(prefers-color-scheme:light){&{--bg:#f4f5f8;--sf:#fff;--s2:#eceef3;--bd:#dce0e8;--tx:#1b1f27;--mu:#667085;--ac:#2f66f0;--ok:#16834f;--okb:#e2f4ea;--wn:#965800;--wnb:#fcefd9;--dg:#c8303e}}*{box-sizing:border-box}.hd{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--sf);border-bottom:1px solid var(--bd)}.sp{flex:1}.ll-body{flex:1;overflow:auto;padding:14px 12px 40px;max-width:720px;width:100%;margin:0 auto}button,input,select{font:inherit;font-size:13px;color:var(--tx);border:1px solid var(--bd);border-radius:8px;min-height:34px}button{background:var(--sf);padding:6px 12px;cursor:pointer}button.pri{background:var(--ac);border-color:var(--ac);color:#fff}button.dg{color:var(--dg)}button.armed{background:var(--dg);border-color:var(--dg);color:#fff}button.ln{border:0;background:none;color:var(--ac);padding:0 2px;min-height:0}button.wide{width:100%;margin-top:10px}.tb{display:flex;background:var(--s2);border-radius:9px;padding:2px;flex:none}.tb button{border:0;background:none;color:var(--mu);min-height:30px}.tb button.on{background:var(--sf);color:var(--tx);font-weight:600}input,select{background:var(--bg);padding:6px 9px;min-width:0}.cd,.ls,.sg{background:var(--sf);border:1px solid var(--bd);border-radius:12px}.cd,.sg{margin-bottom:12px}.cd{padding:12px 14px}.ls{overflow:hidden}.sg{display:block;padding:0 14px}.tg{font-size:11px;padding:1px 7px;border-radius:6px;background:var(--s2);color:var(--mu);white-space:nowrap}.st.ok,.tg.ok{background:var(--okb)}.st.wn,.tg.wn{background:var(--wnb)}.st.ok,.st.wn{border-color:transparent}.st.ok b,.tg.ok{color:var(--ok)}.st.wn b,.tg.wn{color:var(--wn)}.pg{height:6px;border-radius:9px;background:var(--s2);margin:10px 0 6px;overflow:hidden}.pg i{display:block;height:100%;background:var(--ac)}.row,.btns,.sr{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row{margin-bottom:10px}.row.sb{justify-content:space-between;margin:0}#ll-search{flex:1}.mu{color:var(--mu);font-size:12px}.it,.f,.sr{border-top:1px solid var(--bd)}.it:first-child,.sg>.f:first-child,h4+.f,summary+.f{border-top:0}.it.op{background:var(--s2)}.ih{display:flex;gap:8px;align-items:center;padding:10px 14px;cursor:pointer}.ih .n,.ih .s{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ih .n{flex:none;max-width:120px}.ih .s{flex:1;min-width:0}.it.op .s{white-space:normal;font-weight:600}.fv{color:var(--wn)}.id{padding:0 14px 12px}.ax{display:grid;grid-template-columns:52px minmax(0,1fr);gap:4px 10px;font-size:13px;margin:4px 0 8px}.ax>span{color:var(--mu)}.btns{gap:6px;margin:8px 0}pre{white-space:pre-wrap;word-break:break-word;font-size:12px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:320px;overflow:auto;margin:6px 0}code{font-size:12px}.sg>summary{padding:12px 0;font-weight:600;cursor:pointer;list-style:none;display:flex;justify-content:space-between}.sg>summary:after{content:"▾";color:var(--mu)}.sg[open]>summary:after{content:"▴"}summary::-webkit-details-marker{display:none}.sg[open]{padding-bottom:10px}details:not(.sg)>summary{cursor:pointer;color:var(--mu);font-size:12px;padding:6px 0}h4{margin:16px 0 2px;font-size:12px;color:var(--mu)}.f{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0}.f>div{min-width:0}.f input[type=number]{width:100px}.f.w{display:block}.f.w input{width:100%;margin-top:6px}input.sw{appearance:none;-webkit-appearance:none;width:42px;height:24px;min-height:24px;padding:0;border:0;border-radius:99px;background:var(--bd);position:relative;flex:none;cursor:pointer}input.sw:before{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s}input.sw:checked{background:var(--ac)}input.sw:checked:before{left:21px}.sr{gap:6px;padding:8px 0}.sr input:not([type=checkbox]){flex:1;min-width:140px}@media(max-width:600px){.ll-body{padding:10px 10px 40px}button,input:not(.sw),select{min-height:40px}.ar-chat{display:none}}#araya-toast-root{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;z-index:100001;pointer-events:none}.ato{pointer-events:auto;display:flex;gap:12px;align-items:center;padding:9px 14px;border-radius:10px;background:#232a38;color:#fff;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.35)}.ato.err{background:#80262f}.ato button{border:0;background:none;color:#9dbcff;padding:0;min-height:0;font-weight:600}.ed{width:100%;min-height:124px;font:12px/1.45 ui-monospace,monospace;background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:8px;resize:vertical;margin:6px 0}'.replace(/([^{}]+)\{/g,(e,t)=>"@"===t.trim()[0]?e:`${t.split(",").map(e=>"&"===e.trim()?n:`${n} ${e.trim()}`).join(",")}{`),
+e.head?.appendChild(t)
+})(e),a=e.createElement("div"),a.id=h,a.innerHTML=`<div class="hd"><b>${ln(t)}</b><span class="mu ar-chat"></span><span class="sp"></span><div class="tb"><button class="atb" data-act="tab" data-tab="viewer">기억</button><button class="atb" data-act="tab" data-tab="settings">설정</button></div><button data-act="close" aria-label="닫기" title="닫기 · v${ln(n)}">✕</button></div><div class="ll-body"></div><div id="araya-toast-root"></div>`,
+a.addEventListener("click",ba),a.addEventListener("input",e=>{const t=e.target;if("ll-search"===t?.id)return we.ui.searchQuery=t.value||"",we.ui.limit=80,void ha();const n=we.ui.srDraft?.rows
+;if(n&&t?.dataset)for(const[e,a]of[["srVal","value"],["srOpen","open"],["srClose","close"]])if(void 0!==t.dataset[e]){const s=n[+t.dataset[e]];s&&(s[a]=t.value,we.ui.srStatus=ea);break}}),a.addEventListener("change",async e=>{const t=e.target,n=we.ui,a=t?.dataset;if(a?.cfg&&qn[a.cfg]){
+const e=a.cfg,n=((e,t)=>{const[n,,,a,s]=qn[e];return"b"===n?Boolean(t.checked):"n"===n?k(t.value,a,s,v[e]):"s"===n?t.value:M(t.value)})(e,t);return"n"===qn[e][0]&&(t.value=n),await pa({[e]:n}),void(Vn.has(e)&&await ga())}if(void 0!==a?.srCustom){const e=n.srDraft?.rows?.[+a.srCustom];if(e){
+if(e.custom=Boolean(t.checked),e.custom&&!e.open&&!e.close&&e.value.trim())try{const t=se(e.value);e.open=`<${t}>`,e.close=`</${t}>`}catch(t){e.open=e.value}else e.custom||!e.open&&!e.close||(e.value=e.open||e.close);n.srStatus=ea,await ga()}return}if(void 0!==a?.srAct){
+const e=n.srDraft?.rows?.[+a.srAct];return void(e&&(e.action=t.value,n.srStatus=ea))}if("ll-import-file"===t?.id||"ll-rx-file"===t?.id){const e=t.files?.[0];if(t.value="",!e)return;const a="ll-import-file"===t.id;try{const t=await e.text();if(a){const e=await Tn(t,n.pendingFileMode||"migrate")
+;zn(`가져오기 완료: ${e.imported}턴 (${e.mode})`)}else{const e=JSON.parse(t),n=ge(I(e)?e:e?.data||e?.regex||e?.customscript);if(!n.length)throw new Error("editprocess 정규식이 없습니다.");const a=await gt(!1),s=await Rt(a.chatKey);s.manifest.chatRegex=n,s.manifestDirty=!0,await Pt(s,a.label),
+zn(`채팅방 정규식 ${n.length}개 적용`)}await ga()}catch(e){zn(`${a?"가져오기":"정규식"} 실패: ${e.message}`,"err")}}else if(a?.rx){const e=await gt(!1),n=await Rt(e.chatKey),s=new Set(n.manifest.regexOff||[]);t.checked?s.delete(a.rx):s.add(a.rx),n.manifest.regexOff=[...s],n.manifestDirty=!0,await Pt(n,e.label),
+zn("정규식 상태를 저장했습니다.")}else if("rx-useChar"===t?.id||"rx-useMod"===t?.id){const e=await gt(!1);await Qe(e.chatKey,"rx-useChar"===t.id?{useCharRegex:t.checked}:{useModuleRegex:t.checked}),await ga()}}),e.body?.appendChild(a))})(e),we.ui.open=!0,fa(),await ga()}},wa=async()=>{we.ui.open=!1,Zn(),
+Gn&&(clearTimeout(Gn),Gn=null);const e=y()?.getElementById(h);e?.remove&&e.remove(),fa();try{await(g()?.hideContainer?.())}catch(e){}
+},va=[["RisuReplacer","beforeRequest","beforeReq"],["RisuReplacer","afterRequest","afterReq"],["RisuScriptHandler","display","display"],["RisuScriptHandler","process","process"],["RisuChatListener","output","chatOutput"]],ka=async()=>{if(we.unloaded)return;we.unloaded=!0,bn()
+;for(const e of we.chatsCache.values())(e.dirtyChunks.size||e.dirtyVecChunks.size||e.manifestDirty||e.episodesDirty||e.epVecDirty)&&await Pt(e).catch(()=>{});await wa();const e=g();if(!e)return;const t=async e=>{try{await e()}catch(e){}}
+;for(const[n,a,s]of va)we.handles[s]&&await t(()=>e[`remove${n}`]?.(a,we.handles[s]));await t(()=>e.unregisterUIPart?.(d)),await t(()=>e.unregisterUIPart?.(u))};return{state:we,start:async()=>{if(we.started)return;we.started=!0,we.unloaded=!1,await Le();const e=g();if(e){we.handles={beforeReq:Nn,
+afterReq:Dn,display:jn,process:Kn,chatOutput:_n};for(const[t,n,a]of va)await(e[`add${t}`]?.(n,we.handles[a]));await(e.registerSetting?.(t,$a,"📚","html",u)),await(e.registerButton?.({name:t,icon:"📚",iconType:"html",location:"chat",id:d},$a)),await(e.onUnload?.(ka))}},unload:ka,loadCfg:Le,
+saveCfg:De,loadChatOverride:He,getEffectiveCfg:Je,saveChatCfg:Qe,clearChatCfg:Ge,resolveCurrentChatScope:gt,loadChatStore:Rt,syncLiveChat:qt,getActiveRecords:Kt,getActiveEpisodes:zt,handleBeforeRequest:Nn,handleAfterRequest:Dn,handleChatOutput:_n,scrubPacketForDisplay:jn,handleProcessScript:Kn,
+evaluateContextCut:Yt,syncCutVar:Vt,resolveUserInputAndContext:hn,collectRegexEntries:wt,buildRecallContext:xn,callHostLLM:Gt,embedBatch:Zt,embedText:en,embedAndStoreRecords:dn,runMaintenanceJob:An,runAutoCatchup:Ln,cancelCurrentJob:bn,saveManualPacket:En,exportChatBackup:Mn,importChatBackup:Tn,
+openUI:$a,closeUI:wa,renderUiBody:ga,syncFloatPill:fa}}const dn={PLUGIN_NAME:t,PLUGIN_VERSION:n,CHUNK_SIZE:25,DEFAULT_CFG:v,PH_MEMORY:l,Lru:z,withTimeout:q,fnv1a64:V,estimateTokens:Y,applySourceFilter:fe,stripPacketComments:W,stripLegacyHayakuPackets:J,stripArayaContextArtifacts:G,
+defaultSourceRules:()=>({version:1,ignoredTags:["analysis","chainofthought","details","image","img","lb-lazy","lb-stage","lb-stage-marker","lb-xnai","ooc","reasoning","sot-memo","status","statusdata","think","thinking","thought","thoughts"],unwrapTags:[],sourceTags:[],
+controls:["html-comment","lbdata"]}),inferSourceTag:se,normalizeSourceRules:oe,projectSourceRules:de,resolveEffectiveSourceRules:ue,scanChatSourceTags:he,evalLightCbs:me,editProcessOnly:ge,regexKey:ye,runRegexScripts:xe,storyClockFromText:$e,parseCalendarSpec:Me,formatCalendarDate:Re,
+resolveWeekday:Pe,parseTimeExpression:De,formatStoryTime:Le,computeStoryTimeline:_e,formatTimeAgo:je,computeEpisodeTimeRange:sn,buildEpisodeResumMessages:rn,buildEpisodeEmbeddingInput:on,hasChatProvenance:lt,extractWrappedCurrentInput:dt,isHardAuxiliaryPrompt:ut,isSyntheticUserMeta:it,
+formatAxisItem:Ve,parsePendingHorizonMin:bt,isStaleTransientPending:$t,buildMemoryLifecycle:Jt,trimChatForInFlightReroll:Qt,isOocMessage:te,parseFlatPacket:Ye,formatInlinePacketComment:We,hasValidPacket:ze,emptyPacket:Ke,quantizeVector:Xe,dequantizeVector:Ze,cosineSimilarity:et,
+detectEmbeddingProvider:(e="",t="")=>/contextualizedembeddings/i.test(e)||/^voyage-context/i.test(t)?"voyage-context":/voyageai\.com/i.test(e)||/^voyage-/i.test(t)?"voyage":"openai",resolveEmbUrl:tt,resolveEmbModel:nt,tokenizeSearchTerms:st,bm25ScoreDocs:rt,extractLiveTurns:mt,
+buildInlinePacketGuide:tn,buildLlmPacketMessages:nn,romanizeHangulText:Pt,extractBilingualNameParts:Mt,getKoreanShortName:Nt,buildEntityMentionRegex:Lt,mentionsEntityInText:Dt,extractPromptIdentities:Et,buildEntityAliasIndex:Ut,analyzeEmotionLite:Ft,analyzeUserIntentLite:Wt,
+parseMemoryQueryCommand:ee,packetToEditText:Fe,injectPayloadPreview:He};if(w)module.exports={createPluginRuntime:cn,internals:dn};else if($){if("function"==typeof e.__ARAYA_UNLOAD__)try{e.__ARAYA_UNLOAD__()}catch(e){}const t=cn($);e.__ARAYA_UNLOAD__=t.unload,t.start().catch(()=>{})}
+}("undefined"!=typeof globalThis?globalThis:window);

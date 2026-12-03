@@ -128,7 +128,7 @@ async function runTests() {
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
-    assert.match(head, /^\/\/@version\s+0\.3\.7/m);
+    assert.match(head, /^\/\/@version\s+0\.4\.0/m);
     assert.match(head, /^\/\/@update-url\s+https:\/\/raw\.githubusercontent\.com\/rusinus12-droid\/ARAYA\/refs\/heads\/main\/ARAYA\.js$/m);
   });
 
@@ -487,7 +487,8 @@ async function runTests() {
       { role: 'user', content: '보물 찾아가자' }
     ], 'model');
 
-    assert.match(out[0].content, /SYSTEM START\n<ARAYA_MEMORY>[\s\S]*<\/ARAYA_MEMORY>\nSYSTEM END/);
+    assert.match(out[0].content, /SYSTEM START\n<ARAYA_MEMORY(?:\s[^>]*)?>[\s\S]*<\/ARAYA_MEMORY>\nSYSTEM END/);
+    assert.ok(out.some(m => typeof m.content === 'string' && m.content.includes('<ARAYA_MEMORY role="live">')));
     assert.doesNotMatch(out[0].content, /\[LIBLite\.memory\]/);
     assert.match(out[out.length - 2].content, /ARAYA_PACKET_GUIDE/);
 
@@ -586,7 +587,7 @@ async function runTests() {
     assert.equal(imp.imported, 1);
 
     const req = await host.hooks.beforeRequest[0]([{ role: 'user', content: '벚꽃 나무 약속' }], 'model');
-    const memMsg = req.find(m => String(m.content).includes('<ARAYA_MEMORY>'));
+    const memMsg = req.find(m => String(m.content).includes('<ARAYA_MEMORY role="live">'));
     assert.ok(memMsg);
     assert.match(memMsg.content, /벚꽃 나무 아래/);
   });
@@ -653,6 +654,8 @@ async function runTests() {
     const dirtyOutgoing = [
       { role: 'system', content: 'SYSTEM BASE' },
       { role: 'system', content: '<ARAYA_MEMORY>\n[ACTIVE SCENE]\nLOC: 낡은 메모리\n</ARAYA_MEMORY>' },
+      { role: 'system', content: '<ARAYA_MEMORY role="archive">\n낡은 아카이브\n</ARAYA_MEMORY>' },
+      { role: 'system', content: '<ARAYA_MEMORY role="live">\n낡은 라이브\n</ARAYA_MEMORY>' },
       { role: 'system', content: 'PREFIX [ARAYA_PACKET_GUIDE]\nold guide\n[/ARAYA_PACKET_GUIDE]' },
       { role: 'assistant', content: '응답 A\n<!-- ARAYA_PKT\nS: 오래된 인라인 패킷\n-->' },
       { role: 'assistant', content: [{ type: 'text', text: '응답 B\n```xml\n<!-- ARAYA_PKT\nS: 멀티모달 패킷\n-->\n```' }] },
@@ -662,13 +665,16 @@ async function runTests() {
     // In inline mode: stale blocks/empty wrapper removed; ONLY fresh ARAYA_MEMORY + ARAYA_PACKET_GUIDE injected
     await rt.saveCfg({ packetMode: 'inline' });
     const outInline = await host.hooks.beforeRequest[0](dirtyOutgoing, 'model');
-    assert.ok(rt.state.stats.lastRecall.strippedArtifacts >= 4);
+    assert.ok(rt.state.stats.lastRecall.strippedArtifacts >= 6);
     assert.ok(!outInline.some(m => typeof m.content === 'string' && m.content.includes('낡은 메모리')));
+    assert.ok(!outInline.some(m => typeof m.content === 'string' && m.content.includes('낡은 아카이브')));
+    assert.ok(!outInline.some(m => typeof m.content === 'string' && m.content.includes('낡은 라이브')));
     assert.ok(!outInline.some(m => typeof m.content === 'string' && m.content.includes('old guide')));
     assert.ok(!outInline.some(m => typeof m.content === 'string' && m.content.includes('오래된 인라인 패킷')));
     const multiMsg = outInline.find(m => Array.isArray(m.content));
     assert.equal(multiMsg.content[0].text, '응답 B');
-    assert.equal(outInline.filter(m => typeof m.content === 'string' && m.content.includes('<ARAYA_MEMORY>')).length, 1);
+    assert.ok(outInline.filter(m => typeof m.content === 'string' && /<ARAYA_MEMORY\b/.test(m.content)).length >= 1);
+    assert.equal(outInline.filter(m => typeof m.content === 'string' && m.content.includes('<ARAYA_MEMORY role="live">')).length, 1);
     assert.equal(outInline.filter(m => typeof m.content === 'string' && m.content.includes('[ARAYA_PACKET_GUIDE]')).length, 1);
 
     // In llm mode: ZERO ARAYA_PKT / ARAYA_PACKET_GUIDE anywhere in outgoing context
@@ -677,7 +683,9 @@ async function runTests() {
     const serialized = JSON.stringify(outLlm);
     assert.doesNotMatch(serialized, /ARAYA_PKT/);
     assert.doesNotMatch(serialized, /ARAYA_PACKET_GUIDE/);
-    assert.equal(outLlm.filter(m => typeof m.content === 'string' && m.content.includes('<ARAYA_MEMORY>')).length, 1);
+    assert.ok(!outLlm.some(m => typeof m.content === 'string' && (m.content.includes('낡은 아카이브') || m.content.includes('낡은 라이브'))));
+    assert.ok(outLlm.filter(m => typeof m.content === 'string' && /<ARAYA_MEMORY\b/.test(m.content)).length >= 1);
+    assert.equal(outLlm.filter(m => typeof m.content === 'string' && m.content.includes('<ARAYA_MEMORY role="live">')).length, 1);
 
     await rt.unload();
     assert.equal(host.hooks.process.length, 0);
@@ -840,7 +848,7 @@ async function runTests() {
     ];
     const outMain = await host.hooks.beforeRequest[0](reqDelta, 'main');
     assert.equal(rt.state.stats.lastRecall.inputSource, 'request_delta');
-    const injIdx = outMain.findIndex(m => typeof m.content === 'string' && m.content.includes('<ARAYA_MEMORY>'));
+    const injIdx = outMain.findIndex(m => typeof m.content === 'string' && m.content.includes('<ARAYA_MEMORY role="live">'));
     const uNewIdx = outMain.findIndex(m => m.memo === 'u_new');
     assert.equal(injIdx + 1, uNewIdx);
 
@@ -1081,7 +1089,7 @@ async function runTests() {
 
     // Recall injects [STORY ARCS]
     const reqOut = await host.hooks.beforeRequest[0]([{ role: 'user', content: '유적에서 얻은 단검 이야기' }], 'model');
-    const memBlock = reqOut.find(m => String(m.content).includes('<ARAYA_MEMORY>')).content;
+    const memBlock = reqOut.find(m => String(m.content).includes('<ARAYA_MEMORY role="archive">')).content;
     assert.match(memBlock, /\[STORY ARCS\]/);
     assert.match(memBlock, /EP1 · T1~T4 · 2026-06-01 ~ 2026-06-04/);
     assert.match(memBlock, /은 단검 소지/);
@@ -1337,7 +1345,7 @@ async function runTests() {
     ];
     const out = await hOoc.hooks.beforeRequest[0](reqMsgs, 'model');
     const joined = out.map(m => m.content).join('\n\n');
-    assert.ok(joined.includes('<ARAYA_MEMORY>'), 'OOC request should keep <ARAYA_MEMORY> recall');
+    assert.ok(/<ARAYA_MEMORY\b/.test(joined), 'OOC request should keep <ARAYA_MEMORY> recall');
     assert.ok(!joined.includes('[ARAYA_PACKET_GUIDE]'), 'OOC request with Leave marker must suppress [ARAYA_PACKET_GUIDE]');
     await rtOoc.unload();
   });
@@ -1857,7 +1865,7 @@ async function runTests() {
       { role: 'user', content: '[Hyeyeon turning-point evidence]\n{"latest":"distance"}' }
     ], 'model');
 
-    const memMsg = outMsgs.find(m => m.role === 'system' && m.content.includes('<ARAYA_MEMORY>'));
+    const memMsg = outMsgs.find(m => m.role === 'system' && m.content.includes('<ARAYA_MEMORY role="live">'));
     assert.ok(memMsg, 'Must inject <ARAYA_MEMORY>');
     assert.match(memMsg.content, /2026-09-08 21:05/);
     assert.match(memMsg.content, /빵을 건넸다/);
@@ -2067,7 +2075,7 @@ async function runTests() {
     assert.match(b, /\[N\][\s\S]*10분 약속 \| 10분 동안 안 올라오면 내려오기로 함 \(→ T2 완료\)/);
     assert.match(b, /\[T1 · 2026-03-10 21:00 · 어제\(16시간 전\) · 완료됨\(T2\)\]/);
     assert.match(b, /\[이후 결과 · T2\]: 약속대로 아린이 내려옴/);
-    assert.match(b, /\[E\][\s\S]*철수 \| 오른팔 골절 ↳ 이후 갱신\(T3\): 철수\.치료 \| 깁스 제거, 완치/);
+    assert.match(b, /\[ACTIVE CAST\][\s\S]*철수:[\s\S]*깁스 제거, 완치 \[T3\][\s\S]*오른팔 골절 \[T1\]/);
     assert.match(b, /\[이후 변동\]: T3 철수\.치료 \| 깁스 제거, 완치/);
 
     // Closed-loop open P hooks: visible recent T4 hook ('내일 회의') still reaches inline guide, LLM extractor, and episode resummarizer
@@ -2200,6 +2208,358 @@ async function runTests() {
     const epMsgs = internals.buildEpisodeResumMessages(rt.getActiveRecords(st).slice(0, 2), [], rt.state.cfg);
     assert.match(epMsgs[0].content, /Actor -> Action -> Target/);
     assert.match(epMsgs[0].content, /WHO did WHAT to WHOM/i);
+
+    await rt.unload();
+  });
+
+  // 40. Latest STORY ARCS survival under tight budget, generic continuation focus fallback, and [OPEN HOOKS] dedup
+  await test('buildRecallContext preserves latest episode over older overflow, falls back generic continue focus, and deduplicates open hooks', async () => {
+    const tList = [
+      [
+        '첫 만남.',
+        '봄이와 푸딩이 골목 카페에서 커피를 마시며 주말 계획을 세웠다.\n<!-- ARAYA_PKT\nS: 카페 만남.\nLOC: 카페 | TIME: 1일차 15:00 | CAST: 봄이, 푸딩\nE: 봄이 | 1일차 만남\nN: 카페 대화 | 주말 약속\n-->'
+      ],
+      [
+        '사장과 24시간 테스트.',
+        '사장이 봄이를 반 지하 창고로 데려와 24시간 지구력 테스트와 여덟 명~열두 명 순번을 통보했고, 봄이는 재떨이를 쥐고 "너 이 새끼 얼굴 건드리면 가만 안 둬"라며 노려보았다.\n<!-- ARAYA_PKT\nS: 사장이 봄이에게 24시간 지구력 테스트를 강요하고 봄이가 맞섰다.\nLOC: 창고 방 | TIME: 3일차 20:20 | CAST: 봄이, 사장\nE: 사장 | 봄이 납치 주범, 24시간 지구력 테스트 강요\nP: 24시간 지구력 테스트 | 사장이 강요한 24시간 테스트를 버텨야 함\n-->'
+      ],
+      [
+        '둘째 조 대기.',
+        '봄이가 매트 밑 숟가락을 확인하고, 밤에 나머지 남자들이 다시 와 성적 착취를 이어갈 예정임을 확인했다.\n<!-- ARAYA_PKT\nS: 숟가락 확인.\nLOC: 창고 방 | TIME: 4일차 11:00 | CAST: 봄이, 나이 든 남자\nP: 창고 방 밤 착취 예정 | 오늘 밤 창고 방에 나머지 남자들이 다시 와 봄이를 착취할 예정\n-->'
+      ],
+      [
+        '셋째 조 대기.',
+        '봄이가 온열매트를 확인하고, 오늘 밤 나머지 남자들이 다시 와 성적 착취를 이어가기로 예정되었음을 확인했다.\n<!-- ARAYA_PKT\nS: 온열매트 확인.\nLOC: 창고 방 | TIME: 4일차 12:00 | CAST: 봄이, 어린 남자\nP: 오늘 밤 창고 착취 유예 | 오늘 밤 창고 방에 나머지 남자들이 다시 와 봄이를 착취할 예정\n-->'
+      ],
+      [
+        '세 시 방문 예고.',
+        '나이 든 남자가 창고 문을 열고 세 시에 사장이 온다고 전했다.\n<!-- ARAYA_PKT\nS: 세 시에 사장이 창고 방에 온다고 예고됨.\nLOC: 창고 방 | TIME: 4일차 14:05 | CAST: 봄이, 안경 남자, 사장이 곧 옴\n-->'
+      ],
+      [
+        '안경 남자 퇴장.',
+        '안경 남자가 나간 뒤 사장이 문을 열고 들어와 봄이를 바라보았다.\n<!-- ARAYA_PKT\nS: 사장이 창고 방에 들어왔다.\nLOC: 창고 방 | TIME: 4일차 14:30 | CAST: 봄이, 사장\n-->'
+      ]
+    ];
+    const msgs = tList.flatMap(([u, a], i) => [
+      { chatId: `au${i + 1}`, role: 'user', data: u },
+      { chatId: `aa${i + 1}`, role: 'char', data: a }
+    ]);
+    const host = createMockHost({ id: 'c-arc-latest-first', message: msgs });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 2, totalBudgetChars: 2600, maxItemsPerAxis: 3 });
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, host.state.character.chats[0]);
+
+    const recs = rt.getActiveRecords(st);
+    const ep1Summary = '긴 1일차 요약 '.repeat(26);
+    const epLatestSummary = '3일차 사장이 봄이를 납치해 반 지하 창고에 가두고 24시간 지구력 테스트를 강요했다.';
+    st.episodesById.set('ep_old', {
+      id: 'ep_old', seq: 1, origin: 'live', turnIds: [recs[0].id],
+      startTurnIdx: 0, endTurnIdx: 0, timeRange: '1일차 15:00', favorite: false,
+      packet: {
+        source: 'llm', partial: false, s: ep1Summary, loc: '카페', time: '1일차', cast: ['봄이', '푸딩'],
+        axes: { E: [{ key: '봄이', text: '1일차 긴 요약 엔티티 정보' }], W: [{ key: '카페', text: '1일차 긴 장소 정보' }], N: [], P: [] },
+        resolved: []
+      }
+    });
+    st.episodesById.set('ep_latest', {
+      id: 'ep_latest', seq: 2, origin: 'live', turnIds: [recs[1].id, recs[2].id, recs[3].id],
+      startTurnIdx: 1, endTurnIdx: 3, timeRange: '3일차 20:20 ~ 4일차 12:00', favorite: false,
+      packet: {
+        source: 'llm', partial: false, s: epLatestSummary, loc: '창고 방', time: '4일차 12:00', cast: ['봄이', '사장'],
+        axes: { E: [{ key: '사장', text: '봄이 납치 주범, 24시간 테스트 강요' }], W: [], N: [], P: [] },
+        resolved: []
+      }
+    });
+    st.manifest.nextEpisodeSeq = 3;
+    st.episodesDirty = true;
+    st.manifestDirty = true;
+
+    const vis = [
+      ...msgs.slice(-4).map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'au_cont', role: 'user', content: '직전 상황을 이어서 묘사하세요.' }
+    ];
+    const resolved = rt.resolveUserInputAndContext(vis, host.state.character.chats[0], null, rt.state.cfg);
+    const recall = await rt.buildRecallContext(st, vis, rt.state.cfg, resolved, { removedSet: new Set(), blockedSet: new Set() });
+
+    const arcStart = recall.block.indexOf('[STORY ARCS]');
+    const nextSecRel = arcStart !== -1 ? recall.block.slice(arcStart + 12).search(/\n\[(?:AXIS SUMMARY|PAST EPISODES|OPEN HOOKS|ACTIVE CAST|ACTIVE SCENE)\]\n/) : -1;
+    const arcSec = arcStart !== -1 && nextSecRel !== -1 ? recall.block.slice(arcStart, arcStart + 12 + nextSecRel) : '';
+    assert.match(arcSec, /EP2 · T2~T4/, 'Latest EP2 must survive tight arcBudget even when EP1 is long');
+    assert.match(arcSec, /24시간 지구력 테스트/, 'Latest EP2 kidnapping & 24h test summary must be present');
+
+    const pastStart = recall.block.indexOf('\n[PAST EPISODES]\n');
+    const hookStart = recall.block.indexOf('\n[OPEN HOOKS]\n');
+    const activeStart = recall.block.indexOf('\n[ACTIVE SCENE]\n');
+    const hookSec = hookStart !== -1 && activeStart !== -1 ? recall.block.slice(hookStart, activeStart) : '';
+    const nightHookCount = (hookSec.match(/나머지 남자들이 다시 와 봄이를 착취/g) || []).length;
+    assert.equal(nightHookCount, 1, 'Near-duplicate P-axis hooks across turns should collapse to 1 slot');
+    assert.match(hookSec, /24시간 지구력 테스트/, 'Distinct 24h test hook must not be crowded out across midnight');
+
+    const pastSec = pastStart !== -1 && hookStart !== -1 ? recall.block.slice(pastStart, hookStart) : '';
+    assert.match(pastSec, /\[T2 ·/, 'Generic continue fallback should use active scene Boss/warehouse focus to recall T2');
+
+    await rt.unload();
+  });
+
+  // 41. Weekday anchoring & custom calendar engine (Gregorian lock, fantasy DSL, lunar, reverse BC, CAL: auto-discovery)
+  await test('Weekday anchoring & custom calendar engine (Gregorian lock, fantasy DSL, lunar, reverse BC, CAL: auto-discovery)', async () => {
+    // 1) Standard Gregorian weekday resolution
+    const gregRecs = [{ rawA: '', packet: { time: '2026-03-14 19:30' } }];
+    const gregClk = internals.computeStoryTimeline(gregRecs);
+    assert.equal(gregClk.weekday, '토');
+    assert.equal(gregRecs[0].computedTime.weekday, '토');
+
+    // 2) Conflicting Gregorian date vs established story weekday (Han Bomi regression: 3일차 일요일 -> 4일차 2025-04-17 is 월, not 목)
+    const bomiMsgs = [
+      { chatId: 'bu1', role: 'user', data: '3일차 일요일 아침이다.' },
+      { chatId: 'ba1', role: 'char', data: '봄이가 일어났다.\n<!-- ARAYA_PKT\nS: 3일차 일요일 아침\nLOC: 703호 | TIME: 3일차 (일) 08:00 | CAST: 봄이\n-->' },
+      { chatId: 'bu2', role: 'user', data: '다음날 아침이 되었다.' },
+      { chatId: 'ba2', role: 'char', data: '4일차 아침.\n<!-- ARAYA_PKT\nS: 4일차 월요일 아침\nLOC: 703호 | TIME: 다음날 08:30 | CAST: 봄이\n-->' },
+      { chatId: 'bu3', role: 'user', data: '잠시 후.' },
+      { chatId: 'ba3', role: 'char', data: '시계를 봤다.\n<!-- ARAYA_PKT\nS: 2025.04.17 오전 9시\nLOC: 703호 | TIME: 2025-04-17 09:00 | CAST: 봄이\n-->' }
+    ];
+    const hostBomi = createMockHost({ id: 'c-bomi-wd', message: bomiMsgs });
+    const rtBomi = createPluginRuntime(hostBomi.api);
+    await rtBomi.start();
+    const scB = await rtBomi.resolveCurrentChatScope(true);
+    const stB = await rtBomi.loadChatStore(scB.chatKey);
+    await rtBomi.syncLiveChat(stB, hostBomi.state.character.chats[0]);
+    const recsB = rtBomi.getActiveRecords(stB);
+    assert.equal(recsB[0].computedTime.display, '2025-04-16 08:00', 'Day 3 should backfill to 2025-04-16');
+    assert.equal(recsB[0].computedTime.weekday, '일', '2025-04-16 must stay 일 (NOT real-calendar 수)');
+    assert.equal(stB.manifest.storyClock.weekday, '월', '2025-04-17 must stay 월 (NOT real-calendar 목)');
+    const recallB = await rtBomi.buildRecallContext(stB, bomiMsgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })), rtBomi.state.cfg);
+    assert.match(recallB.block, /DAY: 월 \(작중 요일 고정\)/);
+    await rtBomi.unload();
+
+    // 3) Custom fantasy calendar DSL: month/year rollover, 5-day cycle, backfill from 1일차, formatTimeAgo, ACTIVE SCENE CALENDAR:
+    const fantSpec = '황제력 | 월:화염월:30,빙결월:30,바람월:30,대지월:30 | 요일:빛,불,물,바람,어둠 | 기준:412-1-1=0';
+    const fantCal = internals.parseCalendarSpec(fantSpec);
+    assert.ok(fantCal && fantCal.yearDays === 120 && fantCal.weekdays.length === 5);
+    const fantRecs = [
+      { rawA: '', turnIdx: 0, packet: { time: '1일차 밤' } },
+      { rawA: '', turnIdx: 1, packet: { time: '황제력 412년 화염월 30일 14:00' } },
+      { rawA: '', turnIdx: 2, packet: { time: '다음날 09:00' } },
+      { rawA: '', turnIdx: 3, packet: { time: '대지월 30일 22:00' } },
+      { rawA: '', turnIdx: 4, packet: { time: '다음날 06:00' } }
+    ];
+    const fantClk = internals.computeStoryTimeline(fantRecs, '', null, fantSpec);
+    assert.equal(fantRecs[0].computedTime.display, '황제력 412년 화염월 29일 밤');
+    assert.equal(fantRecs[1].computedTime.display, '황제력 412년 화염월 30일 14:00');
+    assert.equal(fantRecs[2].computedTime.display, '황제력 412년 빙결월 1일 09:00');
+    assert.equal(fantRecs[3].computedTime.display, '황제력 412년 대지월 30일 22:00');
+    assert.equal(fantRecs[4].computedTime.display, '황제력 413년 화염월 1일 06:00');
+    assert.equal(fantClk.weekday, internals.resolveWeekday(fantClk.st, fantCal));
+    assert.notEqual(fantRecs[2].computedTime.weekday, fantRecs[1].computedTime.weekday, '5-day cycle advances +1 per day');
+    assert.equal(internals.formatTimeAgo(fantRecs[3].computedTime.st, fantClk.st, 3, 4, 'live'), '어제(8시간 전)');
+
+    const fantHost = createMockHost({
+      id: 'c-fant',
+      message: [
+        { chatId: 'fu1', role: 'user', data: '출발한다.' },
+        { chatId: 'fa1', role: 'char', data: '제국 서부로 떠났다.\n<!-- ARAYA_PKT\nS: 빙결월 첫날 행군\nLOC: 북부 관문 | TIME: 황제력 412년 화염월 30일 14:00 | CAST: 기사단\n-->' },
+        { chatId: 'fu2', role: 'user', data: '다음날 아침.' },
+        { chatId: 'fa2', role: 'char', data: '빙결월이 밝았다.\n<!-- ARAYA_PKT\nS: 빙결월 1일 도착\nLOC: 성채 | TIME: 다음날 09:00 | CAST: 기사단\n-->' }
+      ]
+    });
+    const rtFant = createPluginRuntime(fantHost.api);
+    await rtFant.start();
+    await rtFant.saveCfg({ storyCalendar: fantSpec });
+    const scF = await rtFant.resolveCurrentChatScope(true);
+    const stF = await rtFant.loadChatStore(scF.chatKey);
+    await rtFant.syncLiveChat(stF, fantHost.state.character.chats[0]);
+    const recF = await rtFant.buildRecallContext(stF, [{ role: 'user', content: '다음', memo: 'fu3' }], rtFant.state.cfg);
+    assert.match(recF.block, /NOW: T2 · 황제력 412년 빙결월 1일 09:00 \| LOC: 성채 \| CAST: 기사단 \| DAY: /);
+    assert.match(recF.block, /CALENDAR: 황제력\|화염월\(30\),빙결월\(30\),바람월\(30\),대지월\(30\)\|요일:빛,불,물,바람,어둠/);
+    await rtFant.unload();
+
+    // 4) Lunar calendar (음력, 30/29 + 초사흘/보름) and reverse-year calendar (기원전)
+    const lunRecs = [
+      { rawA: '', packet: { time: '음력 200년 1월 보름' } },
+      { rawA: '', packet: { time: '음력 200년 2월 29일' } },
+      { rawA: '', packet: { time: '다음날' } },
+      { rawA: '', packet: { time: '3월 초사흘' } }
+    ];
+    internals.computeStoryTimeline(lunRecs, '', null, '음력');
+    assert.equal(lunRecs[0].computedTime.display, '음력 200년 1월 15일');
+    assert.equal(lunRecs[2].computedTime.display, '음력 200년 3월 1일');
+    assert.equal(lunRecs[3].computedTime.display, '음력 200년 3월 3일');
+
+    const bcRecs = [
+      { rawA: '', packet: { time: '기원전 44년 12월 31일' } },
+      { rawA: '', packet: { time: '다음날' } }
+    ];
+    const bcClk = internals.computeStoryTimeline(bcRecs, '', null, '기원전');
+    assert.equal(bcRecs[0].computedTime.display, '기원전 44년 12월 31일');
+    assert.equal(bcClk.display, '기원전 43년 1월 1일');
+
+    // 5) Inline CAL: auto-discovery, zero-config custom era inference, and backup/seed migration
+    const calPkt = internals.parseFlatPacket('<!-- ARAYA_PKT\nS: 즉위식\nLOC: 황궁 | TIME: 성력 10년 1월 30일 (성일) | CAST: 황제\nCAL: 성력 | 월:30x12 | 요일:성일,월일,화일,수일,목일 | 기준:10-1-1=0\n-->');
+    assert.equal(calPkt.cal, '성력 | 월:30x12 | 요일:성일,월일,화일,수일,목일 | 기준:10-1-1=0');
+    const infRecs = [
+      { rawA: '', packet: { time: '제국력 412년 3월 30일' } },
+      { rawA: '', packet: { time: '다음날' } }
+    ];
+    const infClk = internals.computeStoryTimeline(infRecs);
+    assert.equal(infClk.display, '제국력 412년 4월 1일');
+
+    const hCal = createMockHost({
+      id: 'c-cal-mig-1',
+      message: [
+        { chatId: 'cu1', role: 'user', data: '즉위식.' },
+        { chatId: 'ca1', role: 'char', data: '황궁.\n<!-- ARAYA_PKT\nS: 성력 10년\nLOC: 황궁 | TIME: 성력 10년 1월 30일 (화일) | CAST: 황제\nCAL: 성력 | 월:30x12 | 요일:성일,월일,화일,수일,목일 | 기준:10-1-1=0\n-->' }
+      ]
+    });
+    const rtMig = createPluginRuntime(hCal.api);
+    await rtMig.start();
+    const scM1 = await rtMig.resolveCurrentChatScope(true);
+    const stM1 = await rtMig.loadChatStore(scM1.chatKey);
+    await rtMig.syncLiveChat(stM1, hCal.state.character.chats[0]);
+    const bkCal = await rtMig.exportChatBackup({ includeVectors: false });
+    assert.ok(bkCal.storyClockSeed?.calendar && bkCal.storyClockSeed?.wdAnchor);
+
+    hCal.state.character.chats.push({
+      id: 'c-cal-mig-2',
+      message: [
+        { chatId: 'cu2', role: 'user', data: '다음날.' },
+        { chatId: 'ca2', role: 'char', data: '새달.\n<!-- ARAYA_PKT\nS: 2월 1일\nLOC: 황궁 | TIME: 다음날 | CAST: 황제\n-->' }
+      ]
+    });
+    hCal.state.chatIdx = 1;
+    await rtMig.importChatBackup(bkCal, 'migrate');
+    const scM2 = await rtMig.resolveCurrentChatScope(true);
+    const stM2 = await rtMig.loadChatStore(scM2.chatKey);
+    await rtMig.syncLiveChat(stM2, hCal.state.character.chats[1]);
+    assert.equal(stM2.manifest.storyClock.display, '성력 10년 2월 1일');
+    assert.equal(stM2.manifest.storyClock.weekday, '수일');
+    await rtMig.unload();
+  });
+
+  // 42. Native cast-aware recall isolation, role-placeholder unification & emergent NPC character isolation
+  await test('Native cast-aware recall isolation, role-placeholder unification, and emergent NPC character isolation', async () => {
+    const sysLore = {
+      role: 'system',
+      content: '[CHARACTER LORE — 한봄이]\n[Character Description]\n한봄이 profile\n- Name: 한봄이 (Han Bom-i)\n- Speech: 거친 반말과 욕설'
+    };
+    const sysPersona = {
+      role: 'system',
+      content: '[USER PERSONA — 푸딩]\n20대 대학생 남성 주인공.'
+    };
+    const turns = [
+      [
+        '창고에서 애무했다.',
+        '봄이는 목덜미까지 붉어지며 신음을 삼켰다. 문가의 어린 남자가 시선을 피했다.\n<!-- ARAYA_PKT\nS: 창고에서 봄이를 애무했고 문가의 어린 남자가 지켜봄.\nLOC: 반지하 창고 | TIME: 3일차 22:00 | CAST: 푸딩, 봄이, 어린 남자\nE: 봄이.반응 | 목덜미까지 붉어짐\nN: 창고 애무 | 푸딩이 봄이의 몸을 애무하며 키스함\n-->'
+      ],
+      [
+        '꿈속에서 키스했다.',
+        '꿈속의 방에서 그녀는 푸딩의 목을 끌어안고 깊게 키스하며 몸을 섞었다.\n<!-- ARAYA_PKT\nS: 봄이가 꿈속 방에서 푸딩과 키스하고 성교함.\nLOC: 창고 방 (봄이의 꿈속) | TIME: 4일차 03:00 | CAST: 푸딩, 봄이\nW: 꿈속 방 | 두 사람만의 밀실 공간\nN: 꿈속 키스 | 푸딩과 봄이가 깊게 키스하며 정사를 나눔\nP: 꿈속 정사 | 꿈속에서 서로를 탐함\n-->'
+      ],
+      [
+        '잠에서 깼다.',
+        '봄이가 창고 바닥에서 눈을 떴다.\n<!-- ARAYA_PKT\nS: 봄이가 꿈에서 깨어남.\nLOC: 반지하 창고 | TIME: 4일차 07:00 | CAST: 봄이\nRESOLVED: 꿈속 정사\n-->'
+      ],
+      [
+        '카페 화장실 확인.',
+        '푸딩과 봄이가 24시 카페 화장실에 잠시 들러 세면대 거울을 확인했다.\n<!-- ARAYA_PKT\nS: 24시 카페 화장실에 들름.\nLOC: 24시 무인·야간 카페 화장실 | TIME: 5일차 14:00 | CAST: 푸딩, 봄이\nW: 카페 화장실 | 좁은 세면대와 내부 잠금장치가 있는 단칸 화장실\nE: 봄이.상태 | 발목이 살짝 삐끗함\n-->'
+      ],
+      [
+        '역 앞에서 저녁 약속을 잡고 헤어졌다.',
+        '봄이는 저녁 여섯 시 이후에 다시 만나자며 손을 흔들고 골목으로 사라졌다.\n<!-- ARAYA_PKT\nS: 저녁 6시 이후 재회하기로 약속하고 봄이가 떠남.\nLOC: 역 앞 | TIME: 5일차 16:30 | CAST: 푸딩, 봄이\nE: 푸딩.봄이와의 재회 약속 | 오늘 저녁 6시 이후 다시 만나기로 함\nP: 저녁 6시 봄이 재회 | 오늘 저녁 6시 이후 봄이와 다시 만나기로 함\n-->'
+      ],
+      [
+        '24시 카페 여자 점원을 데리고 화장실로 들어왔다.',
+        '"손님, 잠깐만요… 저 교대까지 이십 분도 안 남았어요." 명찰에 적힌 이름, 서연이 조심스레 뒷걸음질쳤다.\n<!-- ARAYA_PKT\nS: 남자 손님(그)이 카페 알바생 서연을 데리고 화장실로 들어옴.\nLOC: 24시 카페 화장실 | TIME: 5일차 17:10 | CAST: 남자 손님(그), 서연\nE: 남자 손님(그).상태 | 서연과 단칸 화장실 안에 들어옴\nE: 서연.태도 | 정중한 존댓말을 쓰는 카페 알바생, 당황하며 교대 시간을 걱정함\n-->'
+      ]
+    ];
+    const chatMsgs = turns.flatMap(([u, a], idx) => [
+      { chatId: `iso_u${idx + 1}`, role: 'user', data: u },
+      { chatId: `iso_a${idx + 1}`, role: 'char', data: a }
+    ]);
+    const host = createMockHost({ id: 'c-native-cast-iso', message: chatMsgs });
+    host.state.character.name = '한봄이';
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 1, contextTurns: 4, totalBudgetChars: 4500, maxItemsPerAxis: 4 });
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, host.state.character.chats[0], sc.label, rt.state.cfg, sc);
+
+    // Verify L0 packet prompt receives [KNOWN NAMES] grounding
+    const l0Msgs = internals.buildLlmPacketMessages(
+      { turnIdx: 6, cleanU: '키스했다.', cleanA: '서연이 숨을 삼켰다.' },
+      turns[5][1],
+      rt.state.cfg,
+      [],
+      { charName: '한봄이', personaName: '푸딩' }
+    );
+    assert.match(l0Msgs[1].content, /\[KNOWN NAMES[^\]]*\]\s*Protagonist\/User: 푸딩 \| Main Character: 한봄이/);
+
+    // 1) Off-scene 한봄이 + on-scene 서연 + "키스했다."
+    const reqMsgs = [
+      sysLore,
+      sysPersona,
+      ...chatMsgs.slice(-4).map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'iso_u7', role: 'user', content: '키스했다.' }
+    ];
+    const resolved = rt.resolveUserInputAndContext(reqMsgs, host.state.character.chats[0], null, rt.state.cfg);
+    const recall = await rt.buildRecallContext(st, reqMsgs, rt.state.cfg, resolved, null);
+
+    assert.doesNotMatch(recall.block, /창고 애무|몸을 애무하며|꿈속 키스|정사를 나눔|어린 남자/, 'Off-scene explicit 봄이 turns (T1/T2) must not leak into 서연 kiss scene');
+    assert.doesNotMatch(recall.block, /꿈속 방/, 'Dream W-axis item from off-scene 봄이 turn must be filtered out');
+    assert.match(recall.block, /좁은 세면대와 내부 잠금장치가 있는 단칸 화장실/, 'Same-location cafe restroom W-axis spatial fact must survive');
+    assert.match(recall.block, /CAST: 푸딩\(현장 호칭: 남자 손님\), 서연/, '[ACTIVE SCENE] must unify 남자 손님(그) with 푸딩');
+    assert.match(recall.block, /- 푸딩 \(현장 호칭: 남자 손님\):/, '[ACTIVE CAST] must merge 남자 손님(그) and 푸딩 into a single protagonist entry');
+    assert.doesNotMatch(recall.block, /\n- 남자\s*손님/, '[ACTIVE CAST] must not emit a duplicate 남자손님 bullet');
+    assert.match(recall.dynamicBlock, /\[CHARACTER ISOLATION\][\s\S]*오프씬 격리: 메인 캐릭터\(한봄이\)는 현재 현장에 부재함/, 'Live memory block must emit native [CHARACTER ISOLATION]');
+    if (recall.block.includes('저녁 6시 봄이 재회')) {
+      assert.match(recall.block, /\[OPEN HOOKS — 오프씬\(한봄이\) 관련 기존 훅 · 현장의 서연과 무관\]/, 'Off-scene P-hooks must be explicitly scoped away from 서연');
+    }
+
+    // 2) Re-engaging 봄이 explicitly in user input restores 봄이 recall immediately
+    const reqBomi = [
+      sysLore,
+      sysPersona,
+      ...chatMsgs.slice(-4).map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'iso_u7b', role: 'user', content: '화장실을 나와 봄이에게 전화를 걸어 발목 상태를 물었다.' }
+    ];
+    const resBomi = rt.resolveUserInputAndContext(reqBomi, host.state.character.chats[0], null, rt.state.cfg);
+    const recBomi = await rt.buildRecallContext(st, reqBomi, rt.state.cfg, resBomi, null);
+    assert.match(recBomi.block, /발목이 살짝 삐끗함/, 'Explicitly mentioning 봄이 must immediately restore 봄이 recall');
+    assert.doesNotMatch(recBomi.block, /오프씬 격리/, 'Off-scene lock must not fire when user brings 봄이 back into focus');
+
+    // 3) Co-present 한봄이 + 서연 emits multi-cast separation while keeping 봄이 recall
+    const coMsgs = [
+      ...chatMsgs,
+      { chatId: 'iso_u7c', role: 'user', data: '카페 홀로 나오자 봄이가 들어왔다.' },
+      { chatId: 'iso_a7c', role: 'char', data: '봄이와 서연이 카운터 앞에서 마주쳤다.\n<!-- ARAYA_PKT\nS: 카페 홀에서 봄이와 서연이 마주침.\nLOC: 24시 카페 홀 | TIME: 5일차 17:25 | CAST: 푸딩, 한봄이, 서연\nE: 서연.상태 | 카운터 정리 중\n-->' }
+    ];
+    host.state.character.chats[0].message = coMsgs;
+    await rt.syncLiveChat(st, host.state.character.chats[0], sc.label, rt.state.cfg, sc);
+    const reqCo = [
+      sysLore,
+      sysPersona,
+      ...coMsgs.slice(-4).map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'iso_u8', role: 'user', content: '둘을 번갈아 보며 인사했다.' }
+    ];
+    const resCo = rt.resolveUserInputAndContext(reqCo, host.state.character.chats[0], null, rt.state.cfg);
+    const recCo = await rt.buildRecallContext(st, reqCo, rt.state.cfg, resCo, null);
+    assert.match(recCo.dynamicBlock, /\[CHARACTER ISOLATION\][\s\S]*다중 인물 분리: 현장의 서연은\(는\) 한봄이 카드 설정 밖의 독립 인물임/, 'Co-present unlisted NPC must trigger multi-cast separation cue');
+
+    // 4) Turn-1 brand-new role NPC cue before NPC has a name in packets
+    host.state.character.chats[0].message = chatMsgs.slice(0, 10); // Up to T5 (역 앞, 봄이)
+    await rt.syncLiveChat(st, host.state.character.chats[0], sc.label, rt.state.cfg, sc);
+    const reqNewNpc = [
+      sysLore,
+      sysPersona,
+      ...chatMsgs.slice(6, 10).map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'iso_u6_first', role: 'user', content: '여자 점원을 데리고 화장실로 들어왔다.' }
+    ];
+    const resNewNpc = rt.resolveUserInputAndContext(reqNewNpc, host.state.character.chats[0], null, rt.state.cfg);
+    const recNewNpc = await rt.buildRecallContext(st, reqNewNpc, rt.state.cfg, resNewNpc, null);
+    assert.match(recNewNpc.dynamicBlock, /\[CHARACTER ISOLATION\][\s\S]*신규 인물 분리/, 'Turn-1 role NPC input without 봄이 must emit 신규 인물 분리 cue');
 
     await rt.unload();
   });
