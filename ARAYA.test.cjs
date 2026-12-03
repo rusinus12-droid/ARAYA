@@ -3,7 +3,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 
 const pluginPath = path.join(__dirname, 'ARAYA.js');
 const { createPluginRuntime, internals } = require(pluginPath);
@@ -13,7 +12,7 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
   const localStorageMap = new Map();
   const hooks = {
     beforeRequest: [], afterRequest: [], display: [], process: [], chatOutput: [],
-    pluginChannels: new Map(), settings: new Map(), buttons: new Map(), unload: []
+    settings: new Map(), buttons: new Map(), unload: []
   };
   const state = {
     charIdx: 0,
@@ -25,7 +24,6 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
     llmResponder: async () => ({ type: 'success', result: 'S: 기본 요약\nLOC: 광장 | TIME: 낮 | CAST: 아린, 유저' }),
     fetchCalls: [],
     fetchResponder: async () => ({ ok: true, status: 200, json: async () => ({ data: [{ embedding: [1, 0, 0, 0] }] }) }),
-    ipcMessages: [],
     setChatCalls: [],
     setChatResponder: null,
     chatVars: {},
@@ -51,19 +49,6 @@ function createMockHost(initialChat = { id: 'chat-1', message: [] }) {
     async removeRisuScriptHandler(mode, fn) { if (mode === 'display' || mode === 'process') hooks[mode] = hooks[mode].filter(x => x !== fn); },
     async addRisuChatListener(mode, fn) { if (mode === 'output') hooks.chatOutput.push(fn); },
     async removeRisuChatListener(mode, fn) { if (mode === 'output') hooks.chatOutput = hooks.chatOutput.filter(x => x !== fn); },
-    async addPluginChannelListener(ch, fn) {
-      if (!hooks.pluginChannels.has(ch)) hooks.pluginChannels.set(ch, []);
-      hooks.pluginChannels.get(ch).push(fn);
-    },
-    async removePluginChannelListener(ch, fn) {
-      if (!hooks.pluginChannels.has(ch)) return;
-      const next = hooks.pluginChannels.get(ch).filter(x => x !== fn);
-      if (next.length) hooks.pluginChannels.set(ch, next);
-      else hooks.pluginChannels.delete(ch);
-    },
-    async postPluginChannelMessage(target, channel, payload) {
-      state.ipcMessages.push({ target, channel, payload });
-    },
     async registerSetting(name, cb, icon, iconType, id) { hooks.settings.set(id, { name, cb }); return { id }; },
     async registerButton(arg, cb) { hooks.buttons.set(arg.id, { arg, cb }); return { id: arg.id }; },
     async unregisterUIPart(id) { hooks.settings.delete(id); hooks.buttons.delete(id); },
@@ -143,7 +128,7 @@ async function runTests() {
     const head = src.slice(0, 500);
     assert.match(head, /^\/\/@name\s+araya/m);
     assert.match(head, /^\/\/@api\s+3\.0/m);
-    assert.match(head, /^\/\/@version\s+0\.3\.6/m);
+    assert.match(head, /^\/\/@version\s+0\.3\.7/m);
     assert.match(head, /^\/\/@update-url\s+https:\/\/raw\.githubusercontent\.com\/rusinus12-droid\/ARAYA\/refs\/heads\/main\/ARAYA\.js$/m);
   });
 
@@ -168,10 +153,11 @@ async function runTests() {
     }
     assert.equal(rt.state.stats.handledModelRequests, 0);
 
+    assert.equal(internals.DEFAULT_CFG.packetMode, 'llm');
     const modelOut = await host.hooks.beforeRequest[0](sampleMsgs, 'model');
     assert.equal(rt.state.stats.handledModelRequests, 1);
     assert.match(modelOut[0].content, /ARAYA_MEMORY/);
-    assert.match(modelOut[0].content, /ARAYA_PACKET_GUIDE/);
+    assert.doesNotMatch(modelOut[0].content, /ARAYA_PACKET_GUIDE/);
 
     const mainOut = await host.hooks.beforeRequest[0](sampleMsgs, 'main');
     assert.equal(rt.state.stats.handledModelRequests, 2);
@@ -494,7 +480,7 @@ async function runTests() {
     });
     const rt = createPluginRuntime(host.api);
     await rt.start();
-    await rt.saveCfg({ excludeRecentTurns: 0 });
+    await rt.saveCfg({ excludeRecentTurns: 0, packetMode: 'inline' });
 
     const out = await host.hooks.beforeRequest[0]([
       { role: 'system', content: 'SYSTEM START\n[ARAYA.memory]\nSYSTEM END' },
@@ -674,6 +660,7 @@ async function runTests() {
     ];
 
     // In inline mode: stale blocks/empty wrapper removed; ONLY fresh ARAYA_MEMORY + ARAYA_PACKET_GUIDE injected
+    await rt.saveCfg({ packetMode: 'inline' });
     const outInline = await host.hooks.beforeRequest[0](dirtyOutgoing, 'model');
     assert.ok(rt.state.stats.lastRecall.strippedArtifacts >= 4);
     assert.ok(!outInline.some(m => typeof m.content === 'string' && m.content.includes('낡은 메모리')));
@@ -1540,8 +1527,8 @@ async function runTests() {
     assert.doesNotMatch(recallCut.block, /\[T1\] 친구 추가 화면이 켜져/);
     assert.doesNotMatch(recallCut.block, /\[T1\] 카페에서 친구 추가 화면 제시/);
     assert.doesNotMatch(recallCut.block, /수락 여부를 결정해야 함/);
-    assert.match(recallCut.block, /\[T2\] 휴대폰 \| 전원 꺼짐/);
-    assert.match(recallCut.block, /\[T1\] 열쇠 단서 \| 창고 열쇠의 주인을 아직 찾아야 함/);
+    assert.match(recallCut.block, /\[T2 · [^\]]+\] 휴대폰 \| 전원 꺼짐/);
+    assert.match(recallCut.block, /\[T1 · [^\]]+\] 열쇠 단서 \| 창고 열쇠의 주인을 아직 찾아야 함/);
     await rt.unload();
   });
 
@@ -1644,7 +1631,7 @@ async function runTests() {
     assert.doesNotMatch(recall.block, /전송 후 답을 기다리는 중/);
     assert.doesNotMatch(recall.block, /계단 아래 혜연을 따라 나와 역까지 동행해야 함/);
     assert.doesNotMatch(recall.block, /신호가 바뀌기를 기다리며/);
-    assert.match(recall.block, /\[T2\] 검은 우산 \| 빌린 검은 우산을 다음에 돌려주기로 약속함/);
+    assert.match(recall.block, /\[T2 · [^\]]+\] 검은 우산 \| 빌린 검은 우산을 다음에 돌려주기로 약속함/);
 
     // Pinned (favorite: true) record's [P] hook stays preserved
     const rec1 = st.recordsById.get(st.manifest.activeChain[0]);
@@ -1656,7 +1643,7 @@ async function runTests() {
       { contextQuery: '전송 후 답을 기다리는 중 검은 우산' },
       cutInfo
     );
-    assert.match(recallPinned.block, /\[T1\] 답장 \| 혜연은 전송 후 답을 기다리는 중/);
+    assert.match(recallPinned.block, /\[T1 · [^\]]+\] 답장 \| 혜연은 전송 후 답을 기다리는 중/);
     await rt.unload();
   });
 
@@ -1950,127 +1937,6 @@ async function runTests() {
     await rt.unload();
   });
 
-  // 36. Optional GRADIA IPC bridge modularity, wire contract, and clean removability
-  await test('optional GRADIA IPC bridge handles describe/select/guards and is cleanly removable', async () => {
-    const src = fs.readFileSync(pluginPath, 'utf8');
-    assert.match(src, /^\/\/@allowed-ipc\s+serial_gradation_agents_for_rp$/m);
-    assert.equal(typeof internals.createGradiaIpcModule, 'function');
-
-    const chat = {
-      id: 'chat-gradia-1',
-      message: [
-        { chatId: 'gu1', role: 'user', data: '은열쇠를 어디에 두었지?' },
-        { chatId: 'ga1', role: 'char', data: '서재 책상 서랍에 넣어 두었다.\n<!-- ARAYA_PKT\nS: 서재 서랍에 은열쇠 보관\nLOC: 서재 | TIME: 2026-06-01 20:10 | CAST: 아린, 유저\nE: 아린 | 은열쇠를 서재 서랍에 보관함\nP: 은열쇠 | 밤 10시 전까지 지하실 문을 열어야 함\n-->' },
-        { chatId: 'gu2', role: 'user', data: '방으로 돌아갈까?' },
-        { chatId: 'ga2', role: 'char', data: '그래, 2층 복도로 가자.\n<!-- ARAYA_PKT\nS: 2층 복도로 이동 결정\nLOC: 복도 | TIME: 2026-06-01 20:20 | CAST: 아린, 유저\n-->' }
-      ]
-    };
-    const host = createMockHost(chat);
-    const rt = createPluginRuntime(host.api);
-    await rt.start();
-    await rt.saveCfg({ excludeRecentTurns: 1, embeddingEnabled: true, embeddingKey: 'test-key' });
-
-    const listeners = host.hooks.pluginChannels.get('gradia_memory_read_request_v1');
-    assert.ok(Array.isArray(listeners) && listeners.length === 1, 'start() must register GRADIA IPC listener');
-    const ipcHandler = listeners[0];
-
-    const sc = await rt.resolveCurrentChatScope(true);
-    const st = await rt.loadChatStore(sc.chatKey);
-    await rt.syncLiveChat(st, chat);
-
-    // Core buildRecallContext without selectionTrace must not attach GRADIA-specific structured/storyClock
-    const plainRecall = await rt.buildRecallContext(st, [{ role: 'user', content: '은열쇠 서랍' }], { ...rt.state.cfg, embeddingEnabled: false });
-    assert.equal('structured' in plainRecall, false);
-    assert.equal('storyClock' in plainRecall, false);
-
-    // Unknown sender / wrong schema / invalid action are silently ignored
-    await ipcHandler({ schema: 'memory-suite.gradia-plugin-read.v1', kind: 'request', id: 'bad-1', action: 'describe' }, { sender: 'other_plugin' });
-    await ipcHandler({ schema: 'wrong.schema', kind: 'request', id: 'bad-2', action: 'describe' }, { sender: 'serial_gradation_agents_for_rp' });
-    await ipcHandler({ schema: 'memory-suite.gradia-plugin-read.v1', kind: 'request', id: 'bad-3', action: 'mutate' }, { sender: 'serial_gradation_agents_for_rp' });
-    assert.equal(host.state.ipcMessages.length, 0);
-
-    // Scope mismatch error
-    await ipcHandler({
-      schema: 'memory-suite.gradia-plugin-read.v1',
-      kind: 'request',
-      id: 'req-mismatch',
-      action: 'describe',
-      native: { characterId: 'wrong-char', chatId: 'chat-gradia-1' }
-    }, { sender: 'serial_gradation_agents_for_rp' });
-    assert.equal(host.state.ipcMessages.pop().payload.error, 'LIB_READ_NATIVE_SCOPE_CHANGED');
-
-    // describe success
-    await ipcHandler({
-      schema: 'memory-suite.gradia-plugin-read.v1',
-      kind: 'request',
-      id: 'req-desc',
-      action: 'describe',
-      native: { characterId: 'char-arin', chatId: 'chat-gradia-1' }
-    }, { sender: 'serial_gradation_agents_for_rp' });
-    const descReply = host.state.ipcMessages.pop();
-    assert.equal(descReply.target, 'serial_gradation_agents_for_rp');
-    assert.equal(descReply.channel, 'gradia_memory_read_response_v1');
-    assert.equal(descReply.payload.result.owner, 'araya');
-    assert.equal(descReply.payload.result.readOnly, true);
-    assert.equal(descReply.payload.result.scope.scopeKey, sc.chatKey);
-
-    // select success: returns structured + storyClock, enforces embeddingEnabled: false, respects budget & visibleMessageIds
-    host.state.fetchCalls.length = 0;
-    await ipcHandler({
-      schema: 'memory-suite.gradia-plugin-read.v1',
-      kind: 'request',
-      id: 'req-sel',
-      action: 'select',
-      queryText: '은열쇠 서재 서랍 지하실',
-      visibleMessageIds: ['gu2', 'ga2'],
-      recallBudgetChars: 1200,
-      native: { characterId: 'char-arin', chatId: 'chat-gradia-1' }
-    }, { sender: 'serial_gradation_agents_for_rp' });
-    const selReply = host.state.ipcMessages.pop();
-    assert.equal(host.state.fetchCalls.length, 0, 'read-only IPC select must disable embedding network calls');
-    assert.equal(selReply.payload.result.owner, 'araya');
-    assert.equal(selReply.payload.result.engine.source, 'owner_selection');
-    assert.match(selReply.payload.result.content, /은열쇠/);
-    assert.ok(selReply.payload.result.content.length <= 1250);
-    assert.equal(selReply.payload.result.storyClock.basis, 'araya_story_clock');
-    assert.equal(selReply.payload.result.structured.schema, 'memory-suite.structured-memory.v2');
-    assert.equal(selReply.payload.result.structured.owner, 'araya');
-    assert.ok(selReply.payload.result.structured.activeScene);
-    assert.ok(selReply.payload.result.structured.axisItems.length >= 1);
-    assert.ok(selReply.payload.result.structured.rawEpisodes.length >= 1);
-
-    await rt.unload();
-    assert.equal(host.hooks.pluginChannels.size, 0, 'unload() must remove GRADIA IPC listener');
-
-    // Clean removability check: strip header directive + OPTIONAL MODULE block and run in fresh VM
-    const strippedSrc = src
-      .replace(/^\/\/@allowed-ipc\s+serial_gradation_agents_for_rp\r?\n/m, '')
-      .replace(/\/\/ === OPTIONAL MODULE: GRADIA_IPC_BRIDGE \(START\) ===[\s\S]*?\/\/ === OPTIONAL MODULE: GRADIA_IPC_BRIDGE \(END\) ===\r?\n/, '');
-    assert.ok(strippedSrc.length < src.length - 3000, 'Stripped source must remove the optional GRADIA module block');
-    assert.doesNotMatch(strippedSrc, /serial_gradation_agents_for_rp|gradia_memory_read/);
-
-    const mod = { exports: {} };
-    vm.runInNewContext(strippedSrc, {
-      module: mod,
-      exports: mod.exports,
-      globalThis: globalThis,
-      console, TextEncoder, TextDecoder, URL, Math, Date, JSON, Promise, Set, Map, RegExp, Array, Object, Number, String, Boolean, Error, Int8Array,
-      setTimeout, clearTimeout
-    }, { filename: 'ARAYA.stripped.js' });
-
-    assert.equal(mod.exports.internals.createGradiaIpcModule, undefined);
-    const strippedHost = createMockHost(chat);
-    const strippedRt = mod.exports.createPluginRuntime(strippedHost.api);
-    await strippedRt.start();
-    assert.equal(strippedHost.hooks.pluginChannels.size, 0);
-    const strippedOut = await strippedRt.handleBeforeRequest([
-      { role: 'system', content: 'SYS' },
-      { role: 'user', content: '은열쇠 어디 있지?', memo: 'gu2' }
-    ], 'model');
-    assert.ok(strippedOut.some(m => m.role === 'system' && m.content.includes('<ARAYA_MEMORY>')));
-    await strippedRt.unload();
-  });
-
   await test('branched chat inherits shared-prefix memory, vectors, episodes and chat settings from its source', async () => {
     const pkt = (s, loc) => `\n<!-- ARAYA_PKT\nS: ${s}\nLOC: ${loc} | TIME: 낮 | CAST: 아린, 유저\n-->`;
     const msgs = [
@@ -2146,6 +2012,109 @@ async function runTests() {
     const legacyKey = 'legacy_key01';
     await host.api.pluginStorage.setItem(`araya:v1:c:${legacyKey}:manifest`, { chunkIds: [], activeChain: [], inheritedIds: [], recordToChunk: {} });
     assert.equal((await rt.loadChatStore(legacyKey)).manifest.branchProbe, 'done');
+    await rt.unload();
+  });
+
+  // 39. Temporal grounding, horizon-aware P expiry, closed-loop RESOLVED, STORY ARCS filtering & evolution pairing
+  await test('temporal grounding, 10-min promise expiry, closed-loop RESOLVED, arc filter & state evolution pairing', async () => {
+    const DAY_MIN = 1440;
+    const day1 = 100 * DAY_MIN + 21 * 60;
+    const recDay1 = {
+      origin: 'live', turnIdx: 0, packet: { loc: '옥상' },
+      computedTime: { st: { ax: 'abs', s: day1, e: day1, p: 'minute' } }
+    };
+    const tenMinHook = { key: '10분 약속', text: '10분 동안 내가 다시 안 올라오면 내려와' };
+    assert.equal(internals.parsePendingHorizonMin('10분 약속 10분 동안 안 올라오면 내려와').min, 10);
+    assert.equal(internals.isStaleTransientPending(recDay1, tenMinHook, 1, { ax: 'abs', s: day1 + 5, e: day1 + 5, p: 'minute' }, '옥상'), false, 'Still active 5 minutes later');
+    assert.equal(internals.isStaleTransientPending(recDay1, tenMinHook, 2, { ax: 'abs', s: day1 + DAY_MIN, e: day1 + DAY_MIN, p: 'minute' }, '옥상'), true, 'Expires next day even without RESOLVED');
+
+    // Full recall & closed-loop test: Day 1 10-min promise fulfilled on T2 (inflected RESOLVED) + Day 1 arm fracture healed on T3 + Day 2 recall
+    const msgs = [
+      { chatId: 'tu1', role: 'user', data: '10분 동안 내가 다시 안 올라오면 내려와. 그리고 철수는 오른팔이 부러졌다.' },
+      { chatId: 'ta1', role: 'char', data: '아린이 고개를 끄덕였다. 철수는 깁스를 했다.\n<!-- ARAYA_PKT\nS: 10분 약속을 맺고 철수 부상\nLOC: 옥상 | TIME: 2026-03-10 21:00 | CAST: 아린, 철수, 유저\nE: 철수 | 오른팔 골절\nN: 10분 약속 | 10분 동안 안 올라오면 내려오기로 함\nP: 10분 약속 | 10분 동안 내가 다시 안 올라오면 내려와\n-->' },
+      { chatId: 'tu2', role: 'user', data: '10분이 지나자 아린이 내려왔다.' },
+      { chatId: 'ta2', role: 'char', data: '아린이 약속대로 내려와 합류했다.\n<!-- ARAYA_PKT\nS: 약속대로 아린이 내려옴\nLOC: 1층 로비 | TIME: 2026-03-10 21:10 | CAST: 아린, 유저\nRESOLVED: 10분 뒤 내려옴\n-->' },
+      { chatId: 'tu3', role: 'user', data: '다음 날 병원에서 깁스를 풀었다.' },
+      { chatId: 'ta3', role: 'char', data: '철수의 팔이 완치되었다.\n<!-- ARAYA_PKT\nS: 철수 완치\nLOC: 병원 | TIME: 2026-03-11 10:00 | CAST: 철수, 유저\nE: 철수.치료 | 깁스 제거, 완치\n-->' },
+      { chatId: 'tu4', role: 'user', data: '점심을 먹고 카페로 왔다.' },
+      { chatId: 'ta4', role: 'char', data: '아린과 커피를 마시며 쉴 준비를 했다.\n<!-- ARAYA_PKT\nS: 카페 휴식\nLOC: 카페 | TIME: 2026-03-11 13:00 | CAST: 아린, 유저\nP: 내일 회의 | 2026-03-12 오전 보고서 제출\n-->' }
+    ];
+    const host = createMockHost({ id: 'c-temporal', message: msgs });
+    const rt = createPluginRuntime(host.api);
+    await rt.start();
+    await rt.saveCfg({ excludeRecentTurns: 1, totalBudgetChars: 4500, maxItemsPerAxis: 4, resumEnabled: true, resumIntervalTurns: 4 });
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, host.state.character.chats[0]);
+
+    // Cut T1..T3 so they are recalled from memory rather than skipped as visible
+    const cutInfo = { removedSet: new Set(['tu1', 'ta1', 'tu2', 'ta2', 'tu3', 'ta3']), blockedSet: new Set() };
+    const recalled = await rt.buildRecallContext(
+      st,
+      [
+        ...msgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+        { role: 'user', content: '어제 10분 약속이랑 철수 오른팔 골절 상태가 어땠지?' }
+      ],
+      rt.state.cfg,
+      { contextQuery: '10분 약속 안 올라오면 내려와 철수 오른팔 골절' },
+      cutInfo
+    );
+    const b = recalled.block;
+    assert.match(b, /\[MEMORY RULES\]/);
+    assert.match(b, /\[ACTIVE SCENE\]\nNOW: T4 · 2026-03-11 13:00 \| LOC: 카페/);
+    assert.ok(b.indexOf('[PAST EPISODES]') < b.indexOf('[ACTIVE SCENE]'), '[ACTIVE SCENE] must follow [PAST EPISODES]');
+    assert.doesNotMatch(b, /^\[OPEN HOOKS\]/m);
+    assert.match(b, /\[N\][\s\S]*10분 약속 \| 10분 동안 안 올라오면 내려오기로 함 \(→ T2 완료\)/);
+    assert.match(b, /\[T1 · 2026-03-10 21:00 · 어제\(16시간 전\) · 완료됨\(T2\)\]/);
+    assert.match(b, /\[이후 결과 · T2\]: 약속대로 아린이 내려옴/);
+    assert.match(b, /\[E\][\s\S]*철수 \| 오른팔 골절 ↳ 이후 갱신\(T3\): 철수\.치료 \| 깁스 제거, 완치/);
+    assert.match(b, /\[이후 변동\]: T3 철수\.치료 \| 깁스 제거, 완치/);
+
+    // Closed-loop open P hooks: visible recent T4 hook ('내일 회의') still reaches inline guide, LLM extractor, and episode resummarizer
+    await rt.saveCfg({ packetMode: 'inline' });
+    const outReq = await host.hooks.beforeRequest[0]([
+      { role: 'user', content: '보고서 준비해야지.' }
+    ], 'model');
+    const joinedReq = outReq.map(m => m.content).join('\n');
+    assert.match(joinedReq, /Open P keys \(copy into RESOLVED if completed\/cancelled\): 내일 회의/);
+
+    const llmMsgs = internals.buildLlmPacketMessages({ cleanU: 'u', cleanA: 'a' }, '', rt.state.cfg, recalled.openHooks);
+    assert.match(llmMsgs[1].content, /\[OPEN P HOOKS/);
+    assert.match(llmMsgs[1].content, /- 내일 회의: 2026-03-12 오전 보고서 제출/);
+
+    const epMsgs = internals.buildEpisodeResumMessages(rt.getActiveRecords(st).slice(0, 3), [], rt.state.cfg, recalled.openHooks);
+    assert.match(epMsgs[1].content, /\[OPEN P HOOKS BEFORE THIS EPISODE/);
+    assert.match(epMsgs[1].content, /- 내일 회의: 2026-03-12 오전 보고서 제출/);
+
+    // [STORY ARCS] filters resolved P, keeps E with '(이후 변동)' annotation, and tags resolved N
+    st.episodesById.set('ep_test', {
+      id: 'ep_test', seq: 1, origin: 'live',
+      turnIds: st.manifest.activeChain.slice(0, 2),
+      startTurnIdx: 0, endTurnIdx: 1, timeRange: '2026-03-10 21:00 ~ 2026-03-10 21:10',
+      favorite: false,
+      packet: {
+        source: 'llm', s: '옥상 약속과 로비 합류', loc: '옥상', time: '', cast: ['아린', '철수'],
+        axes: {
+          E: [{ key: '철수', text: '오른팔 골절' }],
+          W: [],
+          N: [{ key: '10분 약속', text: '10분 동안 안 올라오면 내려오기로 함' }],
+          P: [{ key: '10분 약속', text: '10분 동안 내가 다시 안 올라오면 내려와' }]
+        },
+        resolved: []
+      }
+    });
+    const arcRecall = await rt.buildRecallContext(
+      st,
+      [{ role: 'user', content: '옥상 약속과 철수 상태' }],
+      rt.state.cfg,
+      { contextQuery: '옥상 약속 철수' },
+      cutInfo
+    );
+    const arcSec = arcRecall.block.slice(arcRecall.block.indexOf('\n[STORY ARCS]\n'), arcRecall.block.indexOf('\n[AXIS SUMMARY]\n'));
+    assert.match(arcSec, /- E: 철수 \| 오른팔 골절 \(이후 변동\)/);
+    assert.match(arcSec, /- N: 10분 약속 \| 10분 동안 안 올라오면 내려오기로 함 \(→ T2 완료\)/);
+    assert.doesNotMatch(arcSec, /- P: 10분 약속/);
+
     await rt.unload();
   });
 
