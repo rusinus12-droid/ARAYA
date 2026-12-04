@@ -2564,6 +2564,88 @@ async function runTests() {
     await rt.unload();
   });
 
+  // 43. Subtitle card names ("세령, 휴학 중", "혜연 - 대학원생") unify with base/declared names without false-positive [CHARACTER ISOLATION]
+  await test('Subtitle card names unify with declared/base names without false-positive CHARACTER ISOLATION', async () => {
+    const sysLore = {
+      role: 'system',
+      content: '[CHARACTER LORE — 세령, 휴학 중]\n[Character Description]\n이름 Name: 유세령 (Seryeong Yoo)\n나이 Age: 20세'
+    };
+    const sysPersona = {
+      role: 'system',
+      content: '[USER PERSONA — 푸딩]\n남성 주인공.'
+    };
+    const ids = internals.extractPromptIdentities([sysLore, sysPersona], '세령, 휴학 중', '푸딩');
+    assert.equal(ids.charName, '세령, 휴학 중');
+    assert.equal(ids.charBaseName, '세령');
+    assert.equal(ids.charBilingual, '유세령 (Seryeong Yoo)');
+
+    const turnMsgs = [
+      { chatId: 'sub_u1', role: 'user', data: '"마트에 가려고요. 세령 씨도 마트 좋아했죠?"' },
+      { chatId: 'sub_a1', role: 'char', data: '세령이 검은 코트를 입고 나왔다.\n<!-- ARAYA_PKT\nS: 세령과 푸딩이 마트로 걸어가며 대화함.\nLOC: 공덕동 큰길 | TIME: 14일차 20:57 | CAST: 세령, 푸딩\nE: 세령.외모 | 검은 코트, 옅은 아이라인\n-->' }
+    ];
+    const host1 = createMockHost({ id: 'c-subtitle-seryeong', message: turnMsgs });
+    host1.state.character.name = '세령, 휴학 중';
+    const rt1 = createPluginRuntime(host1.api);
+    await rt1.start();
+    await rt1.saveCfg({ excludeRecentTurns: 0, contextTurns: 4, totalBudgetChars: 4500, maxItemsPerAxis: 4 });
+    const sc1 = await rt1.resolveCurrentChatScope(true);
+    const st1 = await rt1.loadChatStore(sc1.chatKey);
+    await rt1.syncLiveChat(st1, host1.state.character.chats[0], sc1.label, rt1.state.cfg, sc1);
+
+    const reqPresent = [
+      sysLore,
+      sysPersona,
+      ...turnMsgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'sub_u2', role: 'user', content: '"저는 세령 씨가 골라주는 과자요."' }
+    ];
+    const resPresent = rt1.resolveUserInputAndContext(reqPresent, host1.state.character.chats[0], null, rt1.state.cfg);
+    const recPresent = await rt1.buildRecallContext(st1, reqPresent, rt1.state.cfg, resPresent, null);
+    assert.doesNotMatch(recPresent.dynamicBlock, /\[CHARACTER ISOLATION\]/, 'On-scene 세령 must NOT trigger [CHARACTER ISOLATION] for "세령, 휴학 중"');
+
+    // Genuine off-scene case with same subtitle card displays clean name ("유세령"), not raw "세령, 휴학 중"
+    const offMsgs = [
+      ...turnMsgs,
+      { chatId: 'sub_u3', role: 'user', data: '혼자 옆 편의점에 들렀다.' },
+      { chatId: 'sub_a3', role: 'char', data: '점원 서연이 인사를 건넸다.\n<!-- ARAYA_PKT\nS: 푸딩이 편의점에서 서연을 만남.\nLOC: 편의점 | TIME: 14일차 21:15 | CAST: 푸딩, 서연\nE: 서연.태도 | 정중한 존댓말\n-->' }
+    ];
+    host1.state.character.chats[0].message = offMsgs;
+    await rt1.syncLiveChat(st1, host1.state.character.chats[0], sc1.label, rt1.state.cfg, sc1);
+    const reqOff = [
+      sysLore,
+      sysPersona,
+      ...offMsgs.slice(-2).map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'sub_u4', role: 'user', content: '계산대로 걸어갔다.' }
+    ];
+    const resOff = rt1.resolveUserInputAndContext(reqOff, host1.state.character.chats[0], null, rt1.state.cfg);
+    const recOff = await rt1.buildRecallContext(st1, reqOff, rt1.state.cfg, resOff, null);
+    assert.match(recOff.dynamicBlock, /\[CHARACTER ISOLATION\][\s\S]*오프씬 격리: 메인 캐릭터\(유세령\)는 현재 현장에 부재함/, 'True off-scene case must use clean display name 유세령');
+    await rt1.unload();
+
+    // Dash subtitle card without declared Name field ("혜연 - 대학원생")
+    const dashLore = { role: 'system', content: '[CHARACTER LORE — 혜연 - 대학원생]\n서울 거주.' };
+    const dashMsgs = [
+      { chatId: 'd_u1', role: 'user', data: '안녕?' },
+      { chatId: 'd_a1', role: 'char', data: '혜연이 웃었다.\n<!-- ARAYA_PKT\nS: 혜연과 인사함.\nLOC: 카페 | TIME: 1일차 14:00 | CAST: 혜연, 푸딩\n-->' }
+    ];
+    const host2 = createMockHost({ id: 'c-subtitle-hyeyeon', message: dashMsgs });
+    host2.state.character.name = '혜연 - 대학원생';
+    const rt2 = createPluginRuntime(host2.api);
+    await rt2.start();
+    const sc2 = await rt2.resolveCurrentChatScope(true);
+    const st2 = await rt2.loadChatStore(sc2.chatKey);
+    await rt2.syncLiveChat(st2, host2.state.character.chats[0], sc2.label, rt2.state.cfg, sc2);
+    const reqDash = [
+      dashLore,
+      sysPersona,
+      ...dashMsgs.map(m => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data, memo: m.chatId })),
+      { memo: 'd_u2', role: 'user', content: '커피 마실래?' }
+    ];
+    const resDash = rt2.resolveUserInputAndContext(reqDash, host2.state.character.chats[0], null, rt2.state.cfg);
+    const recDash = await rt2.buildRecallContext(st2, reqDash, rt2.state.cfg, resDash, null);
+    assert.doesNotMatch(recDash.dynamicBlock, /\[CHARACTER ISOLATION\]/, 'On-scene 혜연 must NOT trigger [CHARACTER ISOLATION] for "혜연 - 대학원생"');
+    await rt2.unload();
+  });
+
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);
   for (const r of results) console.log(`  - PASS: ${r}`);
 }

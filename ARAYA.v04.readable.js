@@ -970,7 +970,7 @@ const STANDING_REL_RE = /관계|relationship|약속|재회|기한|시까지|시\
 const NEW_ROLE_NPC_RE = /(?:여자\s*|남자\s*)?(?:점원|알바(?:생)?|직원|점주|선배|후배|동료|교수|기사|간호사|의사|경비|관리인)|낯선\s*(?:남자|여자|사람)|새로운\s*인물|\b(?:clerk|barista|waiter|waitress|cashier|staff|stranger)\b/i;
 const stripEntityTitles = v => trim(str(v).replace(/[“”"'`‘’]/g, '')).replace(ROLE_PRO_TAG_RE, '').replace(/^(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?|prof\.?|sir|lady|lord|saint)\s+/i, '').replace(/\s+(?:씨|님|군|양|선배|선생|교수|박사)$|-(?:san|sama|kun|chan)$/i, '').trim();
 const extractPromptIdentities = (messages = [], fbChar = '', fbPersona = '') => {
-	let charName = '', charBilingual = '', charLoreBody = '', personaName = '', explicitChar = false;
+	let charName = '', charBilingual = '', charDeclaredName = '', charLoreBody = '', personaName = '', explicitChar = false;
 	for (const m of asArr(messages)) {
 	if (lc(m?.role) !== 'system' || !isStr(m.content)) continue;
 	const s = m.content;
@@ -979,8 +979,11 @@ const extractPromptIdentities = (messages = [], fbChar = '', fbPersona = '') => 
 	const cand = trim(cm?.[1]);
 	if (cand && lc(cand) !== 'character' && !cand.includes('{{')) {
 	charName = cand; charLoreBody = s; explicitChar = true;
-	const nm = /(?:^|\n)\s*-\s*Name\s*:\s*([^\r\n]+)/i.exec(s);
-	if (nm && extractBilingualNameParts(nm[1])) charBilingual = trim(nm[1]);
+	const nm = /(?:^|\n)\s*(?:[-*•]\s*)?(?:이름\s*(?:Name)?|성명|Name|名前)\s*:\s*([^\r\n]+)/i.exec(s);
+	if (nm) {
+	if (extractBilingualNameParts(nm[1])) charBilingual = trim(nm[1]);
+	else { const dn = stripEntityTitles(nm[1]); if (dn.length >= 2 && dn.length <= 48) charDeclaredName = dn; }
+	}
 	}
 	}
 	if (!personaName) {
@@ -989,7 +992,19 @@ const extractPromptIdentities = (messages = [], fbChar = '', fbPersona = '') => 
 	if (cand && lc(cand) !== 'user' && !cand.includes('{{')) personaName = cand;
 	}
 	}
-	return { charName: charName || trim(fbChar), charBilingual, charLoreBody, personaName: personaName || trim(fbPersona), explicitChar };
+	const effChar = charName || trim(fbChar);
+	return { charName: effChar, charBaseName: extractCardBaseName(effChar), charBilingual, charDeclaredName, charLoreBody, personaName: personaName || trim(fbPersona), explicitChar };
+};
+const CARD_SUBTITLE_SEP_RE = /\s*(?:,|—|–|\s-\s|\/|\|)\s*/;
+const extractCardBaseName = name => {
+	const s = trim(str(name).replace(/[“”"'`‘’]/g, ''));
+	if (!s) return '';
+	const bi = extractBilingualNameParts(s);
+	if (bi) return bi.primary;
+	const noParen = s.replace(/\s*\([^()]+\)\s*$/, '').trim();
+	if (noParen === s && !CARD_SUBTITLE_SEP_RE.test(noParen)) return '';
+	const base = stripEntityTitles(noParen.split(CARD_SUBTITLE_SEP_RE)[0] || '');
+	return base.length >= 2 ? base : '';
 };
 const extractBilingualNameParts = name => {
 	const m = trim(str(name).replace(/[“”"'`‘’]/g, '')).match(/^([^()[\]]+?)\s*\(([^()]+?)\)\s*$/);
@@ -1033,11 +1048,13 @@ const subjectOfKey = (nk, aliasIdx = null) => {
 	const sub = splitSubjectAspect(nk).sub;
 	return aliasIdx ? aliasIdx.canonOf(sub) : normalizeKey(sub);
 };
-const buildEntityAliasIndex = (active = [], activeEps = [], extraNames = []) => {
+const buildEntityAliasIndex = (active = [], activeEps = [], extraNames = [], equivGroups = []) => {
 	const raws = [], seen = new Set(), addF = r => { const s = splitSubjectAspect(r).sub; if (s && s !== '-' && s.length <= 48 && !seen.has(s)) { seen.add(s); raws.push(s); } };
 	for (const n of asArr(extraNames)) addF(n);
+	for (const grp of asArr(equivGroups)) for (const n of asArr(grp)) addF(n);
 	for (const x of [...active, ...activeEps]) if (!x.muted && hasValidPacket(x.packet)) { for (const c of asArr(x.packet.cast)) addF(c); for (const it of asArr(x.packet.axes?.E)) addF(it.key); }
-	const ph = s => s.length >= 4 ? s.replace(/(.)\1+/g, '$1') : s, sFam = new Map();
+	const ph = s => s.length >= 4 ? s.replace(/(.)\1+/g, '$1') : s, sFam = new Map(), rawIdx = new Map();
+	raws.forEach((r, i) => { rawIdx.set(r, i); const nk = normalizeKey(r); if (nk && !rawIdx.has(nk)) rawIdx.set(nk, i); });
 	const nodes = raws.map(raw => {
 	const bi = extractBilingualNameParts(raw), parts = bi ? [bi.primary, bi.secondary] : [stripEntityTitles(raw)];
 	const ko = parts.find(x => /[가-힣]/.test(x)) || '', display = ko || parts[0] || raw, sk = ko ? getKoreanShortName(ko) : '', sigs = new Set([normalizeKey(raw)]);
@@ -1057,8 +1074,16 @@ const buildEntityAliasIndex = (active = [], activeEps = [], extraNames = []) => 
 	else if (!nd.ko) for (const tok of nd.parts[0].split(/[\s·・-]+/).map(normalizeIdentityToken)) if (tok.length >= 3) nd.sigs.add('r:' + ph(tok));
 	for (const sg of nd.sigs) { const pv = own.get(sg); if (pv === undefined) own.set(sg, i); else if (!sg.startsWith('r:') || Boolean(nodes[pv].ko) !== Boolean(nd.ko) || (!nodes[pv].ko && !nd.ko)) par[find(i)] = find(pv); }
 	});
+	for (const grp of asArr(equivGroups)) {
+	let first = -1;
+	for (const item of asArr(grp)) {
+	const sub = splitSubjectAspect(item).sub;
+	const idx = rawIdx.get(sub) ?? rawIdx.get(normalizeKey(sub));
+	if (idx !== undefined) { if (first < 0) first = idx; else par[find(idx)] = find(first); }
+	}
+	}
 	const grps = new Map(); nodes.forEach((nd, i) => { const r = find(i); if (!grps.has(r)) grps.set(r, []); grps.get(r).push(nd); });
-	const a2c = new Map(), cDisp = new Map(), cAlts = new Map(), dSc = s => (/[가-힣]{3,4}/.test(s) ? 40 : /[가-힣]/.test(s) ? 30 : /[A-Z]/.test(s) ? 20 : 10) + Math.min(12, s.length);
+	const a2c = new Map(), cDisp = new Map(), cAlts = new Map(), dSc = s => (/[가-힣]{3,4}/.test(s) ? 40 : /[가-힣]/.test(s) ? 30 : /[A-Z]/.test(s) ? 20 : 10) + Math.min(12, s.length) - ((CARD_SUBTITLE_SEP_RE.test(s) || (/\([^()]+\)\s*$/.test(s) && !extractBilingualNameParts(s))) ? 40 : 0);
 	for (const g of grps.values()) {
 	const best = [...g].sort((a, b) => dSc(b.display) - dSc(a.display))[0], c = normalizeKey(best.display), sf = new Set([best.display]);
 	cDisp.set(c, best.display);
@@ -1764,7 +1789,8 @@ const syncLiveChat = async (store, chat, label = '', cfgOverride = null, scopeOb
 	}
 	m.lastSceneHead = head;
 	if (scope?.char?.name && m.charName !== scope.char.name) { m.charName = scope.char.name; store.manifestDirty = true; }
-	const nextAliases = buildEntityAliasIndex(orderedActive, getActiveEpisodes(store), [scope?.char?.name || m.charName, m.personaName].filter(Boolean)).toPlainObject();
+	const scChar = scope?.char?.name || m.charName || '', scBase = extractCardBaseName(scChar);
+	const nextAliases = buildEntityAliasIndex(orderedActive, getActiveEpisodes(store), [scChar, scBase, m.personaName].filter(Boolean), scBase ? [[scChar, scBase]] : []).toPlainObject();
 	if (JSON.stringify(m.aliases || {}) !== JSON.stringify(nextAliases)) { m.aliases = nextAliases; store.manifestDirty = true; }
 	await saveChatStore(store, label);
 	if (dormantCount > MAX_DORMANT_RECORDS) await pruneDormantInStore(store, MAX_DORMANT_RECORDS);
@@ -2156,7 +2182,8 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const excludeRecent = clampInt(cfg.excludeRecentTurns, 0, 20, 4), maxExcerptChars = clampInt(cfg.maxExcerptChars, 240, 3000, 900);
 	const activeEps = getActiveEpisodes(store).filter(e => !e.muted), curProf = embeddingProfileKey(cfg);
 	const idInfo = extractPromptIdentities(messages, store.manifest.charName, store.manifest.personaName);
-	const aliasIdx = buildEntityAliasIndex(active, activeEps, [idInfo.charBilingual || idInfo.charName, idInfo.charName, idInfo.personaName].filter(Boolean));
+	const charEq = [idInfo.charName, idInfo.charBaseName, idInfo.charBilingual, idInfo.charDeclaredName].filter(Boolean);
+	const aliasIdx = buildEntityAliasIndex(active, activeEps, [...charEq, idInfo.personaName].filter(Boolean), charEq.length > 1 ? [charEq] : []);
 	const personaCanon = idInfo.personaName ? aliasIdx.canonOf(idInfo.personaName) : '', primaryCanon = idInfo.charName ? aliasIdx.canonOf(idInfo.charName) : '';
 	const hasEntInAct = c => Boolean(c && active.some(r => !r.muted && hasValidPacket(r.packet) && (asArr(r.packet.cast).some(x => aliasIdx.canonOf(x) === c) || asArr(r.packet.axes?.E).some(it => aliasIdx.canonOf(it.key) === c))));
 	const primaryValid = Boolean(primaryCanon && primaryCanon !== personaCanon && (idInfo.explicitChar || hasEntInAct(primaryCanon)));
@@ -3607,7 +3634,7 @@ const internals = {
 	isOocMessage, parseFlatPacket, formatInlinePacketComment, hasValidPacket, emptyPacket, quantizeVector, dequantizeVector,
 	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
 	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages,
-	romanizeHangulText, extractBilingualNameParts, getKoreanShortName, buildEntityMentionRegex, mentionsEntityInText, extractPromptIdentities,
+	romanizeHangulText, extractBilingualNameParts, extractCardBaseName, getKoreanShortName, buildEntityMentionRegex, mentionsEntityInText, extractPromptIdentities,
 	buildEntityAliasIndex, analyzeEmotionLite, analyzeUserIntentLite,
 	parseMemoryQueryCommand, packetToEditText, injectPayloadPreview: packetBodyLines
 };
