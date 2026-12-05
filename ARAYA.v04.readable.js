@@ -41,7 +41,9 @@ const LEGACY_HAYAKU_PKT_REGEX = /(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)
 const STARTUP_API = globalScope.Risuai || globalScope.risuai || globalScope.RisuAI || globalScope.risuApi || globalScope.risuAPI || null;
 const isCommonJs = typeof module !== 'undefined' && Boolean(module.exports);
 const DEFAULT_CFG = Object.freeze({
-	enabled: true, cleanContextPackets: true, cleanLegacyHayakuPackets: false, packetMode: 'llm', packetLang: 'source',
+	enabled: true, cleanContextPackets: true, cleanLegacyHayakuPackets: false,
+	postPruneStaleHooks: true, postIsolateSceneEntities: true, postReconcileFooter: true,
+	packetMode: 'llm', packetLang: 'source',
 	llmMode: 'otherAx', llmCustomMode: '', llmStaticModel: '', llmAllowPlugins: false, llmTimeoutMs: 60000,
 	totalBudgetChars: 4500, maxItemsPerAxis: 3, contextTurns: 4, excludeRecentTurns: 4, maxExcerptChars: 900,
 	filterTags: 'status, img, image, thought, thinking, reasoning, ooc, details', sourceRules: null,
@@ -970,10 +972,23 @@ const STANDING_REL_RE = /관계|relationship|약속|재회|기한|시까지|시\
 const NEW_ROLE_NPC_RE = /(?:여자\s*|남자\s*)?(?:점원|알바(?:생)?|직원|점주|선배|후배|동료|교수|기사|간호사|의사|경비|관리인)|낯선\s*(?:남자|여자|사람)|새로운\s*인물|\b(?:clerk|barista|waiter|waitress|cashier|staff|stranger)\b/i;
 const stripEntityTitles = v => trim(str(v).replace(/[“”"'`‘’]/g, '')).replace(ROLE_PRO_TAG_RE, '').replace(/^(?:mr\.?|mrs\.?|ms\.?|miss|dr\.?|prof\.?|sir|lady|lord|saint)\s+/i, '').replace(/\s+(?:씨|님|군|양|선배|선생|교수|박사)$|-(?:san|sama|kun|chan)$/i, '').trim();
 const extractPromptIdentities = (messages = [], fbChar = '', fbPersona = '') => {
-	let charName = '', charBilingual = '', charDeclaredName = '', charLoreBody = '', personaName = '', explicitChar = false;
+	let charName = '', charBilingual = '', charDeclaredName = '', charLoreBody = '', personaName = '', explicitChar = false, outLang = '', hudOnScene = '';
+	const charExtraAliases = [], pushEx = v => { const t = stripEntityTitles(v); if (t.length >= 2 && t.length <= 48 && !charExtraAliases.includes(t)) charExtraAliases.push(t); };
 	for (const m of asArr(messages)) {
-	if (lc(m?.role) !== 'system' || !isStr(m.content)) continue;
-	const s = m.content;
+	if (!m) continue;
+	const r = lc(m.role), s = isStr(m.content) ? m.content : '';
+	if (!s) continue;
+	if (r === 'assistant') {
+	const sm = /<statusdata\b[^>]*>([\s\S]*?)(?:<\/statusdata>|$)/i.exec(s);
+	const om = sm && /^\s*[•·\-*]\s*(?:현장|On-Scene|現場)\s*:\s*(.+)$/m.exec(sm[1]);
+	if (om) hudOnScene = trim(om[1]);
+	continue;
+	}
+	if (r !== 'system') continue;
+	if (!outLang) {
+	if (s.includes('strictly in natural, idiomatic English')) outLang = 'en';
+	else if (s.includes('strictly in natural, idiomatic Japanese')) outLang = 'ja';
+	}
 	if (!charName) {
 	const cm = /\[(?:CHARACTER LORE\s*[—\-:]\s*|Character:\s*)([^\]\r\n]+)\]/i.exec(s) || /\[Character Description\]\s*(?:#+\s*)?([^\r\n]+?)(?:\s+profile)?\s*(?:\r?\n|$)/i.exec(s);
 	const cand = trim(cm?.[1]);
@@ -981,8 +996,13 @@ const extractPromptIdentities = (messages = [], fbChar = '', fbPersona = '') => 
 	charName = cand; charLoreBody = s; explicitChar = true;
 	const nm = /(?:^|\n)\s*(?:[-*•]\s*)?(?:이름\s*(?:Name)?|성명|Name|名前)\s*:\s*([^\r\n]+)/i.exec(s);
 	if (nm) {
-	if (extractBilingualNameParts(nm[1])) charBilingual = trim(nm[1]);
-	else { const dn = stripEntityTitles(nm[1]); if (dn.length >= 2 && dn.length <= 48) charDeclaredName = dn; }
+	const rawNm = trim(nm[1]);
+	if (extractBilingualNameParts(rawNm)) charBilingual = rawNm;
+	else {
+	const dn = stripEntityTitles(rawNm.replace(/\([^()\n]{2,32}\)/g, ''));
+	if (dn.length >= 2 && dn.length <= 48) charDeclaredName = dn;
+	for (const pm of rawNm.matchAll(/\(([^()\n]{2,32})\)/g)) pushEx(pm[1]);
+	}
 	}
 	}
 	}
@@ -993,7 +1013,7 @@ const extractPromptIdentities = (messages = [], fbChar = '', fbPersona = '') => 
 	}
 	}
 	const effChar = charName || trim(fbChar);
-	return { charName: effChar, charBaseName: extractCardBaseName(effChar), charBilingual, charDeclaredName, charLoreBody, personaName: personaName || trim(fbPersona), explicitChar };
+	return { charName: effChar, charBaseName: extractCardBaseName(effChar), charBilingual, charDeclaredName, charExtraAliases, charLoreBody, personaName: personaName || trim(fbPersona), explicitChar, outLang, hudOnScene };
 };
 const CARD_SUBTITLE_SEP_RE = /\s*(?:,|—|–|\s-\s|\/|\|)\s*/;
 const extractCardBaseName = name => {
@@ -1141,7 +1161,7 @@ const analyzeUserIntentLite = userMsg => {
 	if (/새로운\s*.+|처음\s*(?:보는|듣는)\s*.+|.+라는\s*(?:것이|존재가|장소가)\s*있|first\s*time\s*(?:seeing|hearing)|there\s+(?:is|are|exists?)\s+a\s+new\b/i.test(t)) return { type: 'implicit_expand', confidence: 0.65 };
 	return { type: 'narrative', confidence: 0.5 };
 };
-const buildMemoryLifecycle = (active, activeEps = [], latestSt = null, activeLoc = '', aliasIdx = null) => {
+const buildMemoryLifecycle = (active, activeEps = [], latestSt = null, activeLoc = '', aliasIdx = null, pruneStale = true) => {
 	const aliases = aliasIdx || buildEntityAliasIndex(active, activeEps);
 	const activePosById = new Map(active.map((r, i) => [r.id, i]));
 	const latestTurnIdx = active.reduce((mx, r) => (r.origin === 'live' && r.turnIdx > mx ? r.turnIdx : mx), 0);
@@ -1173,7 +1193,7 @@ const buildMemoryLifecycle = (active, activeEps = [], latestSt = null, activeLoc
 	for (const it of (p.axes?.P || [])) {
 	const nk = normalizeKey(it.key), dk = nk || normalizeKey(it.text);
 	if (!dk || seen.has(dk) || (nk && latestActivePosByKey.P.get(nk) > aPos)) continue;
-	if (findResolver(r.origin, r.turnIdx, it) || isStaleTransientPending(r, it, latestTurnIdx, latestSt, activeLoc)) continue;
+	if (findResolver(r.origin, r.turnIdx, it) || (pruneStale !== false && isStaleTransientPending(r, it, latestTurnIdx, latestSt, activeLoc))) continue;
 	seen.add(dk);
 	openHooks.push({ key: trim(it.key) || trim(it.text).slice(0, 24), text: trim(it.text), turnIdx: r.turnIdx, origin: r.origin, rec: r });
 	if (openHooks.length >= 8) break;
@@ -1287,6 +1307,101 @@ const buildEpisodeEmbeddingInput = ep => {
 	pushAxisLines(lines, p);
 	if (p.resolved?.length) lines.push(`RESOLVED: ${p.resolved.join(', ')}`);
 	return lines.join('\n').slice(0, 2400);
+};
+const ARAYA_BLOCK_RE = /<ARAYA_MEMORY\b([^>]*)>\r?\n([\s\S]*?)\r?\n<\/ARAYA_MEMORY>/;
+const ARCHIVE_ATTR_RE = /role\s*=\s*["']archive["']/i;
+const reconcileFooterContractMessages = (messages, cfg = DEFAULT_CFG) => {
+	if (cfg?.postReconcileFooter === false || !isArr(messages) || !messages.length) return asArr(messages);
+	const hasLeave = messages.some(m => isStr(m?.content) && /(?:\[LEAVE FINAL EXECUTION CHECK\b|<statusdata>)/i.test(m.content) && /(?:STEP 3\s*—\s*CHARACTER-CARD STATUS LINE|LEAVE HUD)/i.test(m.content));
+	if (!hasLeave) return messages;
+	const rep = 'Place the entire side-write memory packet at the very bottom AFTER </statusdata> and any character-card status line.';
+	const endRep = 'FINAL CONTENT MUST END WITH THE MEMORY PACKET AFTER </statusdata> AND ANY STATUS LINE';
+	return messages.map(m => {
+	if (!m || m.role !== 'system' || m.cache_control || !isStr(m.content) || !/<\/?statusdata>/i.test(m.content) || !/(?:HAYAKU|ARAYA_PKT|\[ARAYA_PACKET_GUIDE\])/i.test(m.content)) return m;
+	const s1 = m.content.replace(/IMMEDIATELY BEFORE <\/statusdata>\.\s*FINAL CONTENT MUST END WITH:\s*<\/statusdata>/gi, rep)
+	.replace(/(?:place|emit|output|put|append)\b[^.\n]*?\binside\s*<statusdata>[^.\n]*?<\/statusdata>/gi, rep);
+	const next = s1 === m.content ? m.content.replace(/FINAL CONTENT MUST END WITH:\s*<\/statusdata>/gi, endRep) : s1;
+	return next === m.content ? m : { ...m, content: next };
+	});
+};
+const repairFalseNativeIsolation = (inner, charAliases, charLoreBody) => {
+	const m = /(?:^|\n)\[CHARACTER ISOLATION\](?:\r?\n[ \t]*-[^\n]*)*(?=\r?\n|$)/.exec(inner);
+	if (!m) return null;
+	const sec = m[0], koRe = /메인 캐릭터\((.+?)\)는 현재 현장에 부재함\. 현장 인물\((.+?)\)은 .+?와 완전히 별개인 독립 인격체임\.(?: 현장의 '([^'\n]+)'은\(는\) (.+?) 동일 인물임\.)?/;
+	const enRe = /Off-scene lock: (.+?) is NOT in the active scene\. (.+?) is an independent character(?:; '([^'\n]+)' is (.+?))?\.(?=[ \t]*(?:\r?\n|$))/;
+	const koM = koRe.exec(sec), caps = koM || enRe.exec(sec);
+	if (!caps) return null;
+	const ko = Boolean(koM), absent = trim(caps[1]), onScene = trim(caps[2]), roleLbl = caps[3] ? trim(caps[3]) : '', roleWho = caps[4] ? trim(caps[4]) : '';
+	const stripP = s => str(s).replace(/\s*\([^()\n]*\)\s*/g, '').trim();
+	const pNames = [], addN = s => { const t = trim(s); if (t.length >= 2 && !pNames.some(x => lc(x) === lc(t))) pNames.push(t); };
+	addN(absent); const bare = stripP(absent); addN(bare);
+	for (const pm of absent.matchAll(/\(([^()\n]*)\)/g)) addN(pm[1]);
+	for (const pt of bare.split(CARD_SUBTITLE_SEP_RE)) addN(pt);
+	if (pNames.some(n => charAliases.some(a => lc(a) === lc(n)))) for (const a of charAliases) addN(a);
+	const isPrim = n => { const cl = lc(stripP(n)), rw = lc(trim(n)); return pNames.some(a => lc(a) === cl || lc(a) === rw); };
+	const castM = /^\[ACTIVE SCENE\]\r?\n[^\n]*\|\s*CAST:\s*([^|\r\n]+)/m.exec(inner);
+	if (!castM) return null;
+	const mainOn = stripP(castM[1]).split(/[,·]/).map(trim).find(t => t && isPrim(t));
+	if (!mainOn) return null;
+	const cleanedOn = absent.includes(', ') ? onScene.split(absent).join('') : onScene;
+	const genuine = [];
+	for (const rw of cleanedOn.split(', ')) {
+	const cl = stripP(rw);
+	if (!cl || isPrim(rw) || (charLoreBody && charLoreBody.includes(cl)) || (roleWho && cl === roleWho) || genuine.some(g => lc(g) === lc(cl))) continue;
+	genuine.push(cl);
+	}
+	const lines = [];
+	if (genuine.length) lines.push(ko ? `- 다중 인물 분리: 현장의 ${genuine.join(', ')}은(는) ${mainOn} 카드 설정 밖의 독립 인물임. ${mainOn}의 말투·욕설·신체 반응·기억·전용 에셋을 ${genuine.join(', ')}에게 섞지 말고 각자의 호칭과 어조(존댓말/반말)를 엄격히 분리할 것.` : `- Multi-cast lock: ${genuine.join(', ')} is distinct from ${mainOn}. Keep each character's speech register, habits, memories, and assets strictly separate.`);
+	if (roleLbl && roleWho) lines.push(ko ? `- 호칭 연속성: 현장의 '${roleLbl}'은(는) ${roleWho} 동일 인물임.` : `- Alias continuity: '${roleLbl}' is ${roleWho}.`);
+	const rep = lines.length ? `[CHARACTER ISOLATION]\n${lines.join('\n')}` : '';
+	const start = m.index + (sec.startsWith('\n') ? 1 : 0);
+	return (inner.slice(0, start) + rep + inner.slice(m.index + sec.length)).replace(/\n{3,}/g, '\n\n').trim();
+};
+const postSanitizeMemoryMessages = (messages, cfg = DEFAULT_CFG) => {
+	if (!isArr(messages) || !messages.length) return asArr(messages);
+	const pruneOn = cfg?.postPruneStaleHooks !== false, isoOn = cfg?.postIsolateSceneEntities !== false;
+	if (!pruneOn && !isoOn) return messages;
+	let sawU = false, asstTurn = 0, idInfo = null;
+	for (const m of messages) {
+	if (!m) continue;
+	if (m.role === 'user') sawU = true; else if (m.role === 'assistant' && sawU) asstTurn += 1;
+	}
+	return messages.map(m => {
+	if (!m || m.role !== 'system' || m.cache_control || !isStr(m.content) || !m.content.includes('<ARAYA_MEMORY')) return m;
+	const bm = ARAYA_BLOCK_RE.exec(m.content);
+	if (!bm || ARCHIVE_ATTR_RE.test(bm[1] || '')) return m;
+	let inner = bm[2];
+	if (pruneOn && inner.includes('[AXIS SUMMARY]')) {
+	let maxT = asstTurn;
+	for (const tm of inner.matchAll(/(?:\[T(\d+)\b[^\]]*\]|\bNOW:\s*T(\d+)\b)/g)) maxT = Math.max(maxT, +(tm[1] || tm[2] || 0));
+	const aStart = inner.indexOf('[AXIS SUMMARY]'), nxtM = /\n\[(?:ACTIVE SCENE|ACTIVE CAST|OPEN HOOKS|STORY ARCS|PAST EPISODES)\]/.exec(inner.slice(aStart + 14));
+	const aEnd = nxtM ? aStart + 14 + nxtM.index : inner.length, aSeg = inner.slice(aStart, aEnd);
+	const pm = /(?:^|\n)\[P\]\r?\n([\s\S]*?)(?=\n\[(?:E|W|N|P)\]|$)/.exec(aSeg);
+	if (pm) {
+	let pruned = false; const kept = [];
+	for (const ln of pm[1].split(/\r?\n/)) {
+	const im = /^\s*-\s*\[T(\d+)\b[^\]]*\]\s*(.+)$/.exec(ln);
+	if (im && maxT - (+im[1] || 0) >= 3 && TRANSIENT_P_RE.test(im[2]) && !DURABLE_P_RE.test(im[2])) { pruned = true; continue; }
+	if (ln.trim()) kept.push(ln);
+	}
+	if (pruned) {
+	const pRep = kept.length ? `${pm[0].startsWith('\n') ? '\n' : ''}[P]\n${kept.join('\n')}` : '';
+	let nextAx = aSeg.slice(0, pm.index) + pRep + aSeg.slice(pm.index + pm[0].length);
+	if (!/\n?\[(?:E|W|N|P)\]\r?\n/.test(nextAx)) nextAx = '';
+	inner = (inner.slice(0, aStart) + nextAx + inner.slice(aEnd)).replace(/\n{3,}/g, '\n\n').trim();
+	}
+	}
+	}
+	if (isoOn && inner.includes('[CHARACTER ISOLATION]')) {
+	idInfo ||= extractPromptIdentities(messages);
+	const aliases = [idInfo.charName, idInfo.charBaseName, idInfo.charBilingual, idInfo.charDeclaredName, ...(idInfo.charExtraAliases || [])].filter(Boolean);
+	const fixed = repairFalseNativeIsolation(inner, aliases, idInfo.charLoreBody);
+	if (fixed !== null) inner = fixed;
+	}
+	if (inner === bm[2]) return m;
+	const repBlk = `<ARAYA_MEMORY${bm[1] || ''}>\n${inner}\n</ARAYA_MEMORY>`;
+	return { ...m, content: m.content.slice(0, bm.index) + repBlk + m.content.slice(bm.index + bm[0].length) };
+	});
 };
 const escHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 // ═══════════════════════════════════════════════════════════════════════
@@ -2181,11 +2296,13 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const totalBudget = clampInt(cfg.totalBudgetChars, 800, 20000, 4500), maxPerAxis = clampInt(cfg.maxItemsPerAxis, 1, 12, 3);
 	const excludeRecent = clampInt(cfg.excludeRecentTurns, 0, 20, 4), maxExcerptChars = clampInt(cfg.maxExcerptChars, 240, 3000, 900);
 	const activeEps = getActiveEpisodes(store).filter(e => !e.muted), curProf = embeddingProfileKey(cfg);
+	const pruneStale = cfg.postPruneStaleHooks !== false, isoOn = cfg.postIsolateSceneEntities !== false;
 	const idInfo = extractPromptIdentities(messages, store.manifest.charName, store.manifest.personaName);
-	const charEq = [idInfo.charName, idInfo.charBaseName, idInfo.charBilingual, idInfo.charDeclaredName].filter(Boolean);
+	const charEq = [idInfo.charName, idInfo.charBaseName, idInfo.charBilingual, idInfo.charDeclaredName, ...(idInfo.charExtraAliases || [])].filter(Boolean);
 	const aliasIdx = buildEntityAliasIndex(active, activeEps, [...charEq, idInfo.personaName].filter(Boolean), charEq.length > 1 ? [charEq] : []);
 	const personaCanon = idInfo.personaName ? aliasIdx.canonOf(idInfo.personaName) : '', primaryCanon = idInfo.charName ? aliasIdx.canonOf(idInfo.charName) : '';
 	const hasEntInAct = c => Boolean(c && active.some(r => !r.muted && hasValidPacket(r.packet) && (asArr(r.packet.cast).some(x => aliasIdx.canonOf(x) === c) || asArr(r.packet.axes?.E).some(it => aliasIdx.canonOf(it.key) === c))));
+	const hudHasPersona = Boolean(idInfo.hudOnScene && personaCanon && mentionsEntityInText(idInfo.hudOnScene, aliasIdx.aliasesOf(personaCanon)));
 	const primaryValid = Boolean(primaryCanon && primaryCanon !== personaCanon && (idInfo.explicitChar || hasEntInAct(primaryCanon)));
 	let headBlock = '', activeLoc = '', headFocusText = '', latestCast = [], roleMap = null;
 	const headBudget = Math.floor(totalBudget * (activeEps.length ? 0.16 : 0.20));
@@ -2196,9 +2313,9 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const r = active[i], p = r.packet;
 	if (!r.muted && hasValidPacket(p)) {
 	activeLoc = p.loc || ''; latestCast = asArr(p.cast);
-	if (personaCanon && !latestCast.some(c => aliasIdx.canonOf(c) === personaCanon)) {
+	if (isoOn && personaCanon && !latestCast.some(c => aliasIdx.canonOf(c) === personaCanon)) {
 	const rCands = latestCast.filter(c => ROLE_PH_RE.test(stripEntityTitles(c)));
-	const rt = rCands.find(c => ROLE_PRO_TAG_RE.test(c)) || (rCands.length === 1 && hasEntInAct(personaCanon) ? rCands[0] : '');
+	const rt = rCands.find(c => ROLE_PRO_TAG_RE.test(c)) || (rCands.length === 1 && (hasEntInAct(personaCanon) || hudHasPersona) ? rCands[0] : '');
 	if (rt) { const fc = aliasIdx.canonOf(rt); if (fc && fc !== personaCanon) roleMap = { raw: rt, label: stripEntityTitles(rt), fromCanon: fc, toCanon: personaCanon }; }
 	}
 	const dispCast = (p.cast || []).map(c => (roleMap && aliasIdx.canonOf(c) === roleMap.fromCanon) ? `${aliasIdx.displayOf(personaCanon)}(현장 호칭: ${roleMap.label})` : c);
@@ -2232,7 +2349,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	if (focusProbe) for (const c of aliasIdx.canons()) if (!presentSet.has(c) && mentionsEntityInText(focusProbe, aliasIdx.aliasesOf(c))) presentSet.add(c);
 	const activeNpcCanons = [...presentSet].filter(c => c && c !== personaCanon && (!roleMap || c !== roleMap.fromCanon));
 	const primAltList = primaryValid ? aliasIdx.aliasesOf(primaryCanon) : [], npcAltList = activeNpcCanons.flatMap(c => aliasIdx.aliasesOf(c));
-	const primaryOffScene = Boolean(!isMemQ && !resolvedQuery?.isOoc && primaryValid && !presentSet.has(primaryCanon) && activeNpcCanons.length > 0);
+	const primaryOffScene = Boolean(isoOn && !isMemQ && !resolvedQuery?.isOoc && primaryValid && !presentSet.has(primaryCanon) && activeNpcCanons.length > 0);
 	let queryText = resolvedQuery?.contextQuery || qBase.map(x => x.txt).join('\n').slice(-4000);
 	if (primaryOffScene && primAltList.length && (!resolvedQuery?.contextQuery || resolvedQuery.sourceKind)) {
 	const postShift = [];
@@ -2282,7 +2399,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const turnSim = scoreSim(cand, store.vectorsById), epSim = scoreSim(activeEps, store.episodeVectorsById);
 	const hasEpSem = Boolean((queryVec || focusVec) && epSim.size > 0), hasTurnSem = Boolean((queryVec || focusVec) && turnSim.size > 0);
 	const latestSt = store.manifest.storyClock?.st || null;
-	const { activePosById, latestTurnIdx, latestActivePosByKey, latestBySubject, findResolver, openHooks } = buildMemoryLifecycle(active, activeEps, latestSt, activeLoc, aliasIdx);
+	const { activePosById, latestTurnIdx, latestActivePosByKey, latestBySubject, findResolver, openHooks } = buildMemoryLifecycle(active, activeEps, latestSt, activeLoc, aliasIdx, pruneStale);
 	const qEmo = analyzeEmotionLite(focusText || queryText), emoBoost = rec => {
 	const ei = rec?.emo !== undefined ? rec.emo : analyzeEmotionLite(`${rec?.cleanU || ''}\n${rec?.cleanA || ''}`).intensity;
 	return (ei >= 0.35 ? 0.06 * ei : 0) + (qEmo.intensity >= 0.35 && rec?.emoDom && rec.emoDom === qEmo.dominant ? 0.04 : 0);
@@ -2296,24 +2413,39 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	? `[PACING CUE]\nAdvance active scene by 1 concrete beat without repeating prior dialogue.${sceneHook ? ` Keep open hook in view: ${sceneHook.key} (${sceneHook.text.slice(0, 64)}).` : ''}`
 	: (!resolvedQuery?.isOoc && (userIntent.type === 'explicit_change' || userIntent.type === 'mistake'))
 	? `[CANON OVERRIDE]\nUser ${userIntent.type === 'mistake' ? 'corrected a prior statement' : 'updated canon/settings'}: prioritize current user input over conflicting past memory.` : '';
+	const resIsoLang = probe => idInfo.outLang || (cfg.packetLang === 'ko' || cfg.packetLang === 'en' || cfg.packetLang === 'ja' ? cfg.packetLang : (/[가-힣]/.test(probe) ? 'ko' : /[ぁ-ゟ゠-ヿ]/.test(probe) ? 'ja' : 'en'));
 	let isoCue = '';
-	if (!isMemQ && !resolvedQuery?.isOoc && primaryValid) {
-	const pDisp = aliasIdx.displayOf(primaryCanon), uDisp = personaCanon ? aliasIdx.displayOf(personaCanon) : '';
-	const coUnlisted = (!primaryOffScene && idInfo.charLoreBody) ? activeNpcCanons.filter(c => c !== primaryCanon && !mentionsEntityInText(idInfo.charLoreBody, aliasIdx.aliasesOf(c))) : [];
+	if (isoOn && !isMemQ && !resolvedQuery?.isOoc && (primaryValid || roleMap)) {
+	const pDisp = primaryValid ? aliasIdx.displayOf(primaryCanon) : '', uDisp = personaCanon ? aliasIdx.displayOf(personaCanon) : '';
+	const coUnlisted = (primaryValid && !primaryOffScene && idInfo.charLoreBody) ? activeNpcCanons.filter(c => c !== primaryCanon && !mentionsEntityInText(idInfo.charLoreBody, aliasIdx.aliasesOf(c))) : [];
 	if (primaryOffScene) {
-	const nDisp = activeNpcCanons.map(c => aliasIdx.displayOf(c)).join(', '), ko = /[가-힣]/.test(pDisp + nDisp + rawFocus);
-	isoCue = ko
-	? `[CHARACTER ISOLATION]\n- 오프씬 격리: 메인 캐릭터(${pDisp})는 현재 현장에 부재함. 현장 인물(${nDisp})은 ${pDisp}와 완전히 별개인 독립 인격체임.${roleMap && uDisp ? ` 현장의 '${roleMap.label}'은(는) ${uDisp} 동일 인물임.` : ''}\n- 페르소나·어조 잠금: ${pDisp}의 말투(반말·욕설)·신체 버릇·기억·전용 에셋을 ${nDisp}에게 절대 전이하지 말고(존댓말 인물은 존댓말 유지), ${pDisp} 전용 상태창에는 ${nDisp}의 현장 상태·시간을 섞지 말 것.`
-	: `[CHARACTER ISOLATION]\n- Off-scene lock: ${pDisp} is NOT in the active scene. ${nDisp} is an independent character${roleMap && uDisp ? `; '${roleMap.label}' is ${uDisp}` : ''}.\n- Never transfer ${pDisp}'s speech register, profanity, physical tells, memories, or assets onto ${nDisp}, and keep ${nDisp}'s scene state out of ${pDisp}'s status block.`;
+	const nDisp = activeNpcCanons.map(c => aliasIdx.displayOf(c)).join(', '), lg = resIsoLang(pDisp + nDisp + rawFocus);
+	isoCue = lg === 'ko'
+	? `[CHARACTER ISOLATION]\n- 오프씬 격리: 메인 캐릭터(${pDisp})는 현재 현장에 부재함. 현장 인물(${nDisp})은 ${pDisp}와 완전히 별개인 독립 인격체임.${roleMap && uDisp ? ` 현장의 '${roleMap.label}'은(는) ${uDisp} 동일 인물임.` : ''}\n- 페르소나·어조·지식 경계 잠금: ${pDisp}의 말투(반말·욕설)·신체 버릇·기억·전용 에셋을 ${nDisp}에게 절대 전이하지 말 것. ${nDisp} 고유의 거리감·입장·지식 경계(소개받기 전까지 ${uDisp || '상대'}의 본명과 ${pDisp}의 사생활을 모름)와 현재 어조(존댓말/반말)를 유지하고, ${pDisp} 전용 상태창에는 ${nDisp}의 현장 상태·시간을 섞지 말 것.`
+	: lg === 'ja'
+	? `[CHARACTER ISOLATION]\n- オフシーン隔離: メインキャラ(${pDisp})は現在現場に不在。現場の人物(${nDisp})は${pDisp}とは全く別の独立した人物である${roleMap && uDisp ? `(現場の「${roleMap.label}」は${uDisp}と同一人物)` : ''}。\n- 口調・知識境界ロック: ${pDisp}の口調(タメ口・罵倒語)・癖・記憶・専用アセットを${nDisp}へ絶対に転移しないこと。${nDisp}固有の距離感・立場・知識境界(名乗る前の本名や${pDisp}の私生活を知らない)と現在の敬語/口調を維持し、${pDisp}専用ステータス欄に${nDisp}の現場状態を混ぜないこと。`
+	: `[CHARACTER ISOLATION]\n- Off-scene lock: ${pDisp} is NOT in the active scene. ${nDisp} is an independent character${roleMap && uDisp ? `; '${roleMap.label}' is ${uDisp}` : ''}.\n- Never transfer ${pDisp}'s speech register, profanity, physical tells, memories, or assets onto ${nDisp}; preserve ${nDisp}'s own social distance and knowledge boundaries (unaware of ${uDisp || 'the protagonist'}'s name unless introduced and unaware of ${pDisp}'s private life), and keep ${nDisp}'s scene state out of ${pDisp}'s status block.`;
 	} else if (coUnlisted.length) {
-	const nDisp = coUnlisted.map(c => aliasIdx.displayOf(c)).join(', '), ko = /[가-힣]/.test(pDisp + nDisp + rawFocus);
-	isoCue = ko
+	const nDisp = coUnlisted.map(c => aliasIdx.displayOf(c)).join(', '), lg = resIsoLang(pDisp + nDisp + rawFocus);
+	isoCue = lg === 'ko'
 	? `[CHARACTER ISOLATION]\n- 다중 인물 분리: 현장의 ${nDisp}은(는) ${pDisp} 카드 설정 밖의 독립 인물임. ${pDisp}의 말투·욕설·신체 반응·기억·전용 에셋을 ${nDisp}에게 섞지 말고 각자의 호칭과 어조(존댓말/반말)를 엄격히 분리할 것.`
+	: lg === 'ja'
+	? `[CHARACTER ISOLATION]\n- 複数人物の分離: 現場の${nDisp}は${pDisp}とは別の独立した人物である。${pDisp}の口調・罵倒語・癖・記憶・専用アセットを${nDisp}に混ぜず、それぞれの呼称と敬語/タメ口を厳格に分離すること。`
 	: `[CHARACTER ISOLATION]\n- Multi-cast lock: ${nDisp} is distinct from ${pDisp}. Keep each character's speech register, habits, memories, and assets strictly separate.`;
-	} else if (!isCont && rawFocus && !mentionsEntityInText(rawFocus, primAltList) && NEW_ROLE_NPC_RE.test(rawFocus)) {
-	isoCue = /[가-힣]/.test(pDisp + rawFocus)
+	} else if (primaryValid && !isCont && rawFocus && !mentionsEntityInText(rawFocus, primAltList) && NEW_ROLE_NPC_RE.test(rawFocus)) {
+	const lg = resIsoLang(pDisp + rawFocus);
+	isoCue = lg === 'ko'
 	? `[CHARACTER ISOLATION]\n- 신규 인물 분리: 이번 입력의 현장 상대는 ${pDisp}와 별개인 독립 인물임. ${pDisp}의 말투(반말·욕설)·신체 버릇·기억·전용 에셋을 신규 인물에게 전이하지 말고 역할에 맞는 고유 어조를 유지할 것.`
+	: lg === 'ja'
+	? `[CHARACTER ISOLATION]\n- 新規人物の分離: 今回の相手は${pDisp}とは別の独立した人物である。${pDisp}の口調・癖・記憶・専用アセットを転移せず、役割固有の口調と距離感を維持すること。`
 	: `[CHARACTER ISOLATION]\n- New NPC lock: Treat the newly encountered role NPC as completely independent from ${pDisp}; never transfer ${pDisp}'s speech, habits, memories, or assets.`;
+	} else if (roleMap && uDisp) {
+	const lg = resIsoLang(uDisp + roleMap.label + rawFocus);
+	isoCue = lg === 'ko'
+	? `[CHARACTER ISOLATION]\n- 호칭 연속성: 현장의 '${roleMap.label}'은(는) ${uDisp} 동일 인물임(상대가 아직 본명을 모르는 상태).`
+	: lg === 'ja'
+	? `[CHARACTER ISOLATION]\n- 呼称連続性: 現場の「${roleMap.label}」は${uDisp}と同一人物である(相手はまだ本名を知らない状態)。`
+	: `[CHARACTER ISOLATION]\n- Alias continuity: '${roleMap.label}' in the active scene is ${uDisp} (whose real name the counterpart does not yet know).`;
 	}
 	}
 	const cueBlock = [baseCue, isoCue].filter(Boolean).join('\n\n');
@@ -2323,7 +2455,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const rulesCost = rulesBlock.length + 2 + Math.min(300, Math.floor(totalBudget * 0.10)) + (cueBlock ? cueBlock.length + 2 : 0);
 	const blendBm = docs => blendLexScores(useFocus ? bm25ScoreDocs(docs, focusText) : null, bm25ScoreDocs(docs, queryText));
 	const hybridSc = (hasSem, sem, lex, sR, lR, id, sId = id) => (hasSem && (sem > 0 || lex > 0)) ? rrfScore(sem > 0 ? (sR.get(sId) || 9999) : 9999, lex > 0 ? (lR.get(id) || 9999) : 0) : lex;
-	const isClosedP = (rec, it) => Boolean(findResolver(rec.origin, rec.turnIdx, it) || isStaleTransientPending(rec, it, latestTurnIdx, latestSt, activeLoc));
+	const isClosedP = (rec, it) => Boolean(findResolver(rec.origin, rec.turnIdx, it) || (pruneStale && isStaleTransientPending(rec, it, latestTurnIdx, latestSt, activeLoc)));
 	const turnHasNpc = rec => activeNpcCanons.length > 0 && (asArr(rec.packet?.cast).some(c => activeNpcCanons.includes(mapCanon(aliasIdx.canonOf(c)))) || (npcAltList.length > 0 && mentionsEntityInText(`${rec.packet?.s || ''}\n${rec.cleanU || ''}\n${rec.cleanA || ''}`, npcAltList)));
 	const turnHasAbsent = rec => asArr(rec.packet?.cast).some(c => { const st = stripEntityTitles(c); if (!st || CROWD_CAST_RE.test(st)) return false; const mc = mapCanon(aliasIdx.canonOf(c)); return mc && !presentSet.has(mc); }) || (primAltList.length > 0 && mentionsEntityInText(`${rec.packet?.s || ''}\n${rec.cleanA || ''}`, primAltList));
 	let arcBlock = '', arcCount = 0;
@@ -2445,7 +2577,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	} else if (axis === 'N') {
 	const res = findResolver(it.rec.origin, it.rec.turnIdx, { key: it.key, text: it.text });
 	if (res) line += ` (→ T${res.turnIdx + 1} 완료)`;
-	else if (it.rec.packet?.axes?.P?.some(pit => isStaleTransientPending(it.rec, pit, latestTurnIdx, latestSt, activeLoc) && textOverlapRatio(`${pit.key} ${pit.text}`, it.rawLine, 'g:') >= 0.4)) line += ' (시한 경과)';
+	else if (pruneStale && it.rec.packet?.axes?.P?.some(pit => isStaleTransientPending(it.rec, pit, latestTurnIdx, latestSt, activeLoc) && textOverlapRatio(`${pit.key} ${pit.text}`, it.rawLine, 'g:') >= 0.4)) line += ' (시한 경과)';
 	}
 	if (axisUsed + line.length + 16 > axisBudget) break;
 	sel[axis].push(line); axisUsed += line.length + 1; hitTurns.add(it.recordId); pickedRaw.push(it.rawLine);
@@ -2455,8 +2587,12 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	const axisBlock = axisLines.length ? `[AXIS SUMMARY]\n${axisLines.join('\n')}` : '';
 	let openHooksHdr = '[OPEN HOOKS]';
 	if (primaryOffScene && sel.P.length && primAltList.length && sel.P.every(ln => mentionsEntityInText(ln, primAltList) && (!npcAltList.length || !mentionsEntityInText(ln, npcAltList)))) {
-	const pDisp = aliasIdx.displayOf(primaryCanon), nDisp = activeNpcCanons.map(c => aliasIdx.displayOf(c)).join(', ');
-	openHooksHdr = /[가-힣]/.test(pDisp + nDisp) ? `[OPEN HOOKS — 오프씬(${pDisp}) 관련 기존 훅 · 현장의 ${nDisp}과 무관]` : `[OPEN HOOKS — Off-scene (${pDisp}) only; unrelated to ${nDisp}]`;
+	const pDisp = aliasIdx.displayOf(primaryCanon), nDisp = activeNpcCanons.map(c => aliasIdx.displayOf(c)).join(', '), lg = resIsoLang(pDisp + nDisp);
+	openHooksHdr = lg === 'ko'
+	? `[OPEN HOOKS — 오프씬(${pDisp}) 관련 기존 훅 · 현장의 ${nDisp}과 무관]`
+	: lg === 'ja'
+	? `[OPEN HOOKS — 場面外(${pDisp})の既存フック · 現場の${nDisp}とは無関係]`
+	: `[OPEN HOOKS — Off-scene (${pDisp}) only; unrelated to ${nDisp}]`;
 	}
 	const openHooksBlock = sel.P.length ? `${openHooksHdr}\n${sel.P.join('\n')}` : '';
 	const rawDocs = recallCand.map((rec, pos) => {
@@ -2486,7 +2622,7 @@ const buildRecallContext = async (store, messages, cfgOverride = null, resolvedQ
 	let firstRes = null, anyExpP = false;
 	for (const pit of (hp.axes?.P || [])) {
 	const res = findResolver(hit.rec.origin, hit.rec.turnIdx, pit);
-	if (res) firstRes ||= res; else if (isStaleTransientPending(hit.rec, pit, latestTurnIdx, latestSt, activeLoc)) anyExpP = true;
+	if (res) firstRes ||= res; else if (pruneStale && isStaleTransientPending(hit.rec, pit, latestTurnIdx, latestSt, activeLoc)) anyExpP = true;
 	}
 	const statusTag = firstRes ? ` · 완료됨(T${firstRes.turnIdx + 1})` : (anyExpP ? ' · 시한 경과' : '');
 	if (firstRes?.summary) notes.push(`[이후 결과 · T${firstRes.turnIdx + 1}]: ${firstRes.summary.slice(0, 72)}`);
@@ -2919,7 +3055,9 @@ const injectIntoMessages = (messages, memoryInput, packetGuide, cfg = state.cfg,
 	if (tailMem) insertBeforeTargetUser(tailMem);
 	if (packetGuide) insertBeforeTargetUser(packetGuide);
 	}
-	return { messages: out, strippedCount: sanitized.strippedCount };
+	let finalOut = cfg.cleanContextPackets === false ? postSanitizeMemoryMessages(out, cfg) : out;
+	if (cfg.postReconcileFooter !== false) finalOut = reconcileFooterContractMessages(finalOut, cfg);
+	return { messages: finalOut, strippedCount: sanitized.strippedCount };
 };
 const handleBeforeRequest = async (messages = [], requestType = '') => {
 	if (state.unloaded) return messages;
@@ -3130,9 +3268,13 @@ const CFG_FIELDS = {
 	llmMode: ['s', '별도 요청 모델 (LLM mode)', '', ['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'].map(x => [x, x])],
 	llmCustomMode: ['t', 'custom mode 이름'], llmStaticModel: ['t', 'staticModel'], llmAllowPlugins: ['b', 'allowPlugins'],
 	llmTimeoutMs: ['n', 'LLM 대기 시간 (ms)', '', 5000, 300000], embeddingTimeoutMs: ['n', '임베딩 대기 시간 (ms)', '', 500, 60000],
-	cleanContextPackets: ['b', '요청에서 분석 표식 정리'], storyAnchorDate: ['t', '이야기 기준일 (YYYY-MM-DD)'],
+	cleanContextPackets: ['b', '요청에서 분석 표식 정리', '직전 응답의 ARAYA 주석·이전 주입 기억을 요청에서 정리해요'],
+	postPruneStaleHooks: ['b', '만료 대기 훅 정리', '시간·장면이 지난 일시적 대기(P) 훅을 자동 정리해요 (장기 약속·기한은 유지)'],
+	postIsolateSceneEntities: ['b', '장면 인물 격리 · 호칭 통합', '메인 캐릭터 부재 시 오프씬 기억 혼입을 막고 역할 호칭을 주인공과 통합해요'],
+	postReconcileFooter: ['b', '푸터 · 패킷 위치 충돌 보정', 'Leave <statusdata>·HAYAKU·ARAYA 패킷 출력 순서 충돌 문구를 자동 정리해요'],
+	storyAnchorDate: ['t', '이야기 기준일 (YYYY-MM-DD)'],
 	storyCalendar: ['t', '작중 역법 (비우면 그레고리력)', '예: 황제력|월:30x12|요일:빛,불 또는 음력/기원전'],
-	cleanLegacyHayakuPackets: ['b', 'HAYAKU 패킷 컨텍스트 정리']
+	cleanLegacyHayakuPackets: ['b', 'HAYAKU 패킷 컨텍스트 정리', '컨텍스트에 남은 구 HAYAKU 패킷을 함께 정리해요']
 };
 const CFG_RERENDER = new Set(['embeddingEnabled', 'llmMode']);
 const BUDGET_PRESETS = [['적게', 2500, 2], ['보통', 4500, 3], ['많이', 8000, 5]];
@@ -3310,12 +3452,13 @@ const renderUiBody = async () => {
 	h4('다시 만들기') + btns(`${ub('job', '최근 5턴 다시 분석', '', ' data-kind="reanalyze-recent"')}${ub('job', '전체 다시 분석', 'dg', ' data-kind="reanalyze-all"')}${ub('job', '남은 턴 에피소드로 묶기', '', ' data-kind="resummarize"')}`) +
 	h4('정리') + btns(`${ub('prune-dormant', `갈라진 기록 정리 (${m.dormantCount || 0})`, 'dg')}${ub('clear-emb-cache', '저장된 벡터 지우기', 'dg')}`) + mu('리롤/되돌리기로 버려진 턴이에요.');
 	const diag = `<details><summary>리콜·게이트 진단 (${lr ? `${escHtml(lr.mode)} · ${lr.totalChars}/${lr.budgetChars}자 · 정리 ${lr.strippedArtifacts || 0}` : '대기'})</summary>${btns(`${utg(`처리 ${state.stats.handledModelRequests}`)}${utg(`무시 ${JSON.stringify(state.stats.ignoredRequests)}`)}${utg(`대기 L0 ${snap.missingL0} · L1 ${snap.pendingResum} · V ${snap.missingVec}`)}${lr ? utg(lr.inputSource) + utg(`${lr.latencyMs}ms`) + utg(`에피소드 ${lr.episodeCount || 0} · 항목 ${lr.axisCount} · 원문 ${lr.rawCount}`) : ''}`)}${lr ? `<pre>${escHtml(lr.block || '(없음)')}</pre>` : ''}</details>`;
+	const post = h4('기억·장면 후보정') + flds(['postPruneStaleHooks', 'postIsolateSceneEntities', 'postReconcileFooter']) + h4('컨텍스트 정리 · 레거시 옵션') + flds(['cleanContextPackets', 'cleanLegacyHayakuPackets']);
 	const adv = h4('기억 분량 세부') + flds(['totalBudgetChars', 'maxItemsPerAxis', 'contextTurns', 'excludeRecentTurns', 'maxExcerptChars']) +
 	h4('자동 기억과 에피소드') + flds(['autoSyncMaxTurns', 'resumEnabled', 'resumIntervalTurns', 'resumMaxRecall', 'resumInputMode']) +
 	h4('긴 채팅 줄이기 · 캐시 최적화') + flds(['contextCutterMaxTokens', 'contextCutterTrimPercent', 'contextCutterPreserveMessages', 'contextCutterOnlyMemorized', 'contextCutterCacheTtlSec', 'splitMemoryInjection']) +
-	h4('분석 방식') + flds(['packetMode', 'packetLang', 'llmMode', ...(c.llmMode === 'custom' ? ['llmCustomMode'] : []), 'llmStaticModel', 'llmAllowPlugins', 'llmTimeoutMs', 'embeddingTimeoutMs', 'cleanContextPackets']) +
-	h4(`이야기 시계${v.clock ? ` · 지금 ${escHtml(v.clock)}` : ''}`) + fld('storyAnchorDate') + fld('storyCalendar') + h4('레거시 옵션') + fld('cleanLegacyHayakuPackets') + h4('진단') + diag;
-	html = `${scopeHtml}${basic}${sec('rules', '원문 읽기 규칙', rules)}${sec('data', '데이터 · 백업과 정리', data)}${sec('adv', '고급', adv)}`;
+	h4('분석 방식') + flds(['packetMode', 'packetLang', 'llmMode', ...(c.llmMode === 'custom' ? ['llmCustomMode'] : []), 'llmStaticModel', 'llmAllowPlugins', 'llmTimeoutMs', 'embeddingTimeoutMs']) +
+	h4(`이야기 시계${v.clock ? ` · 지금 ${escHtml(v.clock)}` : ''}`) + fld('storyAnchorDate') + fld('storyCalendar') + h4('진단') + diag;
+	html = `${scopeHtml}${basic}${sec('rules', '원문 읽기 규칙', rules)}${sec('post', '후보정', post)}${sec('data', '데이터 · 백업과 정리', data)}${sec('adv', '고급', adv)}`;
 	}
 	if (seq !== uiSeq) return;
 	uiCache = v;
@@ -3588,6 +3731,14 @@ const HOOKS = [
 	['RisuScriptHandler', 'display', 'display'], ['RisuScriptHandler', 'process', 'process'],
 	['RisuChatListener', 'output', 'chatOutput']
 ];
+const requestStartupPermissions = async api => {
+	if (!api || state.unloaded) return;
+	try {
+	if (isFn(api.requestPluginPermission)) await api.requestPluginPermission('db').catch(() => false);
+	else if (isFn(api.getDatabase)) await api.getDatabase(['enabledModules']).catch(() => null);
+	} catch (_) {}
+	try { await localVecStorage(); } catch (_) {}
+};
 const start = async () => {
 	if (state.started) return;
 	state.started = true; state.unloaded = false;
@@ -3599,6 +3750,7 @@ const start = async () => {
 	await api.registerSetting?.(PLUGIN_NAME, openUI, '📚', 'html', UI_PART_SETTING_ID);
 	await api.registerButton?.({ name: PLUGIN_NAME, icon: '📚', iconType: 'html', location: 'chat', id: UI_PART_BUTTON_ID }, openUI);
 	await api.onUnload?.(unload);
+	await requestStartupPermissions(api);
 };
 const unload = async () => {
 	if (state.unloaded) return;
@@ -3635,7 +3787,7 @@ const internals = {
 	cosineSimilarity, detectEmbeddingProvider, resolveEmbUrl, resolveEmbModel, tokenizeSearchTerms,
 	bm25ScoreDocs, extractLiveTurns, buildInlinePacketGuide, buildLlmPacketMessages,
 	romanizeHangulText, extractBilingualNameParts, extractCardBaseName, getKoreanShortName, buildEntityMentionRegex, mentionsEntityInText, extractPromptIdentities,
-	buildEntityAliasIndex, analyzeEmotionLite, analyzeUserIntentLite,
+	buildEntityAliasIndex, analyzeEmotionLite, analyzeUserIntentLite, reconcileFooterContractMessages, postSanitizeMemoryMessages,
 	parseMemoryQueryCommand, packetToEditText, injectPayloadPreview: packetBodyLines
 };
 if (isCommonJs) {

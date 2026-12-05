@@ -2646,6 +2646,217 @@ async function runTests() {
     await rt2.unload();
   });
 
+  // 44. Post-correction ('후보정') settings UI section, per-chat toggles & sanitization passes
+  await test('Post-correction settings section and toggles control pruning, entity isolation, footer reconciliation & memory sanitization', async () => {
+    const hUi = createMockHost({
+      id: 'c-post-ui',
+      message: [
+        { chatId: 'pu1', role: 'user', data: '카페에서 기다린다.' },
+        { chatId: 'pa1', role: 'char', data: '서연이 인사했다.\n<!-- ARAYA_PKT\nS: 남자 손님과 서연이 대화함\nLOC: 카페 | TIME: 5일차 17:10 | CAST: 남자 손님, 서연\nP: 답장 | 전송 후 답을 기다리는 중\n-->' },
+        { chatId: 'pu2', role: 'user', data: '다음 날 역 앞.' },
+        { chatId: 'pa2', role: 'char', data: '서연이 손을 흔들었다.\n<!-- ARAYA_PKT\nS: 다음 날 인사\nLOC: 역 앞 | TIME: 6일차 09:00 | CAST: 서연\n-->' },
+        { chatId: 'pu3', role: 'user', data: '빵을 샀다.' },
+        { chatId: 'pa3', role: 'char', data: '빵을 건넸다.\n<!-- ARAYA_PKT\nS: 빵을 삼\nLOC: 빵집 | TIME: 6일차 10:00 | CAST: 푸딩, 서연\n-->' },
+        { chatId: 'pu4', role: 'user', data: '공원에 갔다.' },
+        { chatId: 'pa4', role: 'char', data: '산책했다.\n<!-- ARAYA_PKT\nS: 공원 산책\nLOC: 공원 | TIME: 6일차 11:00 | CAST: 푸딩\n-->' }
+      ]
+    });
+    hUi.state.character.name = '한봄이';
+    const doc = createMockDoc();
+    const rt = createPluginRuntime(hUi.api, doc);
+    await rt.start();
+    const sc = await rt.resolveCurrentChatScope(true);
+    const st = await rt.loadChatStore(sc.chatKey);
+    await rt.syncLiveChat(st, hUi.state.character.chats[0], sc.label, rt.state.cfg, sc);
+
+    // 1) UI renders '후보정' section with all 5 toggles & unique DOM ids
+    await rt.openUI();
+    rt.state.ui.activeTab = 'settings';
+    await rt.renderUiBody();
+    const bodyHtml = doc.getElementById('araya-root').querySelector('.ll-body').innerHTML;
+    assert.match(bodyHtml, /<summary[^>]*data-sec="post"[^>]*>후보정<\/summary>/);
+    for (const id of [
+      'cfg-postPruneStaleHooks',
+      'cfg-postIsolateSceneEntities',
+      'cfg-postReconcileFooter',
+      'cfg-cleanContextPackets',
+      'cfg-cleanLegacyHayakuPackets'
+    ]) {
+      const m = bodyHtml.match(new RegExp(`id="${id}"`, 'g')) || [];
+      assert.equal(m.length, 1, `Expected exactly one DOM element with id=${id}`);
+    }
+    await rt.closeUI();
+
+    // 2) postPruneStaleHooks: true prunes transient waiting hook, false keeps it
+    await rt.saveChatCfg(sc.chatKey, { excludeRecentTurns: 0, postPruneStaleHooks: true });
+    let eff = await rt.getEffectiveCfg(sc.chatKey);
+    const qMsgs = [
+      { role: 'system', content: '[CHARACTER LORE — 한봄이]\n한봄이.' },
+      { role: 'system', content: '[USER PERSONA — 푸딩]\n주인공.' },
+      { role: 'user', content: '전송 후 답을 기다리는 중 기억나?' }
+    ];
+    const rPruned = await rt.buildRecallContext(st, qMsgs, eff, { contextQuery: '전송 후 답을 기다리는 중' }, null);
+    assert.doesNotMatch(rPruned.block, /전송 후 답을 기다리는 중/);
+
+    await rt.saveChatCfg(sc.chatKey, { postPruneStaleHooks: false });
+    eff = await rt.getEffectiveCfg(sc.chatKey);
+    const rKept = await rt.buildRecallContext(st, qMsgs, eff, { contextQuery: '전송 후 답을 기다리는 중' }, null);
+    assert.match(rKept.block, /전송 후 답을 기다리는 중/);
+
+    // 3) postIsolateSceneEntities: false suppresses [CHARACTER ISOLATION], off-scene filtering & roleMap;
+    //    true enables JA output, HUD on-scene fallback for roleMap, and standalone 호칭 연속성
+    const hIso = createMockHost({
+      id: 'c-post-iso-cfg',
+      message: [
+        { chatId: 'iu1', role: 'user', data: '방에서 대화.' },
+        { chatId: 'ia1', role: 'char', data: '봄이가 웃었다.\n<!-- ARAYA_PKT\nS: 방에서 봄이와 깊은 대화\nLOC: 방 | TIME: 1일차 12:00 | CAST: 푸딩, 한봄이\nN: 방 대화 | 한봄이와 비밀 대화\n-->' },
+        { chatId: 'iu2', role: 'user', data: '카페 알바 서연을 만났다.' },
+        { chatId: 'ia2', role: 'char', data: '서연이 주문받았다.\n<!-- ARAYA_PKT\nS: 서연이 손님 주문을 받음\nLOC: 카페 | TIME: 1일차 14:00 | CAST: 남자 손님, 서연\n-->' }
+      ]
+    });
+    hIso.state.character.name = '한봄이';
+    const rtIso = createPluginRuntime(hIso.api);
+    await rtIso.start();
+    const scIso = await rtIso.resolveCurrentChatScope(true);
+    const stIso = await rtIso.loadChatStore(scIso.chatKey);
+    await rtIso.syncLiveChat(stIso, hIso.state.character.chats[0], scIso.label, rtIso.state.cfg, scIso);
+
+    await rtIso.saveCfg({ excludeRecentTurns: 0, postIsolateSceneEntities: false });
+    const reqIso = [
+      { role: 'system', content: '[CHARACTER LORE — 한봄이]\n한봄이.' },
+      { role: 'system', content: '[USER PERSONA — 푸딩]\n주인공.' },
+      { role: 'assistant', content: '대화\n<statusdata>\n• 현장: 푸딩, 서연\n</statusdata>' },
+      { role: 'user', content: '비밀 대화와 주문' }
+    ];
+    const recIsoOff = await rtIso.buildRecallContext(stIso, reqIso, rtIso.state.cfg, { contextQuery: '비밀 대화 주문' }, null);
+    assert.doesNotMatch(recIsoOff.dynamicBlock, /\[CHARACTER ISOLATION\]/);
+    assert.doesNotMatch(recIsoOff.block, /푸딩\(현장 호칭:/);
+
+    await rtIso.saveCfg({ postIsolateSceneEntities: true });
+    const reqIsoJa = [
+      { role: 'system', content: 'Write strictly in natural, idiomatic Japanese.\n[CHARACTER LORE — 한봄이]\n한봄이.' },
+      { role: 'system', content: '[USER PERSONA — 푸딩]\n주인공.' },
+      { role: 'assistant', content: '会話\n<statusdata>\n• 現場: 푸딩, 서연\n</statusdata>' },
+      { role: 'user', content: '注文する。' }
+    ];
+    const recIsoJa = await rtIso.buildRecallContext(stIso, reqIsoJa, rtIso.state.cfg, { contextQuery: '注文' }, null);
+    assert.match(recIsoJa.dynamicBlock, /\[CHARACTER ISOLATION\][\s\S]*オフシーン隔離/);
+    assert.match(recIsoJa.dynamicBlock, /現場の「남자 손님」は푸딩と同一人物/);
+
+    // Standalone 호칭 연속성 when roleMap is active alongside primary character
+    const hAliasOnly = createMockHost({
+      id: 'c-post-alias-only',
+      message: [
+        { chatId: 'au1', role: 'user', data: '인사했다.' },
+        { chatId: 'aa1', role: 'char', data: '봄이가 쳐다봤다.\n<!-- ARAYA_PKT\nS: 봄이가 남자 손님(그)을 맞음\nLOC: 서점 | TIME: 1일차 15:00 | CAST: 한봄이, 남자 손님(그)\n-->' }
+      ]
+    });
+    hAliasOnly.state.character.name = '한봄이';
+    const rtAlias = createPluginRuntime(hAliasOnly.api);
+    await rtAlias.start();
+    await rtAlias.saveCfg({ excludeRecentTurns: 0 });
+    const scAlias = await rtAlias.resolveCurrentChatScope(true);
+    const stAlias = await rtAlias.loadChatStore(scAlias.chatKey);
+    await rtAlias.syncLiveChat(stAlias, hAliasOnly.state.character.chats[0], scAlias.label, rtAlias.state.cfg, scAlias);
+    const recAlias = await rtAlias.buildRecallContext(stAlias, [
+      { role: 'system', content: '[CHARACTER LORE — 한봄이]\n한봄이.' },
+      { role: 'system', content: '[USER PERSONA — 푸딩]\n주인공.' },
+      { role: 'user', content: '책 추천해줘.' }
+    ], rtAlias.state.cfg, { contextQuery: '책 추천' }, null);
+    assert.match(recAlias.dynamicBlock, /호칭 연속성: 현장의 '남자 손님'은\(는\) 푸딩 동일 인물임/);
+    await rtAlias.unload();
+
+    // 4) reconcileFooterContractMessages respects postReconcileFooter ON vs OFF and leaves cache_control intact
+    const conflictMsgs = [
+      { role: 'system', content: '[LEAVE FINAL EXECUTION CHECK]\nSTEP 3 — CHARACTER-CARD STATUS LINE & LEAVE HUD <statusdata>' },
+      { role: 'system', content: 'HAYAKU: Append <!-- HAYAKU_STATE_PACKET_START --> IMMEDIATELY BEFORE </statusdata>. FINAL CONTENT MUST END WITH: </statusdata>' },
+      { role: 'system', cache_control: { type: 'ephemeral' }, content: 'HAYAKU cached IMMEDIATELY BEFORE </statusdata>. FINAL CONTENT MUST END WITH: </statusdata>' }
+    ];
+    const recOff = internals.reconcileFooterContractMessages(conflictMsgs, { postReconcileFooter: false });
+    assert.equal(recOff[1].content, conflictMsgs[1].content);
+    const recOn = internals.reconcileFooterContractMessages(conflictMsgs, { postReconcileFooter: true });
+    assert.match(recOn[1].content, /AFTER <\/statusdata> and any character-card status line/);
+    assert.equal(recOn[2].content, conflictMsgs[2].content, 'cache_control system message must stay untouched');
+
+    // 5) postSanitizeMemoryMessages prunes stale [P] & repairs false subtitle isolation on live block only
+    const extMsgs = [
+      { role: 'system', content: '[CHARACTER LORE — 세령, 휴학 중]\n이름 Name: 유세령 (Seryeong Yoo)' },
+      { role: 'system', content: '<ARAYA_MEMORY role="archive">\n[AXIS SUMMARY]\n[P]\n- [T1] 전송 후 답을 기다리는 중\n</ARAYA_MEMORY>' },
+      { role: 'system', cache_control: { type: 'ephemeral' }, content: '<ARAYA_MEMORY role="live">\n[AXIS SUMMARY]\n[P]\n- [T1] 전송 후 답을 기다리는 중\n</ARAYA_MEMORY>' },
+      {
+        role: 'system',
+        content: [
+          '<ARAYA_MEMORY role="live">',
+          '[AXIS SUMMARY]',
+          '[P]',
+          '- [T1 · 1일차] 답장 | 전송 후 답을 기다리는 중',
+          '- [T1 · 1일차] 약속 | 다음 주 금요일까지 우산 돌려주기 약속',
+          '',
+          '[ACTIVE SCENE]',
+          'NOW: T6 · 2일차 | LOC: 마트 | CAST: 세령, 푸딩, 서연',
+          '',
+          '[CHARACTER ISOLATION]',
+          '- 오프씬 격리: 메인 캐릭터(세령, 휴학 중)는 현재 현장에 부재함. 현장 인물(세령, 서연)은 세령, 휴학 중와 완전히 별개인 독립 인격체임. 현장의 \'남자 손님\'은(는) 푸딩 동일 인물임.',
+          '</ARAYA_MEMORY>'
+        ].join('\n')
+      },
+      { role: 'user', content: '과자 고르자.' }
+    ];
+    const sanitizedExt = internals.postSanitizeMemoryMessages(extMsgs, { postPruneStaleHooks: true, postIsolateSceneEntities: true });
+    assert.equal(sanitizedExt[1].content, extMsgs[1].content, 'Archive ARAYA_MEMORY must remain untouched');
+    assert.equal(sanitizedExt[2].content, extMsgs[2].content, 'Cached live ARAYA_MEMORY must remain untouched');
+    assert.doesNotMatch(sanitizedExt[3].content, /전송 후 답을 기다리는 중/);
+    assert.match(sanitizedExt[3].content, /우산 돌려주기 약속/);
+    assert.doesNotMatch(sanitizedExt[3].content, /오프씬 격리/);
+    assert.match(sanitizedExt[3].content, /다중 인물 분리: 현장의 서연은\(는\) 세령 카드 설정 밖의 독립 인물임/);
+    assert.match(sanitizedExt[3].content, /호칭 연속성: 현장의 '남자 손님'은\(는\) 푸딩 동일 인물임/);
+
+    await rtIso.unload();
+    await rt.unload();
+  });
+
+  // 45. Startup permission request executes immediately on plugin registration (start) without waiting for Settings UI
+  await test('Startup requests db and localPluginStorage permissions immediately on plugin registration', async () => {
+    // 1) When host exposes requestPluginPermission('db'), call it instead of extra getDatabase, and pre-warm getLocalPluginStorage
+    const hPerm = createMockHost({ id: 'c-perm-req' });
+    const reqPerms = [];
+    let dbCalls = 0, localCalls = 0;
+    const origGetLocal = hPerm.api.getLocalPluginStorage;
+    hPerm.api.requestPluginPermission = async perm => { reqPerms.push(perm); return true; };
+    hPerm.api.getDatabase = async keys => { dbCalls += 1; return hPerm.state.db; };
+    hPerm.api.getLocalPluginStorage = async () => { localCalls += 1; return origGetLocal(); };
+    const rtPerm = createPluginRuntime(hPerm.api);
+    await rtPerm.start();
+    assert.deepEqual(reqPerms, ['db']);
+    assert.equal(dbCalls, 0);
+    assert.equal(localCalls, 1);
+    await rtPerm.unload();
+
+    // 2) Fallback when requestPluginPermission is unavailable: trigger getDatabase(['enabledModules']) & getLocalPluginStorage immediately on start()
+    const hFb = createMockHost({ id: 'c-perm-fb' });
+    const fbKeys = [];
+    let fbLocal = 0;
+    const origFbLocal = hFb.api.getLocalPluginStorage;
+    hFb.api.getDatabase = async keys => { fbKeys.push(keys); return hFb.state.db; };
+    hFb.api.getLocalPluginStorage = async () => { fbLocal += 1; return origFbLocal(); };
+    const rtFb = createPluginRuntime(hFb.api);
+    await rtFb.start();
+    assert.deepEqual(fbKeys, [['enabledModules']]);
+    assert.equal(fbLocal, 1);
+    await rtFb.unload();
+
+    // 3) Denied/rejected permissions must fail open without breaking hook/UI registration
+    const hDeny = createMockHost({ id: 'c-perm-deny' });
+    hDeny.api.getDatabase = async () => { throw new Error('Permission denied'); };
+    hDeny.api.getLocalPluginStorage = async () => { throw new Error('Local storage denied'); };
+    const rtDeny = createPluginRuntime(hDeny.api);
+    await rtDeny.start();
+    assert.equal(hDeny.hooks.beforeRequest.length, 1);
+    assert.equal(hDeny.hooks.settings.size, 1);
+    assert.equal(hDeny.hooks.buttons.size, 1);
+    await rtDeny.unload();
+  });
+
   console.log(`ARAYA tests: ${results.length}/${results.length} PASS`);
   for (const r of results) console.log(`  - PASS: ${r}`);
 }
