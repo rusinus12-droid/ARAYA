@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
+// 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+// 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
 'use strict';
 /**
  * ARAYA 200KB Hard-Cap Builder (Track A — Unmangled Identifiers)
@@ -14,7 +17,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const HARD_CAP_BYTES = 200_000;
-const HEADER_LINE_COUNT = 8;
+const HEADER_LINE_COUNT = 9;
 
 function parseArgs(argv) {
   const opts = {
@@ -118,7 +121,7 @@ async function main() {
   const header = allLines.slice(0, HEADER_LINE_COUNT).join('\n') + '\n';
 
   if (!header.startsWith('//@name araya') || !header.includes('//@api 3.0')) {
-    console.error('[FAIL] Lines 1–8 must contain the RisuAI plugin metadata & license header.');
+    console.error('[FAIL] Lines 1–9 must contain the RisuAI plugin metadata & license header.');
     process.exit(1);
   }
 

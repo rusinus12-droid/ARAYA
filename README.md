@@ -27,6 +27,11 @@ npm test
 
 ## 라이선스
 
-이 프로젝트는 [PolyForm Noncommercial License 1.0.0](./LICENSE) (`PolyForm-Noncommercial-1.0.0`) 하에 배포됩니다. 비상업적 용도의 사용·수정·배포가 허용되며, 상업적 이용은 별도 허가가 필요합니다. 자세한 전문은 [LICENSE](./LICENSE) 또는 <https://polyformproject.org/licenses/noncommercial/1.0.0>에서 확인할 수 있습니다.
+[LIBRA 라이선스 1.0](LICENSE.txt)을 따릅니다. 오픈소스 라이선스가 아닙니다.
+원작자의 명시적 허가 없이 리버스 엔지니어링, 분석, 개조, 재배포를 할 수 없습니다.
+허가를 받은 사람은 그 증거를 보관하고, 요구가 있으면 제시해야 합니다.
 
-- `Required Notice: Copyright (c) 2026 rusinus12`
+- 전문: <https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt>
+- 허가 요청: <https://github.com/rusinus12-droid/LIBRA-License/issues>
+- 추가 허가: 없음
+- 이전 배포본: 이 고지를 붙이기 전에 `PolyForm-Noncommercial-1.0.0`으로 배포된 판의 사본은, 그 사본을 받은 사람에 대하여 계속 해당 라이선스를 따릅니다.

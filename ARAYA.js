@@ -3,9 +3,10 @@
 //@api 3.0
 //@version 0.4.0
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/ARAYA/refs/heads/main/ARAYA.js
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// License: https://polyformproject.org/licenses/noncommercial/1.0.0
-// Required Notice: Copyright (c) 2026 rusinus12
+
+// Copyright (c) 2026 rusinus12-droid · LIBRA 라이선스 1.0
+// 원작자의 명시적 허가 없는 리버스 엔지니어링 · 분석 · 개조 · 재배포를 금지합니다.
+// 전문: https://github.com/rusinus12-droid/LIBRA-License/blob/main/LICENSE-1.0.txt
 !function(e){"use strict"
 ;const t="ARAYA",n="0.4.0",s="araya-float-pill",a=1440,r="araya:v1:",o=`${r}cfg`,i=`${r}chats`,c="[ARAYA.memory]",l="araya_cut",d="araya_btn",u="araya_setting",h="araya-root",f=["E","W","N","P"],m=/```(?:[a-z0-9_-]+)?\s*\r?\n?\s*<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)\s*\r?\n?```/gi,p=/<!--\s*ARAYA_PKT[\s\S]*?(?:-->|$)/gi,g=/<ARAYA_MEMORY(?:\s[^>]*)?>[\s\S]*?<\/ARAYA_MEMORY>/gi,y=/\[ARAYA_PACKET_GUIDE\][\s\S]*?\[\/ARAYA_PACKET_GUIDE\]/gi,x=/```(?:[a-z0-9_-]+)?\s*\r?\n?\s*(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)\s*\r?\n?```/gi,b=/(?:<!--\s*)?HAYAKU_STATE_PACKET_START(?:\s*-->)?[\s\S]*?(?:(?:<!--\s*)?HAYAKU_STATE_PACKET_END(?:\s*-->)?|$)/gi,$=e.Risuai||e.risuai||e.RisuAI||e.risuApi||e.risuAPI||null,w="undefined"!=typeof module&&Boolean(module.exports),v=Object.freeze({
 enabled:!0,cleanContextPackets:!0,cleanLegacyHayakuPackets:!1,postPruneStaleHooks:!0,postIsolateSceneEntities:!0,postReconcileFooter:!0,packetMode:"llm",packetLang:"source",llmMode:"otherAx",llmCustomMode:"",llmStaticModel:"",llmAllowPlugins:!1,llmTimeoutMs:6e4,totalBudgetChars:4500,
